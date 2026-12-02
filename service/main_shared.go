@@ -930,15 +930,7 @@ func (s *supervisor) handle(r Request) Status {
 	if r.Command == "probe" {
 		snap := s.snapshot()
 		outbound, _ := s.resolveOutbound(r.Probe.OutboundAdapter)
-		timeout := time.Duration(r.Probe.TimeoutMillis) * time.Millisecond
-		if timeout <= 0 {
-			timeout = defaultProbeTimeout
-		}
-		budget := timeout*4 + 15*time.Second
-		if budget > 120*time.Second {
-			budget = 120 * time.Second
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		ctx, cancel := context.WithTimeout(context.Background(), probeBatchBudget(*r.Probe))
 		results, err := runProbes(ctx, *r.Probe, outbound)
 		cancel()
 		if err != nil {

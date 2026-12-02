@@ -4,6 +4,7 @@ package com.yumi.desktop.model
 
 import com.mydrop.vpn.core.model.*
 import com.mydrop.vpn.core.xray.XrayConfigFactory
+import com.mydrop.vpn.data.ServerAddressResolver
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
@@ -271,15 +272,20 @@ object ConnectRequestFactory {
         concurrency: Int = 8,
     ): ProbeSpec {
         val usable = nodes.filter { XrayConfigFactory.unsupported(it) == null }.distinctBy { it.id }
-        val targets = usable.map { node ->
-            ProbeTargetSpec(
-                id = node.id,
-                outbound = XrayConfigFactory.buildDesktopOutbound(node, settings),
-                fragment = XrayConfigFactory.effectiveFragment(node, settings)?.toSpec(),
-            )
+        val targets = usable.mapNotNull { node ->
+            runCatching {
+                ProbeTargetSpec(
+                    id = node.id,
+                    outbound = XrayConfigFactory.buildDesktopOutbound(node, settings),
+                    fragment = XrayConfigFactory.effectiveFragment(node, settings)?.toSpec(),
+                )
+            }.getOrNull()
         }
         val probeUrl = settings.probeUrl.trim().takeIf { ProbeTargets.isValidProbeUrl(it) }
             ?: ProbeTargets.DEFAULT_URL
+        val resolveDohUrl = settings.resolveDohUrl.trim()
+            .takeIf { ServerAddressResolver.isValidDohUrl(it) }
+            .orEmpty()
         return ProbeSpec(
             targets = targets,
             probeUrl = probeUrl,
@@ -287,7 +293,7 @@ object ConnectRequestFactory {
             concurrency = concurrency.coerceIn(1, 16),
             outboundAdapter = desktop.outboundAdapter,
             resolveServerAddress = settings.resolveServerAddress,
-            resolveDohUrl = settings.resolveDohUrl,
+            resolveDohUrl = resolveDohUrl,
         )
     }
 

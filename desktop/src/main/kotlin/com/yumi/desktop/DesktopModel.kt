@@ -15,8 +15,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.Locale
 import java.util.UUID
@@ -117,42 +115,11 @@ class DesktopModel(
     private val coreProber = CoreProber { nodes, currentSettings, timeoutMillis, concurrency, onResult ->
         val spec = ConnectRequestFactory.buildProbeSpec(nodes, currentSettings, desktop.value, timeoutMillis, concurrency)
         if (spec.targets.isEmpty()) return@CoreProber
-        val ipcReply = runCatching { backend.request(ServiceRequest(command = "probe", probe = spec)) }.getOrNull()
-        val ipcResults = ipcReply?.probeResults
-        if (ipcResults != null) {
-            ipcResults.forEach { item -> onResult(item.id, item.millis.takeIf { it > 0 }) }
-            return@CoreProber
-        }
-        val exe = probeServiceExecutable() ?: return@CoreProber
-        val payload = ProbeJson.encodeToString(ProbeSpec.serializer(), spec)
-        val output = withContext(Dispatchers.IO) {
-            val process = ProcessBuilder(exe.absolutePath, "--probe")
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
-                .start()
-            val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
-                try {
-                    awaitCancellation()
-                } finally {
-                    process.destroyForcibly()
-                }
-            }
-            try {
-                process.outputStream.use { out ->
-                    out.write(payload.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                }
-                val stdout = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                if (process.waitFor() == 0) stdout else ""
-            } finally {
-                cancelWatcher.cancel()
-            }
-        }
-        if (output.isNotBlank()) {
-            val parsed = runCatching {
-                ProbeJson.decodeFromString(ListSerializer(ProbeResultItem.serializer()), output.trim())
-            }.getOrNull()
-            parsed?.forEach { item -> onResult(item.id, item.millis.takeIf { it > 0 }) }
-        }
+        runCoreProbeBatches(
+            spec = spec,
+            requestIpc = { req -> backend.request(req) },
+            onResult = onResult,
+        )
     }
     private val latencyTester = LatencyTester(
         timeoutProvider = { settings.value.probeTimeoutMillis },
@@ -1243,7 +1210,6 @@ class DesktopModel(
         const val CONNECTION_CHECK_MILLIS = 15_000L
         /** How stale a list has to be for opening the window to be a reason to refresh it. */
         const val STARTUP_FLOOR_MILLIS = 2 * 60_000L
-        val ProbeJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
         val DefaultProbe = TunnelHealthProbe()
         val DefaultCheckTunnel: suspend (ProbeEndpoint) -> Boolean = { DefaultProbe.reachable(it) }
     }

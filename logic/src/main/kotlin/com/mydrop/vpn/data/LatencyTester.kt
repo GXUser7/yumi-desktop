@@ -91,7 +91,7 @@ class LatencyTester(
         if (needsCoreProbe(node, mode, settings)) {
             return measureAll(listOf(node), mode).single()
         }
-        val resolved = withContext(Dispatchers.IO) { maybeResolve(node, settings) }
+        val resolved = maybeResolveCancellable(node, settings, effectiveTimeoutMillis().toLong())
         val group = resolved.group
         if (group != null && group.members.isNotEmpty()) return measureGroup(resolved, group, mode)
         return measureOne(resolved, mode)
@@ -291,7 +291,7 @@ class LatencyTester(
                 socketItems.forEach { (index, node) ->
                     launch {
                         gate.withPermit {
-                            val resolved = withContext(Dispatchers.IO) { maybeResolve(node, settings) }
+                            val resolved = maybeResolveCancellable(node, settings, timeout.toLong())
                             val group = resolved.group
                             val result = if (group != null && group.members.isNotEmpty()) {
                                 measureGroup(resolved, group, mode)
@@ -325,30 +325,53 @@ class LatencyTester(
     ) {
         val prober = coreProber ?: return
 
-        val uniqueMembers = LinkedHashMap<String, ProxyNode>()
+        val rawMembers = LinkedHashMap<String, ProxyNode>()
         val memberToPlainTargets = HashMap<String, MutableList<IndexedValue<ProxyNode>>>()
         val memberToGroups = HashMap<String, MutableList<GroupTracker>>()
         val trackers = ArrayList<GroupTracker>()
 
-        withContext(Dispatchers.IO) {
-            for ((index, node) in items) {
-                val group = node.group
-                if (group != null && group.members.isNotEmpty()) {
-                    val resolvedMembers = group.members.map { maybeResolve(it, settings) }
-                    resolvedMembers.forEach { member -> uniqueMembers.putIfAbsent(member.id, member) }
-                    val tracker = GroupTracker(index = index, node = node, group = group)
-                    trackers.add(tracker)
-                    resolvedMembers.mapTo(HashSet()) { it.id }.forEach { memberId ->
-                        memberToGroups.getOrPut(memberId) { ArrayList(2) }.add(tracker)
+        for ((index, node) in items) {
+            val group = node.group
+            if (group != null && group.members.isNotEmpty()) {
+                group.members.forEach { member -> rawMembers.putIfAbsent(member.id, member) }
+                val tracker = GroupTracker(index = index, node = node, group = group)
+                trackers.add(tracker)
+                group.members.mapTo(HashSet()) { it.id }.forEach { memberId ->
+                    memberToGroups.getOrPut(memberId) { ArrayList(2) }.add(tracker)
+                }
+            } else {
+                rawMembers.putIfAbsent(node.id, node)
+                memberToPlainTargets
+                    .getOrPut(node.id) { ArrayList(1) }
+                    .add(IndexedValue(index, node))
+            }
+        }
+
+        val resolvedMembers = if (!settings.resolveServerAddress) {
+            rawMembers.values.toList()
+        } else {
+            val rawList = rawMembers.values.toList()
+            val resolvedArray = AtomicReferenceArray<ProxyNode>(rawList.size)
+            rawList.forEachIndexed { idx, member -> resolvedArray.set(idx, member) }
+            // Resolve in parallel with a tight sweep budget so a blocked DoH resolver never stalls
+            // URL-test probing for minutes across large subscriptions; unresolved hosts still fall
+            // back to the Go service's direct/DoH resolver.
+            withTimeoutOrNull(DOH_PRE_RESOLVE_BUDGET_MILLIS) {
+                coroutineScope {
+                    val gate = Semaphore(maxConcurrency.coerceIn(1, 16))
+                    rawList.forEachIndexed { idx, member ->
+                        launch {
+                            gate.withPermit {
+                                resolvedArray.set(
+                                    idx,
+                                    maybeResolveCancellable(member, settings, DOH_PRE_RESOLVE_BUDGET_MILLIS),
+                                )
+                            }
+                        }
                     }
-                } else {
-                    val resolved = maybeResolve(node, settings)
-                    uniqueMembers.putIfAbsent(resolved.id, resolved)
-                    memberToPlainTargets
-                        .getOrPut(resolved.id) { ArrayList(1) }
-                        .add(IndexedValue(index, node))
                 }
             }
+            List(rawList.size) { resolvedArray.get(it) }
         }
 
         val lock = Any()
@@ -359,7 +382,7 @@ class LatencyTester(
             AppSettings.MAX_PROBE_TIMEOUT_MILLIS,
         )
 
-        prober.probe(uniqueMembers.values.toList(), settings, coreTimeout, concurrency) { memberId, millis ->
+        prober.probe(resolvedMembers, settings, coreTimeout, concurrency) { memberId, millis ->
             val readyToEmit = ArrayList<LatencyResult>(2)
             val now = System.currentTimeMillis()
             synchronized(lock) {
@@ -434,6 +457,23 @@ class LatencyTester(
             node
         }
 
+    private suspend fun maybeResolveCancellable(
+        node: ProxyNode,
+        settings: AppSettings,
+        timeoutMillis: Long,
+    ): ProxyNode {
+        if (!settings.resolveServerAddress) return node
+        return withTimeoutOrNull(timeoutMillis.coerceAtLeast(1L)) {
+            suspendCancellableCoroutine { continuation ->
+                probeExecutor.execute {
+                    if (!continuation.isActive) return@execute
+                    val resolved = runCatching { maybeResolve(node, settings) }.getOrDefault(node)
+                    if (continuation.isActive) continuation.resume(resolved)
+                }
+            }
+        } ?: node
+    }
+
     private fun effectiveTimeoutMillis(): Int = timeoutProvider().coerceAtLeast(1)
 
     private class GroupTracker(
@@ -475,6 +515,7 @@ class LatencyTester(
         const val QUIC_RETRY_GAP_MILLIS = 600
         const val CORE_CONCURRENCY_IDLE = 12
         const val CORE_CONCURRENCY_CONNECTED = 8
+        const val DOH_PRE_RESOLVE_BUDGET_MILLIS = 6_000L
     }
 }
 

@@ -12,7 +12,10 @@ import (
 	"sync"
 )
 
-const yumiPFAnchor = "com.apple/yumi"
+const (
+	yumiPFAnchor         = "com.apple/yumi"
+	yumiPortablePFAnchor = "com.apple/yumi-portable"
+)
 
 type firewallCommand func(string, ...string) (string, error)
 type pfSpec struct {
@@ -25,13 +28,25 @@ type pfRecovery struct {
 }
 type pfController struct {
 	sync.Mutex
-	run     firewallCommand
-	path    string
-	next    uint64
-	active  map[uint64]pfSpec
-	prevLAN bool
-	token   string
-	bootID  string
+	run      firewallCommand
+	path     string
+	next     uint64
+	active   map[uint64]pfSpec
+	prevLAN  bool
+	token    string
+	bootID   string
+	portable bool
+}
+
+func (c *pfController) isPortable() bool {
+	return c.portable || os.Getenv("YUMI_PORTABLE") == "1"
+}
+
+func (c *pfController) anchor() string {
+	if c.isPortable() {
+		return yumiPortablePFAnchor
+	}
+	return yumiPFAnchor
 }
 type pfShield struct {
 	controller *pfController
@@ -122,7 +137,8 @@ func (c *pfController) enable(ref TunRef, lan bool) (Firewall, error) {
 			return nil, err
 		}
 	}
-	if _, err = c.run(rules, "-a", yumiPFAnchor, "-f", "-"); err != nil {
+	anchor := c.anchor()
+	if _, err = c.run(rules, "-a", anchor, "-f", "-"); err != nil {
 		if first {
 			_ = c.cleanupLocked()
 		}
@@ -137,7 +153,7 @@ func (c *pfController) enable(ref TunRef, lan bool) (Firewall, error) {
 				_ = c.cleanupLocked()
 			} else if prev, ok := c.latestActiveLocked(); ok {
 				if prevRules, rerr := pfRules(prev.ref, prev.lan); rerr == nil {
-					_, _ = c.run(prevRules, "-a", yumiPFAnchor, "-f", "-")
+					_, _ = c.run(prevRules, "-a", anchor, "-f", "-")
 				}
 			}
 			return nil, err
@@ -187,7 +203,7 @@ func (s *pfShield) Close() {
 	if len(ids) > 1 {
 		previous := c.active[ids[len(ids)-2]]
 		rules, _ := pfRules(previous.ref, previous.lan)
-		if _, err := c.run(rules, "-a", yumiPFAnchor, "-f", "-"); err != nil {
+		if _, err := c.run(rules, "-a", c.anchor(), "-f", "-"); err != nil {
 			return
 		}
 		delete(c.active, s.id)
@@ -200,7 +216,7 @@ func (s *pfShield) Close() {
 }
 
 func (c *pfController) cleanupLocked() error {
-	if _, err := c.run("", "-a", yumiPFAnchor, "-F", "rules"); err != nil {
+	if _, err := c.run("", "-a", c.anchor(), "-F", "rules"); err != nil {
 		return err
 	}
 	if c.token != "" {
@@ -235,10 +251,13 @@ func (c *pfController) recover() error {
 			c.token = st.Token
 		}
 	}
-	// Empty the legacy 1.0.x anchor without rewriting the root ruleset or disabling another
-	// application's PF session. A leftover empty anchor reference is harmless.
-	if _, err := c.run("", "-a", "com.yumi.shield", "-F", "rules"); err != nil {
-		return err
+	if !c.isPortable() {
+		// Empty the legacy 1.0.x anchor without rewriting the root ruleset or disabling another
+		// application's PF session. A leftover empty anchor reference is harmless.
+		// Portable mode skips this so it never touches an installed Yumi instance's PF rules.
+		if _, err := c.run("", "-a", "com.yumi.shield", "-F", "rules"); err != nil {
+			return err
+		}
 	}
 	return c.cleanupLocked()
 }

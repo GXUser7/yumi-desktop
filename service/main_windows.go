@@ -590,6 +590,7 @@ func main() {
 	isService := flag.Bool("service", false, "")
 	isPortable := flag.Bool("portable", false, "")
 	isProxy := flag.Bool("proxy", false, "")
+	geoUpdateFlag := flag.Bool("geo-update", false, "")
 	stateDir := flag.String("state-dir", "", "")
 	pipeOverride := flag.String("pipe", "", "")
 	parentPID := flag.Int("parent-pid", 0, "")
@@ -637,6 +638,12 @@ func main() {
 		err = install(*owner)
 	case *removeFlag:
 		err = removeService()
+	case *isPortable && *geoUpdateFlag:
+		if err = runPortableGeoUpdate(nil, geoAssets); err != nil {
+			os.Stderr.WriteString(detailOf(err) + "\n")
+			os.Exit(1)
+		}
+		return
 	case *isPortable:
 		err = runPortableWindows(*owner, *parentPID)
 	case *isService:

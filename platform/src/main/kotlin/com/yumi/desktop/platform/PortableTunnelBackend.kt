@@ -16,6 +16,8 @@ import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -45,12 +47,16 @@ class PortableTunnelBackend(
     private val serviceExeProvider: () -> File? = { DesktopPlatform.serviceExecutable() },
     private val ownerProvider: (File) -> String? = { DesktopPlatform.currentUserOwner(it) },
     private val elevatedCheck: () -> Boolean = { DesktopPlatform.isProcessElevated() },
+    private val disconnectedGeoUpdater: ((File, File) -> String?)? = null,
 ) : TunnelBackend {
     private val lifecycleLock = Mutex()
     private val random = SecureRandom()
+    private val geoUpdateRunning = AtomicBoolean(false)
 
     @Volatile private var activeBackend: TunnelBackend? = null
     @Volatile private var helperProcess: Process? = null
+    @Volatile private var geoUpdateProcess: Process? = null
+    @Volatile private var geoUpdateError: String? = null
     @Volatile private var tempSocketDir: File? = null
     @Volatile private var currentSocketPath: Path? = null
     @Volatile var activeMode: String = ""
@@ -69,7 +75,11 @@ class PortableTunnelBackend(
         if (current == null) {
             return when (request.command) {
                 "status" -> idleStatus()
-                "disconnect", "shutdown", "adapters", "geo_update" -> idleStatus()
+                "disconnect", "shutdown", "adapters" -> idleStatus()
+                "geo_update" -> {
+                    startDisconnectedGeoUpdate(exe)
+                    idleStatus()
+                }
                 "connect" -> {
                     val outcome = ensureStarted()
                     val started = activeBackend
@@ -137,6 +147,44 @@ class PortableTunnelBackend(
         cleanupLocked()
     }
 
+    private fun startDisconnectedGeoUpdate(exe: File) {
+        if (!geoUpdateRunning.compareAndSet(false, true)) return
+        geoUpdateError = null
+        val stateDir = serviceStateDirectory().apply { mkdirs() }
+        thread(isDaemon = true, name = "yumi-portable-geo-update") {
+            try {
+                val error = if (disconnectedGeoUpdater != null) {
+                    disconnectedGeoUpdater.invoke(exe, stateDir)
+                } else {
+                    runOneShotPortableGeoUpdate(exe, stateDir)
+                }
+                geoUpdateError = error?.takeIf { it.isNotBlank() }
+            } catch (error: Exception) {
+                geoUpdateError = error.message?.takeIf { it.isNotBlank() } ?: "geo_update_failed"
+            } finally {
+                geoUpdateProcess = null
+                geoUpdateRunning.set(false)
+            }
+        }
+    }
+
+    private fun runOneShotPortableGeoUpdate(exe: File, stateDir: File): String? {
+        val proc = ProcessBuilder(
+            exe.absolutePath,
+            "--portable",
+            "--geo-update",
+            "--state-dir", stateDir.absolutePath,
+        ).redirectErrorStream(true).start()
+        geoUpdateProcess = proc
+        val output = runCatching { proc.inputStream.bufferedReader().use { it.readText().trim() } }.getOrDefault("")
+        val finished = proc.waitFor(10, TimeUnit.MINUTES)
+        if (!finished) {
+            proc.destroyForcibly()
+            return "geo update timed out"
+        }
+        return if (proc.exitValue() == 0) null else output.ifBlank { "geo update failed (${proc.exitValue()})" }
+    }
+
     private fun idleStatus(): ServiceStatus {
         val geoDir = File(serviceStateDirectory(), "geo")
         val geoip = File(geoDir, "geoip.dat")
@@ -148,8 +196,10 @@ class PortableTunnelBackend(
             state = "disconnected",
             mode = "portable",
             geoReady = geoReady,
+            geoUpdating = geoUpdateRunning.get(),
             geoBytes = geoBytes,
             geoUpdatedAt = geoUpdated,
+            geoError = geoUpdateError,
         )
     }
 
@@ -356,6 +406,14 @@ class PortableTunnelBackend(
     }.getOrDefault(false)
 
     private fun cleanupLocked() {
+        val geoProc = geoUpdateProcess
+        geoUpdateProcess = null
+        if (geoProc != null) {
+            runCatching {
+                geoProc.destroy()
+                if (!geoProc.waitFor(1, TimeUnit.SECONDS)) geoProc.destroyForcibly()
+            }
+        }
         val proc = helperProcess
         helperProcess = null
         activeBackend = null

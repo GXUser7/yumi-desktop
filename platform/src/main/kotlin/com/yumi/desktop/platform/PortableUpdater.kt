@@ -369,6 +369,16 @@ object PortableUpdater {
         """.trimMargin() + "\n"
     }
 
+    internal fun writeWindowsSwapScript(scriptFile: File, content: String) {
+        // Windows PowerShell 5.1 decodes BOM-less .ps1 files using the legacy ANSI codepage,
+        // corrupting non-ASCII paths (e.g. Cyrillic usernames). Always emit UTF-8 with BOM.
+        val bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+        scriptFile.outputStream().use { out ->
+            out.write(bom)
+            out.write(content.toByteArray(Charsets.UTF_8))
+        }
+    }
+
     fun installPortableUpdate(
         archive: File,
         expectedSha256: String,
@@ -382,6 +392,7 @@ object PortableUpdater {
         if (!archive.isFile || !isPortableArchiveForOs(archive, os)) return false
         val stagingParent = File(dataDir, "updates").apply { mkdirs() }
         val stagingDir = File(stagingParent, ".staging-${UUID.randomUUID()}")
+        var launched = false
         return try {
             val payloadDir = when (os) {
                 PlatformOs.Windows -> {
@@ -424,11 +435,12 @@ object PortableUpdater {
             when (os) {
                 PlatformOs.Windows -> {
                     val script = Files.createTempFile("yumi-portable-update-", ".ps1").toFile()
-                    script.writeText(buildWindowsSwapScript(pid, payloadDir, stagingDir, targetRoot, relaunch), Charsets.UTF_8)
+                    writeWindowsSwapScript(script, buildWindowsSwapScript(pid, payloadDir, stagingDir, targetRoot, relaunch))
                     val ps = File(System.getenv("SystemRoot") ?: "C:\\Windows", "System32\\WindowsPowerShell\\v1.0\\powershell.exe")
                         .takeIf { it.isFile }?.absolutePath ?: "powershell.exe"
                     ProcessBuilder(ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script.absolutePath)
                         .start()
+                    launched = true
                     true
                 }
                 PlatformOs.Linux, PlatformOs.Mac -> {
@@ -437,12 +449,16 @@ object PortableUpdater {
                     runCatching { script.setExecutable(true, true) }
                     ProcessBuilder("sh", "-c", "nohup sh ${DesktopPlatform.shellQuote(script.absolutePath)} >/dev/null 2>&1 </dev/null &")
                         .start()
+                    launched = true
                     true
                 }
             }
         } catch (_: Exception) {
-            stagingDir.deleteRecursively()
             false
+        } finally {
+            if (!launched) {
+                stagingDir.deleteRecursively()
+            }
         }
     }
 

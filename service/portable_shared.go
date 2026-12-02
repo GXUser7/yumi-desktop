@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -113,6 +115,35 @@ func restoreAbandonedProxy() {
 	if err := restoreSystemProxy(); err != nil {
 		journalLine("proxy state restore: " + detailOf(err))
 	}
+}
+
+// runPortableGeoUpdate performs a one-shot, unprivileged geo database download strictly into
+// the portable --state-dir/geo folder so users can update routing databases before connecting
+// without triggering elevation or locking the session into proxy mode.
+func runPortableGeoUpdate(client *http.Client, assets []geoAsset) error {
+	if !portableMode || stateDirOverride == "" {
+		return errors.New("portable geo update requires --portable and --state-dir")
+	}
+	root := dataRoot()
+	dir := geoDirectory()
+	if root == "" || dir == "" {
+		return errors.New("geo directory unavailable")
+	}
+	if err := secureDirectory(root); err != nil {
+		return err
+	}
+	if err := secureDirectory(dir); err != nil {
+		return err
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Minute}
+	}
+	if len(assets) == 0 {
+		assets = geoAssets
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	return downloadGeo(ctx, client, dir, assets)
 }
 
 func buildProxyConfig(r Request, httpPort, socksPort, probePort int, user, password string, geo bool) obj {

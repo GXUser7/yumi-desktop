@@ -1,7 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -88,5 +95,55 @@ func TestShutdownCommandOnlyAllowedInPortableMode(t *testing.T) {
 	case <-portable.shutdownCh:
 	default:
 		t.Fatal("portable shutdownCh was not closed")
+	}
+}
+
+func TestRunPortableGeoUpdateRequiresPortableStateDirAndDownloadsVerifiedAssets(t *testing.T) {
+	origPortable, origState := portableMode, stateDirOverride
+	t.Cleanup(func() { portableMode, stateDirOverride = origPortable, origState })
+
+	portableMode = false
+	stateDirOverride = ""
+	if err := runPortableGeoUpdate(nil, nil); err == nil {
+		t.Fatal("expected error when portable mode is disabled")
+	}
+
+	portableMode = true
+	stateDirOverride = ""
+	if err := runPortableGeoUpdate(nil, nil); err == nil {
+		t.Fatal("expected error when --state-dir is empty")
+	}
+
+	payload := bytes.Repeat([]byte("A"), geoMinimumBytes+128)
+	sum := sha256.Sum256(payload)
+	hexSum := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/geoip.dat", "/dlc.dat":
+			_, _ = w.Write(payload)
+		case "/geoip.dat.sha256sum", "/dlc.dat.sha256sum":
+			_, _ = w.Write([]byte(hexSum + "  asset.dat\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := filepath.Join(t.TempDir(), "portable-state")
+	stateDirOverride = stateDir
+	assets := []geoAsset{
+		{File: "geoip.dat", URL: srv.URL + "/geoip.dat"},
+		{File: "geosite.dat", URL: srv.URL + "/dlc.dat"},
+	}
+	if err := runPortableGeoUpdate(srv.Client(), assets); err != nil {
+		t.Fatalf("runPortableGeoUpdate failed: %v", err)
+	}
+	info := inspectGeo(filepath.Join(stateDir, "geo"))
+	if !info.Ready || info.Bytes != int64(2*len(payload)) {
+		t.Fatalf("unexpected geo info after portable geo update: %+v", info)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "geo", "geoip.dat")); err != nil {
+		t.Fatalf("missing downloaded geoip.dat: %v", err)
 	}
 }

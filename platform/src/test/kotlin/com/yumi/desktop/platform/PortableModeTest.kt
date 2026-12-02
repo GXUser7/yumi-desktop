@@ -435,6 +435,133 @@ class PortableModeTest {
         }
     }
 
+    @Test fun windowsSwapScriptWritesUtf8BomAndPreservesCyrillicPaths() {
+        val dir = Files.createTempDirectory("yumi-bom-test-").toFile()
+        try {
+            val targetRoot = File(dir, "Иван\\Загрузки\\Yumi Portable")
+            val script = File(dir, "swap.ps1")
+            val content = PortableUpdater.buildWindowsSwapScript(
+                pid = 1234L,
+                payloadDir = File(dir, "payload"),
+                stagingDir = File(dir, "staging"),
+                targetRoot = targetRoot,
+                relaunch = true,
+            )
+            PortableUpdater.writeWindowsSwapScript(script, content)
+            val bytes = script.readBytes()
+            assertTrue("Expected UTF-8 BOM + script bytes", bytes.size > 3)
+            assertEquals(0xEF.toByte(), bytes[0])
+            assertEquals(0xBB.toByte(), bytes[1])
+            assertEquals(0xBF.toByte(), bytes[2])
+            val decoded = String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+            assertTrue("Expected Cyrillic path preserved in UTF-8 script", decoded.contains("Иван\\Загрузки\\Yumi Portable"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun portableUpdaterCleansStagingDirOnChecksumAndLayoutFailure() {
+        val dir = Files.createTempDirectory("yumi-stage-clean-").toFile()
+        try {
+            val dataDir = File(dir, "data").apply { mkdirs() }
+            val env = PortableEnvironment(enabled = true, rootDirectory = dir, dataDirectory = dataDir)
+            val os = PortableDetector.currentOs()
+            val ext = if (os == PlatformOs.Linux) ".tar.gz" else ".zip"
+            val badArchive = File(dataDir, "updates/Yumi-Desktop-1.0.6-bad$ext").apply {
+                parentFile.mkdirs()
+                if (ext == ".zip") {
+                    ZipOutputStream(outputStream()).use { z ->
+                        z.putNextEntry(ZipEntry("Yumi-Desktop-1.0.6/README.md"))
+                        z.write("missing marker and exe".toByteArray())
+                        z.closeEntry()
+                    }
+                } else {
+                    writeTarGz(this, listOf(TarSpec("Yumi-Desktop-1.0.6/README.md", '0', "missing".toByteArray())))
+                }
+            }
+            // 1. Bad SHA-256 mismatch must fail and leave zero .staging-* dirs behind.
+            assertFalse(PortableUpdater.installPortableUpdate(badArchive, expectedSha256 = "0".repeat(64), relaunch = false, env = env, os = os))
+            val updatesDir = File(dataDir, "updates")
+            assertTrue(
+                "Staging directory leaked after checksum failure: ${updatesDir.list()?.toList()}",
+                updatesDir.listFiles()?.none { it.name.startsWith(".staging-") } == true,
+            )
+            // 2. Valid SHA-256 on invalid layout (missing yumi.portable/exe) must also clean .staging-*.
+            val goodSha = MessageDigest.getInstance("SHA-256").digest(badArchive.readBytes()).joinToString("") { "%02x".format(it) }
+            assertFalse(PortableUpdater.installPortableUpdate(badArchive, expectedSha256 = goodSha, relaunch = false, env = env, os = os))
+            assertTrue(
+                "Staging directory leaked after invalid layout failure: ${updatesDir.list()?.toList()}",
+                updatesDir.listFiles()?.none { it.name.startsWith(".staging-") } == true,
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun portableTunnelBackendSupportsDisconnectedGeoUpdateWithoutLockingProxyMode() {
+        val dir = Files.createTempDirectory("yumi-ptb-geo-").toFile()
+        try {
+            val dataDir = File(dir, "data").apply { mkdirs() }
+            val dummySvc = File(dir, "yumi-service").apply { writeText("bin") }
+            val env = PortableEnvironment(enabled = true, rootDirectory = dir, dataDirectory = dataDir)
+            val started = java.util.concurrent.CountDownLatch(1)
+            val finish = java.util.concurrent.CountDownLatch(1)
+            var failNext = false
+            var invocations = 0
+            val backend = PortableTunnelBackend(
+                portable = env,
+                serviceExeProvider = { dummySvc },
+                disconnectedGeoUpdater = { _, stateDir ->
+                    invocations++
+                    started.countDown()
+                    finish.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    if (failNext) {
+                        "network unreachable"
+                    } else {
+                        val geoDir = File(stateDir, "geo").apply { mkdirs() }
+                        File(geoDir, "geoip.dat").writeBytes(ByteArray(120_000))
+                        File(geoDir, "geosite.dat").writeBytes(ByteArray(130_000))
+                        null
+                    }
+                },
+            )
+            runBlocking {
+                val initial = backend.request(ServiceRequest(command = "geo_update"))
+                assertEquals("disconnected", initial.state)
+                assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertTrue(backend.request(ServiceRequest(command = "status")).geoUpdating)
+                finish.countDown()
+                var settled = backend.request(ServiceRequest(command = "status"))
+                repeat(40) {
+                    if (!settled.geoUpdating) return@repeat
+                    kotlinx.coroutines.delay(50)
+                    settled = backend.request(ServiceRequest(command = "status"))
+                }
+                assertFalse(settled.geoUpdating)
+                assertTrue(settled.geoReady)
+                assertEquals(250_000L, settled.geoBytes)
+                assertNull(settled.geoError)
+                assertEquals(1, invocations)
+                // Must NOT lock session into proxy mode or mark elevation declined!
+                assertEquals("", backend.activeMode)
+                assertFalse(backend.elevationDeclinedThisSession)
+
+                // Verify failure surfaces truthful geoError cleanly.
+                failNext = true
+                backend.request(ServiceRequest(command = "geo_update"))
+                var failed = backend.request(ServiceRequest(command = "status"))
+                repeat(40) {
+                    if (!failed.geoUpdating && failed.geoError != null) return@repeat
+                    kotlinx.coroutines.delay(50)
+                    failed = backend.request(ServiceRequest(command = "status"))
+                }
+                assertEquals("network unreachable", failed.geoError)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     private data class TarSpec(val name: String, val typeFlag: Char, val data: ByteArray, val linkTarget: String = "")
 
     private fun writeTarGz(out: File, entries: List<TarSpec>) {

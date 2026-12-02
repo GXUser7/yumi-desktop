@@ -37,7 +37,7 @@ func newPlatformPF() *pfController {
 	if len(id) == 2 {
 		bootID = id[1]
 	}
-	return &pfController{run: runPF, path: pfStatePath(), bootID: bootID}
+	return &pfController{run: runPF, path: pfStatePath(), bootID: bootID, portable: os.Getenv("YUMI_PORTABLE") == "1"}
 }
 
 func pfStatePath() string {

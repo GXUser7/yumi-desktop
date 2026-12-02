@@ -23,12 +23,12 @@ func (f *fakePF) run(input string, args ...string) (string, error) {
 		return f.root, nil
 	case "-E":
 		return "pf enabled\nToken : 123456", nil
-	case "-a com.apple/yumi -f -":
+	case "-a com.apple/yumi -f -", "-a com.apple/yumi-portable -f -":
 		if f.rejectLoad {
 			return "", errors.New("invalid rules")
 		}
 		f.rules = input
-	case "-a com.apple/yumi -F rules":
+	case "-a com.apple/yumi -F rules", "-a com.apple/yumi-portable -F rules":
 		f.rules = ""
 	}
 	return "", nil
@@ -204,4 +204,38 @@ func TestPFDisablingLANBypassFlushesEstablishedStates(t *testing.T) {
 		t.Fatalf("expected 2 state flushes after false->false, got %d (%v)", got, f.commands)
 	}
 	s4.Close()
+}
+
+func TestPFPortableUsesIsolatedAnchorAndNeverFlushesInstalledOrLegacyAnchors(t *testing.T) {
+	fake := &fakePF{root: `anchor "com.apple/*" all`}
+	statePath := filepath.Join(t.TempDir(), "pf-state.json")
+	c := &pfController{run: fake.run, path: statePath, bootID: "boot-1", portable: true}
+
+	// Recover when no portable pf-state.json exists must flush ONLY com.apple/yumi-portable.
+	if err := c.recover(); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range fake.commands {
+		if strings.Contains(cmd, "com.apple/yumi ") || strings.Contains(cmd, "com.yumi.shield") {
+			t.Fatalf("portable PF recovery touched installed/legacy anchor: %q", cmd)
+		}
+	}
+	if !strings.Contains(strings.Join(fake.commands, "\n"), "-a com.apple/yumi-portable -F rules") {
+		t.Fatalf("portable PF recovery did not flush portable anchor: %v", fake.commands)
+	}
+
+	fake.commands = nil
+	shield, err := c.enable(TunRef{Name: "utun70"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(fake.commands, "\n"), "-a com.apple/yumi-portable -f -") {
+		t.Fatalf("portable PF enable did not target portable anchor: %v", fake.commands)
+	}
+	shield.Close()
+	for _, cmd := range fake.commands {
+		if strings.Contains(cmd, "com.apple/yumi ") || strings.Contains(cmd, "com.yumi.shield") {
+			t.Fatalf("portable PF lifecycle touched installed/legacy anchor: %q", cmd)
+		}
+	}
 }

@@ -7,6 +7,7 @@ import com.sun.jna.platform.win32.WinUser
 import com.yumi.desktop.model.ServiceRequest
 import com.yumi.desktop.model.ServiceStatus
 import java.io.File
+import java.io.RandomAccessFile
 import java.net.StandardProtocolFamily
 import java.net.UnixDomainSocketAddress
 import java.nio.channels.ServerSocketChannel
@@ -76,6 +77,10 @@ class PortableTunnelBackend(
             return when (request.command) {
                 "status" -> idleStatus()
                 "disconnect", "shutdown", "adapters" -> idleStatus()
+                "logs" -> idleStatus().copy(logs = withContext(Dispatchers.IO) { readPortableJournalTail() })
+                // Leave probeResults null while idle so DesktopModel falls back to unprivileged `yumi-service --probe`
+                // without prompting for UAC elevation just to ping servers.
+                "probe" -> idleStatus()
                 "geo_update" -> {
                     startDisconnectedGeoUpdate(exe)
                     idleStatus()
@@ -184,6 +189,26 @@ class PortableTunnelBackend(
         }
         return if (proc.exitValue() == 0) null else output.ifBlank { "geo update failed (${proc.exitValue()})" }
     }
+
+    private fun readPortableJournalTail(maxBytes: Int = 64 * 1024): String = runCatching {
+        val logPath = File(serviceStateDirectory(), "worker.log").toPath()
+        if (!Files.exists(logPath) || Files.isSymbolicLink(logPath) || !Files.isRegularFile(logPath)) return ""
+        val size = Files.size(logPath)
+        if (size <= 0L) return ""
+        val truncated = size > maxBytes
+        val offset = if (truncated) size - maxBytes else 0L
+        val length = (size - offset).toInt()
+        val buf = ByteArray(length)
+        RandomAccessFile(logPath.toFile(), "r").use { raf ->
+            if (offset > 0L) raf.seek(offset)
+            raf.readFully(buf)
+        }
+        val start = if (truncated) {
+            val nl = buf.indexOf('\n'.code.toByte())
+            if (nl >= 0 && nl + 1 < buf.size) nl + 1 else 0
+        } else 0
+        String(buf, start, buf.size - start, Charsets.UTF_8)
+    }.getOrDefault("")
 
     private fun idleStatus(): ServiceStatus {
         val geoDir = File(serviceStateDirectory(), "geo")

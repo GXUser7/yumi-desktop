@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.mydrop.vpn.core.model.AppLanguage
+import com.mydrop.vpn.core.model.CustomRules
 import com.mydrop.vpn.core.model.ThemeMode
 import com.yumi.desktop.model.Palette
 import com.yumi.desktop.model.SplitMode
@@ -30,6 +31,7 @@ class RoutingScreenshotsTest {
         theme: ThemeMode,
         language: AppLanguage,
         outFile: File?,
+        initialTab: SitesPanelTab = SitesPanelTab.ModeSites,
         configure: (DesktopModel) -> Unit = {},
     ) {
         val directory = Files.createTempDirectory("yumi-routing-shot-").toFile()
@@ -40,6 +42,14 @@ class RoutingScreenshotsTest {
                 themeMode = theme,
                 language = language,
                 bypassLan = true,
+                providerRouting = true,
+                blockQuic = true,
+                blockAds = true,
+                customRules = CustomRules(
+                    proxy = listOf("domain:youtube.com", "geosite:openai", "domain:openai.com"),
+                    direct = listOf("geosite:category-ru", "198.51.100.0/24"),
+                    block = listOf("geosite:category-ads-all"),
+                ),
             )
         }
         model.desktop.update {
@@ -76,6 +86,7 @@ class RoutingScreenshotsTest {
             CompositionLocalProvider(
                 LocalAnimationsActive provides true,
                 LocalBackdropDispatcher provides Dispatchers.Unconfined,
+                LocalInitialRoutingTab provides initialTab,
             ) {
                 Box(Modifier.requiredSize(width.dp, height.dp)) {
                     YumiApp(model, Page.Routing)
@@ -123,9 +134,18 @@ class RoutingScreenshotsTest {
             renderSceneToPng(
                 width = 1080,
                 height = 720,
+                theme = ThemeMode.Dark,
+                language = AppLanguage.Russian,
+                outFile = File(dir, "routing-$stage-dark-custom.png"),
+                initialTab = SitesPanelTab.CustomRules,
+            )
+            renderSceneToPng(
+                width = 1080,
+                height = 720,
                 theme = ThemeMode.Light,
                 language = AppLanguage.Russian,
                 outFile = File(dir, "routing-$stage-light.png"),
+                initialTab = SitesPanelTab.ModeSites,
             )
             renderSceneToPng(
                 width = 680,
@@ -133,6 +153,7 @@ class RoutingScreenshotsTest {
                 theme = ThemeMode.Dark,
                 language = AppLanguage.Russian,
                 outFile = File(dir, "routing-$stage-compact.png"),
+                initialTab = SitesPanelTab.ModeSites,
             )
             renderSceneToPng(
                 width = 1080,
@@ -140,13 +161,7 @@ class RoutingScreenshotsTest {
                 theme = ThemeMode.Dark,
                 language = AppLanguage.English,
                 outFile = File(dir, "routing-$stage-dark-en.png"),
-            )
-            renderSceneToPng(
-                width = 860,
-                height = 720,
-                theme = ThemeMode.Dark,
-                language = AppLanguage.Russian,
-                outFile = File(dir, "routing-$stage-narrow-860.png"),
+                initialTab = SitesPanelTab.CustomRules,
             )
         }
     }

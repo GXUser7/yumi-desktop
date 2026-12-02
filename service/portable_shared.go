@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -147,17 +148,74 @@ func runPortableGeoUpdate(client *http.Client, assets []geoAsset) error {
 }
 
 func buildProxyConfig(r Request, httpPort, socksPort, probePort int, user, password string, geo bool) obj {
+	var cats geoCategories
+	if geo {
+		cats = loadGeoCategories(os.Getenv("XRAY_LOCATION_ASSET"))
+	}
+	return buildProxyConfigWithGeo(r, httpPort, socksPort, probePort, user, password, geo, geo, cats)
+}
+
+func buildProxyConfigWithGeo(r Request, httpPort, socksPort, probePort int, user, password string, bypassRU, geo bool, cats geoCategories) obj {
 	o := *r.Options
-	proxy := obj{}
-	for k, v := range r.Outbound {
-		proxy[k] = v
+	proxy := cloneJSONMap(r.Outbound)
+	if proxy == nil {
+		proxy = obj{}
 	}
 	proxy["tag"] = "proxy-node"
-	rules := []obj{
-		{"type": "field", "inboundTag": []string{"dns-in", "probe-in"}, "outboundTag": "proxy-node"},
+
+	outbounds := []obj{proxy}
+	if r.Fragment != nil {
+		fragTag := fragmentTag(*r.Fragment)
+		attachFragmentDialerProxy(proxy, fragTag)
+		outbounds = append(outbounds, buildFragmentOutbound(fragTag, *r.Fragment))
 	}
+
+	providerRules, providerDNS, providerQS := carryProvider(o.ProviderProfile, geo, cats)
+
+	var rules []obj
+	if len(providerDNS) > 0 {
+		rules = append(rules, obj{"type": "field", "inboundTag": []string{"probe-in"}, "outboundTag": "proxy-node"})
+		seenBoot := map[string]bool{}
+		var bootHosts []string
+		for _, srv := range providerDNS {
+			var addr string
+			switch s := srv.(type) {
+			case string:
+				addr = s
+			case obj:
+				addr, _ = s["address"].(string)
+			}
+			h := extractHostFromResolver(addr)
+			if h != "" {
+				if _, err := netip.ParseAddr(h); err != nil && !seenBoot[h] {
+					seenBoot[h] = true
+					bootHosts = append(bootHosts, "full:"+h)
+				}
+			}
+		}
+		if len(bootHosts) > 0 {
+			rules = append(rules, obj{"type": "field", "inboundTag": []string{"dns-in"}, "domain": bootHosts, "outboundTag": "direct"})
+		}
+		rules = append(rules, obj{"type": "field", "inboundTag": []string{"dns-in"}, "outboundTag": "proxy-node"})
+	} else if o.DirectDNS != "" {
+		rules = append(rules, obj{"type": "field", "inboundTag": []string{"probe-in"}, "outboundTag": "proxy-node"})
+		if directHost := extractHostFromResolver(o.DirectDNS); directHost != "" {
+			if _, err := netip.ParseAddr(directHost); err == nil {
+				rules = append(rules, obj{"type": "field", "inboundTag": []string{"dns-in"}, "ip": []string{directHost}, "outboundTag": "direct"})
+			} else {
+				rules = append(rules, obj{"type": "field", "inboundTag": []string{"dns-in"}, "domain": []string{"full:" + directHost}, "outboundTag": "direct"})
+			}
+		}
+		rules = append(rules, obj{"type": "field", "inboundTag": []string{"dns-in"}, "outboundTag": "proxy-node"})
+	} else {
+		rules = append(rules, obj{"type": "field", "inboundTag": []string{"dns-in", "probe-in"}, "outboundTag": "proxy-node"})
+	}
+
 	if !o.IPv6 {
 		rules = append(rules, obj{"type": "field", "ip": []string{"::/0"}, "outboundTag": "block"})
+	}
+	if o.BlockQuic {
+		rules = append(rules, obj{"type": "field", "port": "443", "network": "udp", "outboundTag": "block"})
 	}
 	if o.BypassLAN {
 		rules = append(rules, obj{"type": "field", "ip": privateRanges, "outboundTag": "direct"})
@@ -181,7 +239,47 @@ func buildProxyConfig(r Request, httpPort, socksPort, probePort int, user, passw
 	if len(o.Networks) > 0 {
 		rules = append(rules, obj{"type": "field", "ip": o.Networks, "outboundTag": target})
 	}
-	if geo {
+	if o.CustomRules != nil {
+		buckets := []struct {
+			entries []string
+			tag     string
+		}{
+			{o.CustomRules.Block, "block"},
+			{o.CustomRules.Proxy, "proxy-node"},
+			{o.CustomRules.Direct, "direct"},
+		}
+		for _, b := range buckets {
+			var ips, doms []string
+			for _, entry := range b.entries {
+				trimmed := strings.TrimSpace(entry)
+				lower := strings.ToLower(trimmed)
+				if strings.HasPrefix(lower, "ext:") {
+					continue
+				}
+				if (strings.HasPrefix(lower, "geosite:") || strings.HasPrefix(lower, "geoip:")) && (!geo || !cats.knows(trimmed)) {
+					continue
+				}
+				if isCustomRuleAddr(trimmed) {
+					ips = append(ips, trimmed)
+				} else {
+					doms = append(doms, trimmed)
+				}
+			}
+			if len(doms) > 0 {
+				rules = append(rules, obj{"type": "field", "domain": doms, "outboundTag": b.tag})
+			}
+			if len(ips) > 0 {
+				rules = append(rules, obj{"type": "field", "ip": ips, "outboundTag": b.tag})
+			}
+		}
+	}
+	if len(providerRules) > 0 {
+		rules = append(rules, providerRules...)
+	}
+	if geo && o.BlockAds && cats.knows("geosite:category-ads-all") {
+		rules = append(rules, obj{"type": "field", "domain": []string{"geosite:category-ads-all"}, "outboundTag": "block"})
+	}
+	if bypassRU {
 		if fallback == "proxy-node" {
 			rules = append(rules, obj{"type": "field", "domain": proxiedDespiteRussianAddress, "outboundTag": "proxy-node"})
 		}
@@ -196,10 +294,47 @@ func buildProxyConfig(r Request, httpPort, socksPort, probePort int, user, passw
 	if o.IPv6 {
 		strategy = "UseIP"
 	}
-	dnsConfig := obj{"servers": []string{dns}, "queryStrategy": strategy, "tag": "dns-in"}
+	var dnsConfig obj
+	if len(providerDNS) > 0 {
+		servers := append([]any(nil), providerDNS...)
+		if dns != "" {
+			hasRemote := false
+			for _, srv := range servers {
+				var a string
+				switch x := srv.(type) {
+				case string:
+					a = x
+				case obj:
+					a, _ = x["address"].(string)
+				}
+				if strings.EqualFold(a, dns) {
+					hasRemote = true
+					break
+				}
+			}
+			if !hasRemote {
+				servers = append(servers, formatDnsServerEntry(dns))
+			}
+		}
+		pqs := strategy
+		if o.IPv6 && providerQS != "" {
+			pqs = providerQS
+		}
+		dnsConfig = obj{"servers": servers, "enableParallelQuery": true, "queryStrategy": pqs, "tag": "dns-in"}
+	} else if o.DirectDNS != "" {
+		servers := []any{formatDnsServerEntry(dns), formatDnsServerEntry(o.DirectDNS)}
+		dnsConfig = obj{"servers": servers, "queryStrategy": strategy, "tag": "dns-in"}
+	} else {
+		dnsConfig = obj{"servers": []string{dns}, "queryStrategy": strategy, "tag": "dns-in"}
+	}
 	if len(r.dnsHosts) > 0 {
 		dnsConfig["hosts"] = r.dnsHosts
 	}
+	outbounds = append(outbounds,
+		obj{"tag": "direct", "protocol": "freedom", "settings": obj{"domainStrategy": "UseIP"}},
+		obj{"tag": "block", "protocol": "blackhole"},
+		obj{"tag": "dns-out", "protocol": "dns", "settings": obj{"nonIPQuery": "skip"}},
+	)
 	return obj{
 		"log":   obj{"loglevel": "none"},
 		"stats": obj{},
@@ -233,13 +368,8 @@ func buildProxyConfig(r Request, httpPort, socksPort, probePort int, user, passw
 				"settings": obj{"accounts": []obj{{"user": user, "pass": password}}},
 			},
 		},
-		"outbounds": []obj{
-			proxy,
-			{"tag": "direct", "protocol": "freedom", "settings": obj{"domainStrategy": "UseIP"}},
-			{"tag": "block", "protocol": "blackhole"},
-			{"tag": "dns-out", "protocol": "dns", "settings": obj{"nonIPQuery": "skip"}},
-		},
-		"routing": obj{"domainStrategy": "IPIfNonMatch", "rules": rules},
+		"outbounds": outbounds,
+		"routing":   obj{"domainStrategy": "IPIfNonMatch", "rules": rules},
 	}
 }
 
@@ -338,6 +468,9 @@ func runProxyWorker() {
 				document = json.RawMessage(`{"outbounds":[{"tag":"direct-forward","protocol":"freedom","settings":{"domainStrategy":"UseIP"}}]}`)
 			}
 			parsed, err := serial.LoadJSONConfig(bytes.NewReader(document))
+			if err == nil && !next.Disconnect {
+				err = ensureFragmentOutbounds(instance, parsed)
+			}
 			if err == nil {
 				handler, e := prepareLiveOutbound(instance, parsed)
 				if e == nil && next.Group != nil {

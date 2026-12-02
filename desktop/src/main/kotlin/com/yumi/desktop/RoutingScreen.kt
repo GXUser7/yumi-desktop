@@ -7,13 +7,11 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.TooltipArea
 import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -29,6 +27,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.automirrored.rounded.AltRoute
+import androidx.compose.material.icons.automirrored.rounded.Rule
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -50,6 +50,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -59,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mydrop.vpn.core.model.AppSettings
+import com.mydrop.vpn.core.model.CustomRules
 import com.mydrop.vpn.shared.R
 import com.mydrop.vpn.ui.theme.LocalSemanticColors
 import com.mydrop.vpn.ui.theme.MonoStyle
@@ -238,12 +241,18 @@ internal object RoutingRuleParser {
 
 /* ── Main Split Tunneling screen ──────────────────────────────────────────────────────────── */
 
+internal enum class SitesPanelTab { ModeSites, CustomRules }
+
+internal val LocalInitialRoutingTab = staticCompositionLocalOf { SitesPanelTab.ModeSites }
+
 @Composable
 internal fun RoutingPage(m: DesktopModel) {
     val current by m.desktop.state.collectAsState()
     val settings by m.settings.settings.collectAsState()
     val status by m.collectUiStatus()
     val known by m.knownApps.collectAsState()
+    val initialTab = LocalInitialRoutingTab.current
+    var rightTab by remember(initialTab) { mutableStateOf(initialTab) }
     var picking by remember { mutableStateOf(false) }
     var bulkEditing by remember { mutableStateOf(false) }
 
@@ -259,7 +268,7 @@ internal fun RoutingPage(m: DesktopModel) {
 
         if (twoColumn) {
             Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                RoutingHeaderIsland(m, current, compact = false)
+                RoutingHeaderIsland(m, current, settings, compact = false)
                 AutoBypassBar(m, current, settings, status)
                 Row(
                     Modifier.weight(1f).fillMaxWidth(),
@@ -273,9 +282,12 @@ internal fun RoutingPage(m: DesktopModel) {
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                         onOpenPicker = { picking = true },
                     )
-                    SitesRulePanel(
+                    SitesAndRulesPanel(
                         m = m,
                         current = current,
+                        settings = settings,
+                        activeTab = rightTab,
+                        onSelectTab = { rightTab = it },
                         useLazy = true,
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                         onOpenBulk = { bulkEditing = true },
@@ -292,7 +304,7 @@ internal fun RoutingPage(m: DesktopModel) {
                         .padding(end = 12.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    RoutingHeaderIsland(m, current, compact = compact)
+                    RoutingHeaderIsland(m, current, settings, compact = compact)
                     AutoBypassBar(m, current, settings, status)
                     AppsRulePanel(
                         m = m,
@@ -302,9 +314,12 @@ internal fun RoutingPage(m: DesktopModel) {
                         modifier = Modifier.fillMaxWidth(),
                         onOpenPicker = { picking = true },
                     )
-                    SitesRulePanel(
+                    SitesAndRulesPanel(
                         m = m,
                         current = current,
+                        settings = settings,
+                        activeTab = rightTab,
+                        onSelectTab = { rightTab = it },
                         useLazy = false,
                         modifier = Modifier.fillMaxWidth(),
                         onOpenBulk = { bulkEditing = true },
@@ -352,13 +367,15 @@ internal fun RoutingPage(m: DesktopModel) {
 private fun RoutingHeaderIsland(
     m: DesktopModel,
     current: DesktopSettings,
+    settings: AppSettings,
     compact: Boolean,
 ) {
     val totalActiveRules = current.activeRules().activeRuleCount
+    val customCount = settings.customRules.size
     val exceptSavedCount = current.rulesFor(SplitMode.ExceptSelected).ruleCount
     val onlySavedCount = current.rulesFor(SplitMode.OnlySelected).ruleCount
-    val summaryText = remember(current.splitMode, totalActiveRules, m.strings.russian) {
-        when (current.splitMode) {
+    val summaryText = remember(current.splitMode, totalActiveRules, customCount, m.strings.russian) {
+        val base = when (current.splitMode) {
             SplitMode.ExceptSelected -> if (totalActiveRules == 0) {
                 m.strings.get(R.string.routing_summary_all_vpn)
             } else {
@@ -370,7 +387,9 @@ private fun RoutingHeaderIsland(
                 m.strings.get(R.string.routing_summary_only_rules, m.strings.plural(R.plurals.routing_rules_count, totalActiveRules))
             }
         }
+        if (customCount > 0) m.strings.get(R.string.routing_summary_with_custom, base, customCount) else base
     }
+    val hasActiveRules = totalActiveRules > 0 || customCount > 0
     val kickerText = m.strings.get(
         if (current.splitMode == SplitMode.ExceptSelected) R.string.routing_kicker_except
         else R.string.routing_kicker_only,
@@ -409,13 +428,13 @@ private fun RoutingHeaderIsland(
                     )
                 }
                 if (!narrowHeader) {
-                    SummaryAndPriorityRow(m, summaryText, hasActiveRules = totalActiveRules > 0)
+                    SummaryAndPriorityRow(m, summaryText, hasActiveRules = hasActiveRules)
                 } else {
                     PriorityTooltipButton(m)
                 }
             }
             if (narrowHeader) {
-                ActiveSummaryPill(summaryText, hasActiveRules = totalActiveRules > 0)
+                ActiveSummaryPill(summaryText, hasActiveRules = hasActiveRules)
             }
             ModeSegmentedControl(
                 m = m,
@@ -625,8 +644,9 @@ private fun ModeSegment(
     }
 }
 
-/* ── Compact Automatic Bypass Presets Bar (LAN + Russia & Geo DB) ─────────────────────────── */
+/* ── Compact Automatic Bypass & Traffic Filters Bar (LAN + Russia/GeoDB + v1.1.0 filters) ─── */
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AutoBypassBar(
     m: DesktopModel,
@@ -637,8 +657,8 @@ private fun AutoBypassBar(
     GlassPanel(
         Modifier.fillMaxWidth(),
         shape = TileShape,
-        padding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
-        spacing = 10.dp,
+        padding = PaddingValues(horizontal = 18.dp, vertical = 11.dp),
+        spacing = 9.dp,
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val sideBySide = maxWidth >= 740.dp
@@ -649,7 +669,7 @@ private fun AutoBypassBar(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     LanBypassRow(m, settings, Modifier.weight(0.95f))
-                    Box(Modifier.width(1.dp).height(40.dp).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)))
+                    Box(Modifier.width(1.dp).height(38.dp).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)))
                     RussiaBypassRow(m, current, status, Modifier.weight(1.25f))
                 }
             } else {
@@ -659,6 +679,108 @@ private fun AutoBypassBar(
                     RussiaBypassRow(m, current, status, Modifier.fillMaxWidth())
                 }
             }
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f))
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            RoutingFilterTogglePill(
+                label = m.strings.get(R.string.settings_provider_routing),
+                tooltip = m.strings.get(R.string.settings_provider_routing_subtitle),
+                icon = Icons.AutoMirrored.Rounded.AltRoute,
+                checked = settings.providerRouting,
+                modifier = Modifier.testTag("routing-provider-switch"),
+                onToggle = { enabled -> m.changeSettings({ it.copy(providerRouting = enabled) }, true) },
+            )
+            RoutingFilterTogglePill(
+                label = m.strings.get(R.string.settings_block_quic),
+                tooltip = m.strings.get(R.string.settings_block_quic_subtitle),
+                icon = Icons.Rounded.Bolt,
+                checked = settings.blockQuic,
+                modifier = Modifier.testTag("routing-quic-switch"),
+                onToggle = { enabled -> m.changeSettings({ it.copy(blockQuic = enabled) }, true) },
+            )
+            RoutingFilterTogglePill(
+                label = m.strings.get(R.string.settings_block_ads),
+                tooltip = m.strings.get(R.string.settings_block_ads_subtitle),
+                icon = Icons.Rounded.Block,
+                checked = settings.blockAds,
+                modifier = Modifier.testTag("routing-ads-switch"),
+                onToggle = { enabled -> m.changeSettings({ it.copy(blockAds = enabled) }, true) },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RoutingFilterTogglePill(
+    label: String,
+    tooltip: String,
+    icon: ImageVector,
+    checked: Boolean,
+    modifier: Modifier = Modifier,
+    onToggle: (Boolean) -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val scheme = MaterialTheme.colorScheme
+    val light = isLightTheme()
+    val container by animateColorAsState(
+        when {
+            checked -> scheme.primaryContainer.copy(alpha = if (light) 0.92f else 0.78f)
+            hovered -> scheme.onSurface.copy(alpha = 0.10f)
+            else -> scheme.onSurface.copy(alpha = 0.055f)
+        },
+        colorTween(),
+        label = "routing-filter-bg",
+    )
+    val content by animateColorAsState(
+        if (checked) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+        colorTween(),
+        label = "routing-filter-fg",
+    )
+    TooltipArea(
+        tooltip = {
+            Surface(shape = RowShape, color = scheme.inverseSurface, shadowElevation = 6.dp) {
+                Text(
+                    tooltip,
+                    Modifier.widthIn(max = 320.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.inverseOnSurface,
+                )
+            }
+        },
+        delayMillis = 280,
+        tooltipPlacement = TooltipPlacement.ComponentRect(Alignment.BottomStart, Alignment.BottomStart, DpOffset(0.dp, 8.dp)),
+    ) {
+        Row(
+            modifier
+                .semantics { toggleableState = if (checked) ToggleableState.On else ToggleableState.Off }
+                .pressMorph(interaction)
+                .clip(PillShape)
+                .background(container)
+                .hoverable(interaction)
+                .clickable(interaction, indication = null, role = Role.Switch) { onToggle(!checked) }
+                .padding(start = 10.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                if (checked) Icons.Rounded.Check else icon,
+                null,
+                Modifier.size(15.dp),
+                tint = if (checked) scheme.primary else content,
+            )
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                color = content,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -1077,13 +1199,16 @@ private fun AppRuleRow(
     }
 }
 
-/* ── Sites & IP Rules Panel ───────────────────────────────────────────────────────────────── */
+/* ── Unified Sites & Custom Rules Panel ───────────────────────────────────────────────────── */
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SitesRulePanel(
+private fun SitesAndRulesPanel(
     m: DesktopModel,
     current: DesktopSettings,
+    settings: AppSettings,
+    activeTab: SitesPanelTab,
+    onSelectTab: (SitesPanelTab) -> Unit,
     useLazy: Boolean,
     modifier: Modifier,
     onOpenBulk: () -> Unit,
@@ -1194,49 +1319,452 @@ private fun SitesRulePanel(
         })
     }
 
-    GlassPanel(modifier, padding = PaddingValues(18.dp), spacing = 12.dp) {
+    GlassPanel(modifier, padding = PaddingValues(18.dp), spacing = 11.dp) {
         RuleSectionHeader(
-            title = m.strings.get(R.string.routing_sites_title),
-            directionBadge = directionLabel(m, current.splitMode, current.sitesEnabled),
-            count = allRules.size,
-            enabled = current.sitesEnabled,
+            title = m.strings.get(R.string.routing_sites_panel_title),
+            directionBadge = if (activeTab == SitesPanelTab.ModeSites) {
+                directionLabel(m, current.splitMode, current.sitesEnabled)
+            } else {
+                m.strings.get(R.string.routing_tab_custom_rules)
+            },
+            count = if (activeTab == SitesPanelTab.ModeSites) allRules.size else settings.customRules.size,
+            enabled = if (activeTab == SitesPanelTab.ModeSites) current.sitesEnabled else true,
             switchTag = "routing-sites-switch",
+            showSwitch = activeTab == SitesPanelTab.ModeSites,
             onToggleEnabled = { enabled -> m.changeDesktop({ d -> d.updateActiveRules { r -> r.copy(sitesEnabled = enabled) } }) },
             extraActions = {
-                TooltipArea(
-                    tooltip = {
-                        Surface(shape = PillShape, color = MaterialTheme.colorScheme.inverseSurface, shadowElevation = 6.dp) {
-                            Text(
-                                m.strings.get(R.string.routing_sites_bulk_action),
-                                Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.inverseOnSurface,
-                            )
-                        }
-                    },
-                    delayMillis = 300,
-                    tooltipPlacement = TooltipPlacement.ComponentRect(Alignment.TopCenter, Alignment.BottomCenter, DpOffset(0.dp, (-8).dp)),
-                ) {
-                    PanelIconButton(
-                        icon = Icons.Rounded.EditNote,
-                        contentDescription = m.strings.get(R.string.routing_sites_bulk_action),
-                        modifier = Modifier.testTag("routing-sites-bulk"),
-                        size = 38.dp,
-                        onClick = onOpenBulk,
-                    )
+                if (activeTab == SitesPanelTab.ModeSites) {
+                    TooltipArea(
+                        tooltip = {
+                            Surface(shape = PillShape, color = MaterialTheme.colorScheme.inverseSurface, shadowElevation = 6.dp) {
+                                Text(
+                                    m.strings.get(R.string.routing_sites_bulk_action),
+                                    Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                                )
+                            }
+                        },
+                        delayMillis = 300,
+                        tooltipPlacement = TooltipPlacement.ComponentRect(Alignment.TopCenter, Alignment.BottomCenter, DpOffset(0.dp, (-8).dp)),
+                    ) {
+                        PanelIconButton(
+                            icon = Icons.Rounded.EditNote,
+                            contentDescription = m.strings.get(R.string.routing_sites_bulk_action),
+                            modifier = Modifier.testTag("routing-sites-bulk"),
+                            size = 38.dp,
+                            onClick = onOpenBulk,
+                        )
+                    }
                 }
             },
         )
 
-        AnimatedVisibility(
-            visible = !current.sitesEnabled,
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically(),
+        SitesTabSegmentedRow(
+            m = m,
+            activeTab = activeTab,
+            modeSitesCount = allRules.size,
+            modeSitesEnabled = current.sitesEnabled,
+            customRulesCount = settings.customRules.size,
+            onSelectTab = onSelectTab,
+        )
+
+        if (activeTab == SitesPanelTab.CustomRules) {
+            CustomRulesContent(
+                m = m,
+                settings = settings,
+                useLazy = useLazy,
+                modifier = if (useLazy) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth(),
+            )
+        } else {
+            AnimatedVisibility(
+                visible = !current.sitesEnabled,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                PausedBanner(m.strings.get(R.string.routing_sites_paused_banner))
+            }
+
+            // Unified quick-add bar: auto-detects domains, IPs, CIDRs, and multi-entry paste
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .onPreviewKeyEvent { event ->
+                                if (event.type == KeyEventType.KeyDown && event.key == Key.Enter) {
+                                    submitQuickAdd()
+                                    true
+                                } else false
+                            },
+                    ) {
+                        GlassField(
+                            value = input,
+                            onValueChange = { input = it; inputError = null },
+                            modifier = Modifier.fillMaxWidth().testTag("routing-site-input"),
+                            placeholder = m.strings.get(R.string.routing_sites_input_placeholder),
+                            leading = Icons.Rounded.Language,
+                            isError = inputError != null,
+                            singleLineHeight = 40.dp,
+                            textStyle = MaterialTheme.typography.bodyMedium,
+                            trailing = if (input.isNotEmpty()) {
+                                {
+                                    PanelIconButton(
+                                        Icons.Rounded.Close,
+                                        m.strings.get(R.string.action_clear),
+                                        size = 28.dp,
+                                    ) { input = ""; inputError = null }
+                                }
+                            } else null,
+                        )
+                    }
+                    val canAdd = input.isNotBlank()
+                    val addInteraction = remember { MutableInteractionSource() }
+                    Box(
+                        Modifier
+                            .size(40.dp)
+                            .testTag("routing-site-add")
+                            .pressMorph(addInteraction, canAdd)
+                            .clip(CircleShape)
+                            .background(
+                                if (canAdd) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
+                            )
+                            .clickable(addInteraction, indication = null, enabled = canAdd, role = Role.Button, onClick = ::submitQuickAdd),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Rounded.Add,
+                            m.strings.get(R.string.action_add),
+                            Modifier.size(20.dp),
+                            tint = if (canAdd) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                        )
+                    }
+                }
+                if (inputError != null) {
+                    Text(
+                        inputError!!,
+                        Modifier.padding(start = 12.dp).testTag("routing-site-error"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            // Compact type filter pills + search toggle for larger lists
+            if (allRules.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SmallFilterChip(
+                        label = "${m.strings.get(R.string.routing_sites_filter_all)} · ${allRules.size}",
+                        selected = filter == SiteFilter.All,
+                        modifier = Modifier.testTag("routing-sites-filter-all"),
+                    ) { filter = SiteFilter.All }
+                    if (current.domains.isNotEmpty()) {
+                        SmallFilterChip(
+                            label = "${m.strings.get(R.string.routing_sites_filter_domains)} · ${current.domains.size}",
+                            selected = filter == SiteFilter.Domains,
+                            modifier = Modifier.testTag("routing-sites-filter-domains"),
+                        ) { filter = SiteFilter.Domains }
+                    }
+                    if (current.networks.isNotEmpty()) {
+                        SmallFilterChip(
+                            label = "${m.strings.get(R.string.routing_sites_filter_networks)} · ${current.networks.size}",
+                            selected = filter == SiteFilter.Networks,
+                            modifier = Modifier.testTag("routing-sites-filter-networks"),
+                        ) { filter = SiteFilter.Networks }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (allRules.size >= 4 || searchOpen) {
+                        PanelIconButton(
+                            icon = if (searchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
+                            contentDescription = m.strings.get(R.string.routing_sites_search_placeholder),
+                            modifier = Modifier.testTag("routing-sites-search-toggle"),
+                            size = 30.dp,
+                            checked = searchOpen,
+                        ) {
+                            searchOpen = !searchOpen
+                            if (!searchOpen) searchQuery = ""
+                        }
+                    }
+                }
+                AnimatedVisibility(visible = searchOpen) {
+                    GlassField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        modifier = Modifier.fillMaxWidth().testTag("routing-sites-search"),
+                        placeholder = m.strings.get(R.string.routing_sites_search_placeholder),
+                        leading = Icons.Rounded.Search,
+                        singleLineHeight = 36.dp,
+                        textStyle = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+
+            if (allRules.isEmpty()) {
+                RuleEmptyState(
+                    icon = Icons.Rounded.Language,
+                    title = m.strings.get(R.string.routing_sites_empty_title),
+                    hint = m.strings.get(R.string.routing_sites_empty_hint),
+                    modifier = if (useLazy) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth(),
+                )
+            } else if (visibleRules.isEmpty()) {
+                RuleEmptyState(
+                    icon = Icons.Rounded.SearchOff,
+                    title = m.strings.get(R.string.routing_sites_no_match, searchQuery.trim()),
+                    hint = null,
+                    modifier = if (useLazy) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth(),
+                )
+            } else if (useLazy) {
+                val listState = rememberLazyListState()
+                LaunchedEffect(current.splitMode) {
+                    if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+                        listState.scrollToItem(0)
+                    }
+                }
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize().padding(end = 10.dp).testTag("routing-sites-list"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(visibleRules, key = { it.key }) { rule ->
+                            SiteRuleRow(
+                                m = m,
+                                rule = rule,
+                                alpha = sitesAlpha,
+                                editing = editingKey == rule.key,
+                                editDraft = if (editingKey == rule.key) editDraft else "",
+                                editError = if (editingKey == rule.key) editError else null,
+                                onStartEdit = {
+                                    editingKey = rule.key
+                                    editDraft = rule.value
+                                    editError = null
+                                },
+                                onDraftChange = { editDraft = it; editError = null },
+                                onCommitEdit = { commitEdit(rule) },
+                                onCancelEdit = { editingKey = null; editError = null },
+                                onRemove = { removeRule(rule) },
+                            )
+                        }
+                    }
+                    VerticalScrollbar(rememberScrollbarAdapter(listState), Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+                }
+            } else {
+                Column(Modifier.fillMaxWidth().testTag("routing-sites-list"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    visibleRules.forEach { rule ->
+                        key(rule.key) {
+                            SiteRuleRow(
+                                m = m,
+                                rule = rule,
+                                alpha = sitesAlpha,
+                                editing = editingKey == rule.key,
+                                editDraft = if (editingKey == rule.key) editDraft else "",
+                                editError = if (editingKey == rule.key) editError else null,
+                                onStartEdit = {
+                                    editingKey = rule.key
+                                    editDraft = rule.value
+                                    editError = null
+                                },
+                                onDraftChange = { editDraft = it; editError = null },
+                                onCommitEdit = { commitEdit(rule) },
+                                onCancelEdit = { editingKey = null; editError = null },
+                                onRemove = { removeRule(rule) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SitesTabSegmentedRow(
+    m: DesktopModel,
+    activeTab: SitesPanelTab,
+    modeSitesCount: Int,
+    modeSitesEnabled: Boolean,
+    customRulesCount: Int,
+    onSelectTab: (SitesPanelTab) -> Unit,
+) {
+    val light = isLightTheme()
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(38.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(scheme.onSurface.copy(alpha = if (light) 0.05f else 0.065f))
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        SitesTabPill(
+            label = m.strings.get(R.string.routing_tab_mode_sites),
+            count = modeSitesCount,
+            countMuted = !modeSitesEnabled,
+            selected = activeTab == SitesPanelTab.ModeSites,
+            modifier = Modifier.weight(1f).fillMaxHeight().testTag("routing-tab-mode-sites"),
+            onClick = { onSelectTab(SitesPanelTab.ModeSites) },
+        )
+        SitesTabPill(
+            label = m.strings.get(R.string.routing_tab_custom_rules),
+            count = customRulesCount,
+            countMuted = false,
+            selected = activeTab == SitesPanelTab.CustomRules,
+            modifier = Modifier.weight(1f).fillMaxHeight().testTag("routing-tab-custom-rules"),
+            onClick = { onSelectTab(SitesPanelTab.CustomRules) },
+        )
+    }
+}
+
+@Composable
+private fun SitesTabPill(
+    label: String,
+    count: Int,
+    countMuted: Boolean,
+    selected: Boolean,
+    modifier: Modifier,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val scheme = MaterialTheme.colorScheme
+    val container by animateColorAsState(
+        when {
+            selected -> scheme.primaryContainer
+            hovered -> scheme.onSurface.copy(alpha = 0.06f)
+            else -> Color.Transparent
+        },
+        colorTween(),
+        label = "sites-tab-bg",
+    )
+    val content by animateColorAsState(
+        if (selected) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+        colorTween(),
+        label = "sites-tab-fg",
+    )
+    Row(
+        modifier
+            .semantics { this.selected = selected }
+            .pressMorph(interaction)
+            .clip(RoundedCornerShape(13.dp))
+            .background(container)
+            .hoverable(interaction)
+            .clickable(interaction, indication = null, role = Role.Tab, onClick = onClick)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+    ) {
+        Text(label, style = MaterialTheme.typography.labelLarge, color = content, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (count > 0) {
+            Text(
+                count.toString(),
+                Modifier
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(
+                        when {
+                            selected -> scheme.primary.copy(alpha = if (countMuted) 0.12f else 0.22f)
+                            else -> scheme.onSurface.copy(alpha = 0.08f)
+                        },
+                    )
+                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                style = MonoStyle.copy(fontSize = 11.sp),
+                color = if (selected && !countMuted) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/* ── Custom Rules Tab Content (v1.1.0 Priority Overrides) ─────────────────────────────────── */
+
+@Composable
+private fun CustomRulesContent(
+    m: DesktopModel,
+    settings: AppSettings,
+    useLazy: Boolean,
+    modifier: Modifier,
+) {
+    val s = m.strings
+    var selectedAction by remember { mutableStateOf(CustomRules.Action.Proxy) }
+    var draft by remember { mutableStateOf("") }
+    var rejected by remember { mutableStateOf(false) }
+    var editingEntry by remember(selectedAction) { mutableStateOf<String?>(null) }
+    var editDraft by remember(selectedAction) { mutableStateOf("") }
+    var editError by remember(selectedAction) { mutableStateOf(false) }
+
+    val entries = settings.customRules.of(selectedAction)
+
+    fun submitRule() {
+        if (draft.isBlank()) {
+            rejected = false
+            return
+        }
+        if (m.addCustomRule(selectedAction, draft)) {
+            draft = ""
+            rejected = false
+        } else {
+            rejected = true
+        }
+    }
+
+    fun commitEdit(oldEntry: String) {
+        val normalized = CustomRules.normalize(editDraft)
+        if (normalized == null) {
+            editError = true
+            return
+        }
+        if (normalized != oldEntry) {
+            m.changeSettings({
+                it.copy(customRules = it.customRules.removing(selectedAction, oldEntry).adding(selectedAction, normalized))
+            })
+        }
+        editingEntry = null
+        editDraft = ""
+        editError = false
+    }
+
+    Column(
+        modifier.testTag("custom-rules-panel"),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            s.get(R.string.routing_custom_hint_short),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            PausedBanner(m.strings.get(R.string.routing_sites_paused_banner))
+            CustomRules.Action.entries.forEach { action ->
+                CustomRuleActionChip(
+                    m = m,
+                    action = action,
+                    count = settings.customRules.of(action).size,
+                    selected = selectedAction == action,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        selectedAction = action
+                        rejected = false
+                    },
+                )
+            }
         }
 
-        // Unified quick-add bar: auto-detects domains, IPs, CIDRs, and multi-entry paste
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -1248,58 +1776,58 @@ private fun SitesRulePanel(
                         .weight(1f)
                         .onPreviewKeyEvent { event ->
                             if (event.type == KeyEventType.KeyDown && event.key == Key.Enter) {
-                                submitQuickAdd()
+                                submitRule()
                                 true
                             } else false
                         },
                 ) {
                     GlassField(
-                        value = input,
-                        onValueChange = { input = it; inputError = null },
-                        modifier = Modifier.fillMaxWidth().testTag("routing-site-input"),
-                        placeholder = m.strings.get(R.string.routing_sites_input_placeholder),
-                        leading = Icons.Rounded.Language,
-                        isError = inputError != null,
+                        value = draft,
+                        onValueChange = { draft = it; rejected = false },
+                        modifier = Modifier.fillMaxWidth().testTag("custom-rule-input"),
+                        placeholder = s.get(R.string.custom_rules_input_hint),
+                        leading = Icons.AutoMirrored.Rounded.Rule,
+                        isError = rejected,
                         singleLineHeight = 40.dp,
                         textStyle = MaterialTheme.typography.bodyMedium,
-                        trailing = if (input.isNotEmpty()) {
+                        trailing = if (draft.isNotEmpty()) {
                             {
                                 PanelIconButton(
                                     Icons.Rounded.Close,
-                                    m.strings.get(R.string.action_clear),
+                                    s.get(R.string.action_clear),
                                     size = 28.dp,
-                                ) { input = ""; inputError = null }
+                                ) { draft = ""; rejected = false }
                             }
                         } else null,
                     )
                 }
-                val canAdd = input.isNotBlank()
+                val canAdd = draft.isNotBlank()
                 val addInteraction = remember { MutableInteractionSource() }
                 Box(
                     Modifier
                         .size(40.dp)
-                        .testTag("routing-site-add")
+                        .testTag("custom-rule-add")
                         .pressMorph(addInteraction, canAdd)
                         .clip(CircleShape)
                         .background(
                             if (canAdd) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
                         )
-                        .clickable(addInteraction, indication = null, enabled = canAdd, role = Role.Button, onClick = ::submitQuickAdd),
+                        .clickable(addInteraction, indication = null, enabled = canAdd, role = Role.Button, onClick = ::submitRule),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         Icons.Rounded.Add,
-                        m.strings.get(R.string.action_add),
+                        s.get(R.string.action_add),
                         Modifier.size(20.dp),
                         tint = if (canAdd) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
                     )
                 }
             }
-            if (inputError != null) {
+            if (rejected) {
                 Text(
-                    inputError!!,
-                    Modifier.padding(start = 12.dp).testTag("routing-site-error"),
+                    s.get(R.string.custom_rules_input_error),
+                    Modifier.padding(start = 12.dp).testTag("custom-rule-error"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                     maxLines = 2,
@@ -1308,133 +1836,313 @@ private fun SitesRulePanel(
             }
         }
 
-        // Compact type filter pills + search toggle for larger lists
-        if (allRules.isNotEmpty()) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                SmallFilterChip(
-                    label = "${m.strings.get(R.string.routing_sites_filter_all)} · ${allRules.size}",
-                    selected = filter == SiteFilter.All,
-                    modifier = Modifier.testTag("routing-sites-filter-all"),
-                ) { filter = SiteFilter.All }
-                if (current.domains.isNotEmpty()) {
-                    SmallFilterChip(
-                        label = "${m.strings.get(R.string.routing_sites_filter_domains)} · ${current.domains.size}",
-                        selected = filter == SiteFilter.Domains,
-                        modifier = Modifier.testTag("routing-sites-filter-domains"),
-                    ) { filter = SiteFilter.Domains }
-                }
-                if (current.networks.isNotEmpty()) {
-                    SmallFilterChip(
-                        label = "${m.strings.get(R.string.routing_sites_filter_networks)} · ${current.networks.size}",
-                        selected = filter == SiteFilter.Networks,
-                        modifier = Modifier.testTag("routing-sites-filter-networks"),
-                    ) { filter = SiteFilter.Networks }
-                }
-                Spacer(Modifier.weight(1f))
-                if (allRules.size >= 4 || searchOpen) {
-                    PanelIconButton(
-                        icon = if (searchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
-                        contentDescription = m.strings.get(R.string.routing_sites_search_placeholder),
-                        modifier = Modifier.testTag("routing-sites-search-toggle"),
-                        size = 30.dp,
-                        checked = searchOpen,
-                    ) {
-                        searchOpen = !searchOpen
-                        if (!searchOpen) searchQuery = ""
-                    }
-                }
-            }
-            AnimatedVisibility(visible = searchOpen) {
-                GlassField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    modifier = Modifier.fillMaxWidth().testTag("routing-sites-search"),
-                    placeholder = m.strings.get(R.string.routing_sites_search_placeholder),
-                    leading = Icons.Rounded.Search,
-                    singleLineHeight = 36.dp,
-                    textStyle = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
-
-        if (allRules.isEmpty()) {
+        if (entries.isEmpty()) {
             RuleEmptyState(
-                icon = Icons.Rounded.Language,
-                title = m.strings.get(R.string.routing_sites_empty_title),
-                hint = m.strings.get(R.string.routing_sites_empty_hint),
-                modifier = if (useLazy) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth(),
-            )
-        } else if (visibleRules.isEmpty()) {
-            RuleEmptyState(
-                icon = Icons.Rounded.SearchOff,
-                title = m.strings.get(R.string.routing_sites_no_match, searchQuery.trim()),
-                hint = null,
+                icon = customActionIcon(selectedAction),
+                title = s.get(R.string.custom_rules_empty),
+                hint = s.get(R.string.routing_custom_empty_hint),
                 modifier = if (useLazy) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth(),
             )
         } else if (useLazy) {
             val listState = rememberLazyListState()
-            LaunchedEffect(current.splitMode) {
-                if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
-                    listState.scrollToItem(0)
-                }
-            }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize().padding(end = 10.dp).testTag("routing-sites-list"),
+                    modifier = Modifier.fillMaxSize().padding(end = 10.dp).testTag("custom-rules-list"),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    items(visibleRules, key = { it.key }) { rule ->
-                        SiteRuleRow(
+                    items(entries, key = { "${selectedAction.name}:$it" }) { entry ->
+                        CustomRuleRow(
                             m = m,
-                            rule = rule,
-                            alpha = sitesAlpha,
-                            editing = editingKey == rule.key,
-                            editDraft = if (editingKey == rule.key) editDraft else "",
-                            editError = if (editingKey == rule.key) editError else null,
+                            action = selectedAction,
+                            entry = entry,
+                            editing = editingEntry == entry,
+                            editDraft = if (editingEntry == entry) editDraft else "",
+                            editError = if (editingEntry == entry) editError else false,
                             onStartEdit = {
-                                editingKey = rule.key
-                                editDraft = rule.value
-                                editError = null
+                                editingEntry = entry
+                                editDraft = entry.removePrefix("domain:")
+                                editError = false
                             },
-                            onDraftChange = { editDraft = it; editError = null },
-                            onCommitEdit = { commitEdit(rule) },
-                            onCancelEdit = { editingKey = null; editError = null },
-                            onRemove = { removeRule(rule) },
+                            onDraftChange = { editDraft = it; editError = false },
+                            onCommitEdit = { commitEdit(entry) },
+                            onCancelEdit = { editingEntry = null; editError = false },
+                            onRemove = {
+                                if (editingEntry == entry) editingEntry = null
+                                m.removeCustomRule(selectedAction, entry)
+                            },
                         )
                     }
                 }
                 VerticalScrollbar(rememberScrollbarAdapter(listState), Modifier.align(Alignment.CenterEnd).fillMaxHeight())
             }
         } else {
-            Column(Modifier.fillMaxWidth().testTag("routing-sites-list"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                visibleRules.forEach { rule ->
-                    key(rule.key) {
-                        SiteRuleRow(
+            Column(Modifier.fillMaxWidth().testTag("custom-rules-list"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                entries.forEach { entry ->
+                    key("${selectedAction.name}:$entry") {
+                        CustomRuleRow(
                             m = m,
-                            rule = rule,
-                            alpha = sitesAlpha,
-                            editing = editingKey == rule.key,
-                            editDraft = if (editingKey == rule.key) editDraft else "",
-                            editError = if (editingKey == rule.key) editError else null,
+                            action = selectedAction,
+                            entry = entry,
+                            editing = editingEntry == entry,
+                            editDraft = if (editingEntry == entry) editDraft else "",
+                            editError = if (editingEntry == entry) editError else false,
                             onStartEdit = {
-                                editingKey = rule.key
-                                editDraft = rule.value
-                                editError = null
+                                editingEntry = entry
+                                editDraft = entry.removePrefix("domain:")
+                                editError = false
                             },
-                            onDraftChange = { editDraft = it; editError = null },
-                            onCommitEdit = { commitEdit(rule) },
-                            onCancelEdit = { editingKey = null; editError = null },
-                            onRemove = { removeRule(rule) },
+                            onDraftChange = { editDraft = it; editError = false },
+                            onCommitEdit = { commitEdit(entry) },
+                            onCancelEdit = { editingEntry = null; editError = false },
+                            onRemove = {
+                                if (editingEntry == entry) editingEntry = null
+                                m.removeCustomRule(selectedAction, entry)
+                            },
                         )
                     }
                 }
             }
         }
+    }
+}
+
+private fun customActionIcon(action: CustomRules.Action): ImageVector = when (action) {
+    CustomRules.Action.Proxy -> Icons.Rounded.Shield
+    CustomRules.Action.Direct -> Icons.Rounded.Public
+    CustomRules.Action.Block -> Icons.Rounded.Block
+}
+
+@Composable
+private fun customActionColors(action: CustomRules.Action): Pair<Color, Color> {
+    val scheme = MaterialTheme.colorScheme
+    val semantic = LocalSemanticColors.current
+    val light = isLightTheme()
+    return when (action) {
+        CustomRules.Action.Proxy -> scheme.primaryContainer.copy(alpha = if (light) 0.85f else 0.72f) to scheme.onPrimaryContainer
+        CustomRules.Action.Direct -> semantic.connected.copy(alpha = if (light) 0.16f else 0.22f) to (if (light) scheme.onSurface else semantic.connected)
+        CustomRules.Action.Block -> scheme.errorContainer.copy(alpha = if (light) 0.85f else 0.72f) to scheme.onErrorContainer
+    }
+}
+
+@Composable
+private fun CustomRuleActionChip(
+    m: DesktopModel,
+    action: CustomRules.Action,
+    count: Int,
+    selected: Boolean,
+    modifier: Modifier,
+    onClick: () -> Unit,
+) {
+    val s = m.strings
+    val scheme = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val (activeBg, activeFg) = customActionColors(action)
+    val bg by animateColorAsState(
+        when {
+            selected -> activeBg
+            hovered -> scheme.onSurface.copy(alpha = 0.09f)
+            else -> scheme.onSurface.copy(alpha = 0.055f)
+        },
+        colorTween(),
+        label = "custom-action-bg",
+    )
+    val fg by animateColorAsState(
+        if (selected) activeFg else scheme.onSurfaceVariant,
+        colorTween(),
+        label = "custom-action-fg",
+    )
+    val label = when (action) {
+        CustomRules.Action.Proxy -> s.get(R.string.custom_rules_action_proxy)
+        CustomRules.Action.Direct -> s.get(R.string.custom_rules_action_direct)
+        CustomRules.Action.Block -> s.get(R.string.custom_rules_action_block)
+    }
+    val tag = when (action) {
+        CustomRules.Action.Proxy -> "custom-rule-action-proxy"
+        CustomRules.Action.Direct -> "custom-rule-action-direct"
+        CustomRules.Action.Block -> "custom-rule-action-block"
+    }
+    Row(
+        modifier
+            .testTag(tag)
+            .semantics { this.selected = selected }
+            .pressMorph(interaction)
+            .clip(PillShape)
+            .background(bg)
+            .hoverable(interaction)
+            .clickable(interaction, indication = null, role = Role.Tab, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+    ) {
+        Icon(customActionIcon(action), null, Modifier.size(15.dp), tint = fg)
+        Text(
+            if (count > 0) "$label · $count" else label,
+            style = MaterialTheme.typography.labelMedium,
+            color = fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun CustomRuleRow(
+    m: DesktopModel,
+    action: CustomRules.Action,
+    entry: String,
+    editing: Boolean,
+    editDraft: String,
+    editError: Boolean,
+    onStartEdit: () -> Unit,
+    onDraftChange: (String) -> Unit,
+    onCommitEdit: () -> Unit,
+    onCancelEdit: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val s = m.strings
+    if (editing) {
+        val focus = remember { FocusRequester() }
+        LaunchedEffect(Unit) { focus.requestFocus() }
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .testTag("custom-rule-editing-$entry")
+                .clip(RoundedCornerShape(18.dp))
+                .background(scheme.primaryContainer.copy(alpha = if (isLightTheme()) 0.45f else 0.35f))
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .onPreviewKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown) {
+                                when (event.key) {
+                                    Key.Enter -> { onCommitEdit(); true }
+                                    Key.Escape -> { onCancelEdit(); true }
+                                    else -> false
+                                }
+                            } else false
+                        },
+                ) {
+                    GlassField(
+                        value = editDraft,
+                        onValueChange = onDraftChange,
+                        modifier = Modifier.fillMaxWidth().focusRequester(focus).testTag("custom-rule-edit-input"),
+                        isError = editError,
+                        singleLineHeight = 36.dp,
+                        textStyle = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                PanelIconButton(
+                    icon = Icons.Rounded.Check,
+                    contentDescription = s.get(R.string.routing_sites_save_item),
+                    modifier = Modifier.testTag("custom-rule-edit-save"),
+                    checked = true,
+                    size = 34.dp,
+                    onClick = onCommitEdit,
+                )
+                PanelIconButton(
+                    icon = Icons.Rounded.Close,
+                    contentDescription = s.get(R.string.action_cancel),
+                    modifier = Modifier.testTag("custom-rule-edit-cancel"),
+                    size = 34.dp,
+                    onClick = onCancelEdit,
+                )
+            }
+            if (editError) {
+                Text(
+                    s.get(R.string.custom_rules_input_error),
+                    Modifier.padding(start = 8.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.error,
+                )
+            }
+        }
+        return
+    }
+
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val rowBg by animateColorAsState(
+        scheme.onSurface.copy(alpha = if (hovered) 0.085f else 0.045f),
+        colorTween(),
+        label = "custom-rule-row-bg",
+    )
+    val (badgeBg, badgeFg) = customActionColors(action)
+    val lower = entry.lowercase()
+    val isMono = CustomRules.isAddress(entry) ||
+        lower.startsWith("geosite:") ||
+        lower.startsWith("geoip:") ||
+        lower.startsWith("regexp:")
+    val kindLabel = when {
+        lower.startsWith("domain:") -> s.get(R.string.custom_rules_prefix_domain)
+        lower.startsWith("geosite:") -> "geosite · ${s.get(R.string.routing_custom_kind_geo)}"
+        lower.startsWith("geoip:") -> "geoip · ${s.get(R.string.routing_custom_kind_geo)}"
+        lower.startsWith("full:") -> "full"
+        lower.startsWith("keyword:") -> "keyword"
+        lower.startsWith("regexp:") -> "regexp"
+        CustomRules.isAddress(entry) && '/' in entry -> s.get(R.string.routing_sites_kind_subnet)
+        CustomRules.isAddress(entry) -> s.get(R.string.routing_sites_kind_ip)
+        else -> s.get(R.string.routing_custom_kind_rule)
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .testTag("custom-rule-$entry")
+            .clip(RoundedCornerShape(18.dp))
+            .background(rowBg)
+            .hoverable(interaction)
+            .padding(start = 10.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(badgeBg),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(customActionIcon(action), null, Modifier.size(17.dp), tint = badgeFg)
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                entry.removePrefix("domain:"),
+                style = if (isMono) MonoStyle.copy(fontSize = MaterialTheme.typography.titleSmall.fontSize) else MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                kindLabel,
+                style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        PanelIconButton(
+            icon = Icons.Rounded.Edit,
+            contentDescription = s.get(R.string.routing_sites_edit),
+            modifier = Modifier.testTag("custom-rule-edit-$entry"),
+            size = 32.dp,
+            onClick = onStartEdit,
+        )
+        PanelIconButton(
+            icon = Icons.Rounded.Close,
+            contentDescription = s.get(R.string.action_delete),
+            modifier = Modifier.testTag("custom-rule-remove-$entry"),
+            size = 32.dp,
+            onClick = onRemove,
+        )
     }
 }
 
@@ -1670,6 +2378,7 @@ private fun RuleSectionHeader(
     count: Int,
     enabled: Boolean,
     switchTag: String,
+    showSwitch: Boolean = true,
     onToggleEnabled: (Boolean) -> Unit,
     extraActions: @Composable RowScope.() -> Unit = {},
 ) {
@@ -1701,11 +2410,13 @@ private fun RuleSectionHeader(
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             extraActions()
-            Switch(
-                checked = enabled,
-                onCheckedChange = onToggleEnabled,
-                modifier = Modifier.testTag(switchTag),
-            )
+            if (showSwitch) {
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = onToggleEnabled,
+                    modifier = Modifier.testTag(switchTag),
+                )
+            }
         }
     }
 }
@@ -1792,18 +2503,12 @@ private fun SmallFilterChip(
         colorTween(),
         label = "small-chip-fg",
     )
-    val ring by animateColorAsState(
-        if (selected) scheme.primary.copy(alpha = 0.55f) else Color.Transparent,
-        colorTween(),
-        label = "small-chip-ring",
-    )
     Box(
         modifier
             .semantics { this.selected = selected }
             .pressMorph(interaction)
             .clip(PillShape)
             .background(bg)
-            .border(BorderStroke(1.dp, ring), PillShape)
             .clickable(interaction, indication = null, role = Role.Tab, onClick = onClick)
             .padding(horizontal = 11.dp, vertical = 5.dp),
     ) {

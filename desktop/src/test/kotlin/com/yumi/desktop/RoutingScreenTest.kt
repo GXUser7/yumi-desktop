@@ -302,4 +302,92 @@ class RoutingScreenTest {
             directory.deleteRecursively()
         }
     }
+
+    @Test fun v110RoutingFilterTogglesAndCustomRulesTabWorkCleanlyWithoutCardClutter() {
+        val directory = Files.createTempDirectory("yumi-routing-v110-").toFile()
+        seedDemo(directory)
+        val model = DesktopModel(DemoBackend(), directory)
+        model.settings.update {
+            it.copy(
+                language = AppLanguage.English,
+                themeMode = ThemeMode.Dark,
+                providerRouting = true,
+                blockQuic = true,
+                blockAds = false,
+            )
+        }
+        try {
+            runComposeUiTest {
+                setContent {
+                    CompositionLocalProvider(LocalAnimationsActive provides false, LocalBackdropDispatcher provides Dispatchers.Unconfined) {
+                        Box(Modifier.requiredSize(1080.dp, 720.dp)) { YumiApp(model, Page.Routing) }
+                    }
+                }
+                fun textField(tag: String) = onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag(tag)))
+
+                // v1.1.0 filter pills live cleanly inside AutoBypassBar.
+                onNodeWithTag("routing-provider-switch").assertIsDisplayed().assertIsOn().performClick()
+                waitUntil { !model.settings.value.providerRouting }
+                onNodeWithTag("routing-provider-switch").assertIsOff()
+
+                onNodeWithTag("routing-quic-switch").assertIsDisplayed().assertIsOn().performClick()
+                waitUntil { !model.settings.value.blockQuic }
+                onNodeWithTag("routing-quic-switch").assertIsOff()
+
+                onNodeWithTag("routing-ads-switch").assertIsDisplayed().assertIsOff().performClick()
+                waitUntil { model.settings.value.blockAds }
+                onNodeWithTag("routing-ads-switch").assertIsOn()
+
+                val opts = ConnectRequestFactory.options(model.settings.value, model.desktop.value)
+                assertFalse(opts.blockQuic)
+                assertTrue(opts.blockAds)
+
+                // Unified right-panel tab switches cleanly from Mode Sites to Custom Rules.
+                onNodeWithTag("routing-tab-mode-sites").assertIsSelected()
+                onNodeWithTag("routing-tab-custom-rules").assertIsDisplayed().performClick()
+                onNodeWithTag("routing-tab-custom-rules").assertIsSelected()
+                onNodeWithTag("custom-rules-panel").assertIsDisplayed()
+
+                // Invalid entry shows inline error without mutating settings.
+                textField("custom-rule-input").performTextInput("not a valid rule")
+                onNodeWithTag("custom-rule-add").performClick()
+                onNodeWithTag("custom-rule-error").assertIsDisplayed()
+                assertTrue(model.settings.value.customRules.isEmpty)
+
+                // Add Proxy rule (domain) and geosite rule.
+                textField("custom-rule-input").performTextReplacement("youtube.com")
+                onNodeWithTag("custom-rule-add").performClick()
+                waitUntil { "domain:youtube.com" in model.settings.value.customRules.proxy }
+                onNodeWithTag("custom-rule-domain:youtube.com").assertIsDisplayed()
+
+                // Switch to Direct action and add geosite:category-ru.
+                onNodeWithTag("custom-rule-action-direct").performClick()
+                textField("custom-rule-input").performTextReplacement("geosite:category-ru")
+                onNodeWithTag("custom-rule-add").performClick()
+                waitUntil { "geosite:category-ru" in model.settings.value.customRules.direct }
+                onNodeWithTag("custom-rule-geosite:category-ru").assertIsDisplayed()
+
+                // Switch to Block action, add CIDR, inline edit it, then remove it.
+                onNodeWithTag("custom-rule-action-block").performClick()
+                textField("custom-rule-input").performTextReplacement("198.51.100.0/24")
+                onNodeWithTag("custom-rule-add").performClick()
+                waitUntil { "198.51.100.0/24" in model.settings.value.customRules.block }
+
+                onNodeWithTag("custom-rule-edit-198.51.100.0/24").performClick()
+                textField("custom-rule-edit-input").performTextReplacement("geoip:ru")
+                onNodeWithTag("custom-rule-edit-save").performClick()
+                waitUntil { "geoip:ru" in model.settings.value.customRules.block && "198.51.100.0/24" !in model.settings.value.customRules.block }
+
+                onNodeWithTag("custom-rule-remove-geoip:ru").performClick()
+                waitUntil { model.settings.value.customRules.block.isEmpty() }
+
+                // Switching back to Mode Sites restores the mode sites controls cleanly.
+                onNodeWithTag("routing-tab-mode-sites").performClick()
+                onNodeWithTag("routing-sites-switch").assertIsDisplayed()
+            }
+        } finally {
+            runBlocking { model.close() }
+            directory.deleteRecursively()
+        }
+    }
 }

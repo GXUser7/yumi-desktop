@@ -562,6 +562,37 @@ class PortableModeTest {
         }
     }
 
+    @Test fun portableBackendServesIdleLogsFromPortableStateDirAndLeavesIdleProbeForCliFallback() {
+        val dir = Files.createTempDirectory("yumi-port-v110-").toFile()
+        val dataDir = File(dir, "data").apply { mkdirs() }
+        val serviceDir = File(dataDir, "service").apply { mkdirs() }
+        val fakeExe = File(dir, "yumi-service").apply { writeText("stub") }
+        File(serviceDir, "worker.log").writeText("line 1\nportable worker ready\n")
+        try {
+            val env = PortableEnvironment(enabled = true, rootDirectory = dir, dataDirectory = dataDir)
+            val backend = PortableTunnelBackend(
+                portable = env,
+                serviceExeProvider = { fakeExe },
+                ownerProvider = { "1000" },
+                elevatedCheck = { false },
+            )
+            runBlocking {
+                val logsReply = backend.request(ServiceRequest(command = "logs"))
+                assertEquals("disconnected", logsReply.state)
+                assertEquals("portable", logsReply.mode)
+                assertTrue(logsReply.logs.orEmpty().contains("portable worker ready"))
+
+                val probeReply = backend.request(ServiceRequest(command = "probe"))
+                assertEquals("disconnected", probeReply.state)
+                assertNull(probeReply.probeResults)
+                assertEquals("", backend.activeMode)
+                assertFalse(backend.elevationDeclinedThisSession)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     private data class TarSpec(val name: String, val typeFlag: Char, val data: ByteArray, val linkTarget: String = "")
 
     private fun writeTarGz(out: File, entries: List<TarSpec>) {

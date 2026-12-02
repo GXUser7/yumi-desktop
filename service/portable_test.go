@@ -147,3 +147,52 @@ func TestRunPortableGeoUpdateRequiresPortableStateDirAndDownloadsVerifiedAssets(
 		t.Fatalf("missing downloaded geoip.dat: %v", err)
 	}
 }
+
+func TestBuildProxyConfigSupportsV110Features(t *testing.T) {
+	r := fixture()
+	r.Fragment = &FragmentSpec{Packets: "tlshello", Length: "20-50", Interval: "2-5"}
+	r.Options.BlockQuic = true
+	r.Options.BlockAds = true
+	r.Options.DirectDNS = "8.8.8.8"
+	r.Options.CustomRules = &CustomRulesSpec{
+		Block:  []string{"domain:ads.example"},
+		Proxy:  []string{"domain:proxy.example"},
+		Direct: []string{"198.51.100.0/24"},
+	}
+	r.Options.ProviderProfile = &ProviderProfileSpec{
+		Rules: []ProviderRuleSpec{
+			{Match: map[string]any{"domain": []any{"domain:provider.example"}}, Target: "direct"},
+		},
+	}
+	cats := geoCategories{
+		geoip:   map[string]struct{}{"RU": {}},
+		geosite: map[string]struct{}{"CATEGORY-RU": {}, "CATEGORY-ADS-ALL": {}},
+	}
+	doc := buildProxyConfigWithGeo(r, 18080, 18081, 18082, "u", "p", false, true, cats)
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(encoded)
+	for _, needle := range []string{
+		`"frag-`,
+		`"dialerProxy"`,
+		`"domain:ads.example"`,
+		`"domain:proxy.example"`,
+		`"198.51.100.0/24"`,
+		`"domain:provider.example"`,
+		`"geosite:category-ads-all"`,
+		`"8.8.8.8"`,
+	} {
+		if !strings.Contains(text, needle) {
+			t.Fatalf("expected proxy config to include %s, got %s", needle, text)
+		}
+	}
+	// Validate command decoding preserves v1.1.0 probe/logs alongside portable shutdown.
+	for _, cmd := range []string{"status", "disconnect", "geo_update", "adapters", "shutdown", "logs"} {
+		raw := []byte(`{"version":1,"command":"` + cmd + `"}`)
+		if _, err := decodeRequest(raw); err != nil {
+			t.Fatalf("decodeRequest rejected %q: %v", cmd, err)
+		}
+	}
+}

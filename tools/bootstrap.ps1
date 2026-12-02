@@ -1,3 +1,4 @@
+param([switch]$WintunOnly)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $downloads = Join-Path $projectRoot '.local/downloads'
@@ -12,6 +13,10 @@ Get-VerifiedFile 'https://www.wintun.net/builds/wintun-0.14.1.zip' $wintun '07c2
 Expand-Archive -LiteralPath $wintun -DestinationPath (Join-Path $toolRoot 'wintun') -Force
 Copy-Item -LiteralPath (Join-Path $toolRoot 'wintun/wintun/bin/amd64/wintun.dll') -Destination (Join-Path $projectRoot 'runtime/wintun.dll')
 Copy-Item -LiteralPath (Join-Path $toolRoot 'wintun/wintun/LICENSE.txt') -Destination (Join-Path $projectRoot 'runtime/licenses/Wintun.txt')
+if ($WintunOnly) {
+    Write-Output 'Wintun is ready. No VPN service was installed or started.'
+    return
+}
 $inno = Join-Path $downloads 'innosetup-6.5.3.exe'
 Get-VerifiedFile 'https://github.com/jrsoftware/issrc/releases/download/is-6_5_3/innosetup-6.5.3.exe' $inno '9345ee029faa0b7aed0818c3d5b227699ef9a496cce79e20c19eb9d6ef2e2c2d'
 if (-not (Test-Path -LiteralPath (Join-Path $toolRoot 'inno/ISCC.exe'))) {

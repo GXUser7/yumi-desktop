@@ -57,12 +57,13 @@ HTTPUpgrade or QUIC.
 
 ## Requirements
 
-Windows 10 version 1809 (build 17763) or newer, 64-bit. Nothing else: the installer brings its own
-Java runtime and its own network adapter driver.
+Windows 10 version 1809 (build 17763) or newer, 64-bit. Nothing else: both the installer and the
+portable archive bring their own Java runtime and network adapter driver.
 
-Linux (x86-64, systemd; `.deb` and `.rpm`) and macOS 12 or newer on Apple Silicon (`.dmg` to
-install, `.pkg` for the updater) carry the same feature set: the tunnel, the kill switch, split
-tunnelling, the geo databases, subscriptions, the location mode. See [Linux and macOS](#linux-and-macos).
+Linux (`amd64` / `arm64`, systemd; `.deb`, `.rpm`, and portable `.tar.gz`) and macOS 12 or newer
+(Apple Silicon `.dmg` / `.pkg` and portable `.zip`) carry the same feature set: the tunnel, the kill
+switch, split tunnelling, the geo databases, subscriptions, the location mode. See [Linux and
+macOS](#linux-and-macos) and [Portable edition](#portable-edition).
 
 ## Installing
 
@@ -105,7 +106,48 @@ a unix socket at `/run/yumi/tunnel.sock` in place of the named pipe. The privile
 
 Honest limits: the tray icon needs an AppIndicator-compatible shell (GNOME without the extension
 reports none, and closing the window then quits the app instead of hiding it — the app says so and
-behaves accordingly), and the macOS build is Apple Silicon only.
+behaves accordingly), and CI-published macOS releases are built for Apple Silicon (`arm64`; Intel
+`x64` can be built locally with `tools/build-unix.sh`).
+
+## Portable edition
+
+Every release also ships self-contained portable archives that require no installation and leave no
+system-wide footprint:
+
+| Platform | Archive | How to run |
+|----------|---------|------------|
+| Windows (x64) | `Yumi-Desktop-<version>-windows-x64-portable.zip` | Extract to any writable folder (including a USB drive) and run `Yumi.exe`. |
+| Linux (`amd64`, `arm64`) | `Yumi-Desktop-<version>-linux-<arch>-portable.tar.gz` | Extract and run `./yumi` (POSIX launcher; safe with spaces and symlinks). |
+| macOS (`arm64`, `x64`) | `Yumi-Desktop-<version>-macos-<arch>-portable.zip` | Extract to a writable folder and open `Yumi.app` (see Gatekeeper note below). |
+
+* **Where data is stored** — portable mode activates automatically via the `yumi.portable` marker
+  file beside the app (on macOS, a copy also sits inside `Yumi.app/Contents/Resources/yumi.portable`
+  so dragging `Yumi.app` alone stays portable), or explicitly with `--portable`, `YUMI_PORTABLE=1`,
+  or `YUMI_PORTABLE_DIR=<path>`. All settings, subscriptions, logs, cached updates and service state
+  (`data/service/geo`, `data/service/worker.log`) live inside `./data/` next to the app, with zero
+  writes to `%LOCALAPPDATA%`, `%APPDATA%`, `%ProgramData%`, `~/.config`, `~/.local/share`,
+  `~/Library`, `/etc/systemd` or `/Library/LaunchDaemons`. Launch-at-login is disabled in portable
+  mode so moving the folder never leaves broken startup entries.
+* **TUN vs System Proxy privileges** — portable mode never installs a permanent `YumiTunnel`,
+  `systemd`, or `launchd` service. Connecting starts an ephemeral portable helper
+  (`yumi-service --portable`) tied to the app process with its own isolated IPC and TUN adapter, so
+  it does not interfere with an installed copy of Yumi. Full TUN mode asks once for elevation (UAC,
+  `pkexec`, or the macOS administrator prompt) unless already elevated. If you decline elevation or
+  run without admin rights, Yumi falls back cleanly to unprivileged **System Proxy** mode (local
+  HTTP/SOCKS5 proxy + user-level system proxy settings, restored on disconnect or exit).
+* **macOS Gatekeeper & App Translocation** — because builds are unsigned, macOS sets
+  `com.apple.quarantine` on archives downloaded by a browser and may run `Yumi.app` from a read-only
+  App Translocation path. Move `Yumi.app` (or the extracted folder) in Finder or run:
+  ```sh
+  xattr -dr com.apple.quarantine /path/to/Yumi-Desktop-<version>-macos-arm64-portable
+  ```
+  Then right-click `Yumi.app` → **Open** on first launch. If started from a read-only mount or
+  translocated path, Yumi stays isolated in an ephemeral temporary session directory (never writing
+  to `~/Library`), disables self-update, and shows recovery instructions.
+* **Portable updates** — portable builds check for and download only matching portable archives
+  (`.zip` / `.tar.gz`), verify size and published SHA-256 (plus signature when configured), and swap
+  application files in place while preserving `./data/` verbatim. They never launch `.exe`, `.deb`,
+  `.rpm` or `.pkg` installers.
 
 ## How it is split
 
@@ -223,13 +265,23 @@ Inno Setup). Then:
 
 ```powershell
 $env:JAVA_HOME = 'C:\path\to\jdk-21'
-./tools/bootstrap.ps1                 # once: Wintun and the installer compiler
+./tools/bootstrap.ps1                 # once: Wintun and Inno Setup (or -WintunOnly for portable only)
 ./tools/build.ps1 -GoExe 'C:\path\to\go1.26\bin\go.exe'
 ```
 
 `build.ps1` runs the JVM and Go test suites, builds the service, builds the application image,
-collects every dependency's licence, compiles the installer into `dist/` and prints its SHA-256.
-Pass `-SkipTests` when you are iterating.
+collects every dependency's licence, and writes both the Inno Setup installer and the portable zip
+(plus `.sha256` checksum files) into `dist/`. Pass `-Portable` to build only the portable archive
+(no Inno Setup required), `-InstallerOnly` for only the installer, `-SkipTests` while iterating, or
+`-Offline` to reuse cached Gradle dependencies.
+
+On Linux and macOS:
+
+```bash
+export JAVA_HOME=/path/to/jdk-21
+./tools/build-unix.sh                 # packages + portable archive + .sha256
+./tools/build-unix.sh --portable-only # portable archive only (--packages-only, --skip-tests, --offline)
+```
 
 To run the application alone, without the service — every screen works, only connecting does not:
 
@@ -253,18 +305,22 @@ Gradle. These modes use isolated data and never connect the real tunnel. See
 rendering changes, checks and measurement limits.
 
 Automatic updates run in packaged builds: a check after 15 seconds and every four hours. Installed
-copies download the newest numeric Windows release (including Yumi's published betas), verify its
-size and published SHA-256, and offer installation. **Update automatically** controls background
-checks/downloads and installation on exit; manual checks remain available. A development or portable
-copy offers the release page. Profiles and settings stay in their existing data directory.
+copies download the newest numeric release installer for the host OS, while portable copies download
+only the matching portable archive (`.zip` / `.tar.gz`), verify its size and published SHA-256, and
+apply the update in place while keeping `data/` intact. **Update automatically** controls background
+checks/downloads and installation on exit; manual checks remain available. Development runs and
+read-only/translocated portable copies offer the release page instead. Profiles and settings stay in
+their existing data directory.
 
 For appearance and resume checks, `:desktop:run --args="--ui-demo --ui-resume --ui-palettes"`
 hides and restores the window with the waves visualizer, then captures every palette in light,
 dark and AMOLED modes. See `TODO.md` for the requested work and its verification status.
 
-Every push builds the installer on GitHub Actions (`.github/workflows/installer.yml`) exactly as
-`build.ps1` does, tests included, and keeps it as a workflow artifact. Pushing a tag `v<version>`
-also attaches it, with its SHA-256, to a draft release.
+Every push builds the installers and portable archives on GitHub Actions
+(`.github/workflows/installer.yml`) across Windows, Linux, and macOS exactly as `build.ps1` and
+`build-unix.sh` do, tests included, and keeps them as workflow artifacts. Pushing a tag
+`v<version>` also attaches all installers, portable archives, and their `.sha256` checksums to the
+release.
 
 ## Licence
 

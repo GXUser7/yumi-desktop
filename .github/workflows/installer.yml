@@ -2,13 +2,14 @@ name: installer
 
 # Why this exists: every installer so far was built by hand on one machine, so a fix that landed
 # in the repository reached nobody until someone remembered to rebuild — and several did not. Now
-# every push builds the installer the same way tools/build.ps1 does on a desk, tests included, and
-# a tag publishes it.
+# every push builds the installer and portable archive the same way tools/build.ps1 and
+# tools/build-unix.sh do on a desk, tests included, and a tag publishes them.
 #
 # A pushed tag v<version> — or a manual run given one in `release`, which creates the tag on the
-# commit it built — publishes a stable release for numeric tags, with the installer and its checksum attached,
-# described by docs/releases/v<version>.md with the SHA-256 appended. Without that file the release
-# stays a draft: nothing goes out under the project's name with notes nobody wrote.
+# commit it built — publishes a stable release for numeric tags, with the installers, portable
+# archives, and their SHA-256 checksums attached, described by docs/releases/v<version>.md with
+# the SHA-256 table appended. Without that file the release stays a draft: nothing goes out under
+# the project's name with notes nobody wrote.
 
 on:
   push:
@@ -69,30 +70,52 @@ jobs:
         shell: pwsh
         run: ./tools/bootstrap.ps1
 
-      - name: Tests, service, application, installer
+      - name: Tests, service, application, installer and portable zip
         shell: pwsh
-        run: ./tools/build.ps1 -GoExe (Get-Command go).Source
+        run: ./tools/build.ps1 -GoExe (Get-Command go).Source -IncludePortable
 
-      - name: Checksum
-        id: checksum
+      - name: Verify artifacts and checksums
         shell: pwsh
         run: |
-          $installer = Get-ChildItem dist/*setup.exe | Select-Object -First 1
-          $hash = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash
-          "$hash  $($installer.Name)" | Set-Content -Encoding ascii "dist/$($installer.Name).sha256"
-          "name=$($installer.Name)" >> $env:GITHUB_OUTPUT
-          Write-Output "$hash  $($installer.Name)"
+          $ErrorActionPreference = 'Stop'
+          if (@(Get-ChildItem -Path dist -Directory).Count -gt 0) {
+            throw 'Unexpected directory inside dist/'
+          }
+          $files = @(Get-ChildItem -Path dist -File | Where-Object { $_.Extension -notin '.sha256', '.sig' })
+          if (-not ($files | Where-Object { $_.Name -like 'Yumi-Desktop-*-windows-x64-setup.exe' })) {
+            throw 'Windows installer missing in dist/'
+          }
+          if (-not ($files | Where-Object { $_.Name -like 'Yumi-Desktop-*-windows-x64-portable.zip' })) {
+            throw 'Windows portable zip missing in dist/'
+          }
+          foreach ($file in $files) {
+            $shaPath = "$($file.FullName).sha256"
+            $actual = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (-not (Test-Path -LiteralPath $shaPath)) {
+              [System.IO.File]::WriteAllText($shaPath, "$actual  $($file.Name)`n", [System.Text.Encoding]::ASCII)
+            }
+            $rawBytes = [System.IO.File]::ReadAllBytes($shaPath)
+            if ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF) {
+              throw "Checksum file contains UTF-8 BOM: $shaPath"
+            }
+            $recorded = ([System.IO.File]::ReadAllText($shaPath, [System.Text.Encoding]::ASCII)).Trim()
+            if ($recorded -ne "$actual  $($file.Name)") {
+              throw "Checksum mismatch for $($file.Name): $recorded"
+            }
+            Write-Output $recorded
+          }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.checksum.outputs.name }}
+          name: windows
           path: dist/*
           if-no-files-found: error
 
   # The tunnel service has run on Linux and macOS since 0.3.0, and these jobs build the same
   # product for the same tag: JVM tests (Xvfb lends Linux a display for the tray's real windows),
-  # the service compiled for the host, and the packages. No code is signed anywhere in this
-  # repository — the release notes say so where someone will actually read it.
+  # the service compiled for the host, native packages, and portable archives. tools/build-unix.sh
+  # auto-detects host architecture (linux: amd64/arm64, macOS: arm64/x64). No code is signed
+  # anywhere in this repository — the release notes say so where someone will actually read it.
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -122,8 +145,17 @@ jobs:
           go-version-file: service/go.mod
           cache-dependency-path: service/go.sum
       - uses: gradle/actions/setup-gradle@v4
-      - name: Tests, service, packages
+      - name: Tests, service, packages and portable archive
         run: ./tools/build-unix.sh
+      - name: Verify Linux artifacts and checksums
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/.*version = "\(.*\)".*/\1/p' build.gradle.kts | head -1)
+          ls -la dist
+          test -f "dist/Yumi-Desktop-$VERSION-linux-amd64.deb"
+          test -f "dist/Yumi-Desktop-$VERSION-linux-amd64.rpm"
+          test -f "dist/Yumi-Desktop-$VERSION-linux-amd64-portable.tar.gz"
+          (cd dist && for s in *.sha256; do sha256sum -c "$s"; done)
       - name: Service races and isolated nftables syntax
         run: |
           go -C service test -race ./... -count=1
@@ -167,8 +199,17 @@ jobs:
           go-version-file: service/go.mod
           cache-dependency-path: service/go.sum
       - uses: gradle/actions/setup-gradle@v4
-      - name: Tests, service, packages
+      - name: Tests, service, packages and portable archive
         run: ./tools/build-unix.sh
+      - name: Verify macOS artifacts and checksums
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/.*version = "\(.*\)".*/\1/p' build.gradle.kts | head -1)
+          ls -la dist
+          test -f "dist/Yumi-Desktop-$VERSION-macos-arm64.dmg"
+          test -f "dist/Yumi-Desktop-$VERSION-macos-arm64.pkg"
+          test -f "dist/Yumi-Desktop-$VERSION-macos-arm64-portable.zip"
+          (cd dist && for s in *.sha256; do shasum -a 256 -c "$s"; done)
       - name: Service races and PF syntax
         run: |
           go -C service test -race ./... -count=1
@@ -188,7 +229,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Checked out first: checkout cleans the workspace, and the installer lands in it next.
+      # Checked out first: checkout cleans the workspace, and the installers/portables land next.
       - uses: actions/checkout@v4
         with:
           sparse-checkout: |
@@ -226,21 +267,40 @@ jobs:
             echo "Собрано из $GITHUB_SHA. Описание допишет автор." > release-notes.md
             draft="--draft"
           fi
-          # Every package from every job carries its own checksum file; all of them go into the
-          # notes, each beside the name it answers for. Written on Windows: CRLF tolerated.
+          # Every package and portable archive from every job carries its own checksum file; all of
+          # them go into the notes, each beside the name it answers for. CRLF tolerated.
           printf '\n### Проверка файлов\n\n```\n' >> release-notes.md
           for f in dist/*.sha256; do
             hash=$(tr -d '\r' < "$f" | cut -d' ' -f1)
             printf 'SHA-256  %s  %s\n' "$hash" "$(basename "$f" .sha256)"
           done | sort -k3 >> release-notes.md
-          printf '```\n\nВсе сборки распространяются без кодовой подписи. macOS при первом запуске спросит Gatekeeper — правый клик по приложению → «Открыть». Служба туннеля устанавливается при первом подключении и попросит пароль администратора.\n' >> release-notes.md
+          printf '```\n\nВсе сборки распространяются без кодовой подписи. macOS при первом запуске спросит Gatekeeper — правый клик по приложению → «Открыть». Установленная служба туннеля регистрируется при первом подключении и попросит пароль администратора. Portable-архивы хранят данные в папке `data/` рядом с приложением и не устанавливают системную службу.\n' >> release-notes.md
+          for req in \
+            "Yumi-Desktop-$version-windows-x64-setup.exe" \
+            "Yumi-Desktop-$version-windows-x64-portable.zip" \
+            "Yumi-Desktop-$version-linux-amd64.deb" \
+            "Yumi-Desktop-$version-linux-amd64.rpm" \
+            "Yumi-Desktop-$version-linux-amd64-portable.tar.gz" \
+            "Yumi-Desktop-$version-macos-arm64.dmg" \
+            "Yumi-Desktop-$version-macos-arm64.pkg" \
+            "Yumi-Desktop-$version-macos-arm64-portable.zip"; do
+            [ -f "dist/$req" ] && [ -f "dist/$req.sha256" ] || {
+              echo "Missing expected release asset or checksum: $req" >&2
+              exit 1
+            }
+          done
+          assets=()
+          for f in dist/*; do
+            [ -f "$f" ] && assets+=("$f")
+          done
+          [ "${#assets[@]}" -gt 0 ] || { echo "No release assets found in dist/" >&2; exit 1; }
           # --target names the commit that was built; it creates the tag when a manual run
           # asked for one, and agrees with it when the run came from the tag itself.
           release_flags=(--prerelease)
           if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             release_flags=(--prerelease=false --latest)
           fi
-          gh release create "$TAG" dist/* \
+          gh release create "$TAG" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             $draft "${release_flags[@]}" \

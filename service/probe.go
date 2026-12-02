@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
+	applog "github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
+	xlog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
 	cserial "github.com/xtls/xray-core/common/serial"
@@ -35,6 +37,48 @@ const (
 	defaultProbeTimeout = 5 * time.Second
 	maxProbeTimeout     = 30 * time.Second
 )
+
+// discardLogHandler keeps xray-core's default stdout logger from corrupting --probe JSON output.
+type discardLogHandler struct{}
+
+func (discardLogHandler) Handle(xlog.Message) {}
+
+// probeHostMu serializes ephemeral core.New() hosts because xray-core registers each OutboundManager
+// globally via internet.InitSystemDialer; overlapping probe IPCs would otherwise clobber each other.
+var probeHostMu sync.Mutex
+
+func probeBatchBudget(spec ProbeSpec) time.Duration {
+	timeout := time.Duration(spec.TimeoutMillis) * time.Millisecond
+	if timeout <= 0 {
+		timeout = defaultProbeTimeout
+	} else if timeout < minProbeTimeout {
+		timeout = minProbeTimeout
+	} else if timeout > maxProbeTimeout {
+		timeout = maxProbeTimeout
+	}
+	concurrency := spec.Concurrency
+	if concurrency <= 0 {
+		concurrency = 8
+	} else if concurrency > 16 {
+		concurrency = 16
+	}
+	targets := len(spec.Targets)
+	if targets < 1 {
+		targets = 1
+	}
+	waves := (targets + concurrency - 1) / concurrency
+	if waves < 1 {
+		waves = 1
+	}
+	budget := time.Duration(waves)*timeout + 15*time.Second
+	if floor := timeout*2 + 10*time.Second; budget < floor {
+		budget = floor
+	}
+	if budget > 120*time.Second {
+		budget = 120 * time.Second
+	}
+	return budget
+}
 
 func validateProbeSpec(spec *ProbeSpec) error {
 	if spec == nil {
@@ -79,6 +123,9 @@ func validateProbeSpec(spec *ProbeSpec) error {
 }
 
 func runProbeCLI() error {
+	// Silence xray-core's init()-registered stdout logger before creating any core instance so
+	// stdout contains strictly the JSON array payload parsed by DesktopModel.
+	xlog.RegisterHandler(discardLogHandler{})
 	input, err := io.ReadAll(io.LimitReader(os.Stdin, maxFrame*4))
 	if err != nil {
 		return err
@@ -96,12 +143,7 @@ func runProbeCLI() error {
 	if resolved, err := outboundInterface(spec.OutboundAdapter); err == nil {
 		outboundIface = resolved
 	}
-	budget := time.Duration(spec.TimeoutMillis) * time.Millisecond
-	if budget <= 0 {
-		budget = defaultProbeTimeout
-	}
-	totalBudget := budget*4 + 15*time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), totalBudget)
+	ctx, cancel := context.WithTimeout(context.Background(), probeBatchBudget(spec))
 	defer cancel()
 	results, err := runProbes(ctx, spec, outboundIface)
 	if err != nil {
@@ -110,12 +152,62 @@ func runProbeCLI() error {
 	return json.NewEncoder(os.Stdout).Encode(results)
 }
 
+func outboundTargetsLoopback(out map[string]any) bool {
+	if out == nil {
+		return false
+	}
+	isLoopbackHost := func(raw string) bool {
+		h := strings.TrimSuffix(strings.Trim(strings.TrimSpace(raw), "[]"), ".")
+		if strings.EqualFold(h, "localhost") {
+			return true
+		}
+		ip, err := netip.ParseAddr(h)
+		return err == nil && ip.Unmap().IsLoopback()
+	}
+	var check func(node any) bool
+	check = func(node any) bool {
+		switch v := node.(type) {
+		case map[string]any:
+			for k, val := range v {
+				switch k {
+				case "address":
+					if s, ok := val.(string); ok && isLoopbackHost(s) {
+						return true
+					}
+				case "endpoint":
+					if s, ok := val.(string); ok {
+						if h, _, err := net.SplitHostPort(s); err == nil && isLoopbackHost(h) {
+							return true
+						}
+					}
+				default:
+					if check(val) {
+						return true
+					}
+				}
+			}
+		case []any:
+			for _, item := range v {
+				if check(item) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	settings, ok := out["settings"]
+	return ok && check(settings)
+}
+
 func attachOutboundInterface(out map[string]any, ifaceName string) {
 	if out == nil || ifaceName == "" {
 		return
 	}
 	protocol, _ := out["protocol"].(string)
 	if protocol == "wireguard" {
+		return
+	}
+	if outboundTargetsLoopback(out) {
 		return
 	}
 	stream, _ := out["streamSettings"].(map[string]any)
@@ -324,8 +416,18 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 		return nil, err
 	}
 
+	probeHostMu.Lock()
+	defer probeHostMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	hostCfg := &core.Config{
 		App: []*cserial.TypedMessage{
+			cserial.ToTypedMessage(&applog.Config{
+				ErrorLogType:  applog.LogType_None,
+				AccessLogType: applog.LogType_None,
+			}),
 			cserial.ToTypedMessage(&dispatcher.Config{}),
 			cserial.ToTypedMessage(&proxyman.InboundConfig{}),
 			cserial.ToTypedMessage(&proxyman.OutboundConfig{}),
@@ -341,18 +443,6 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 		return nil, err
 	}
 
-	targetsJSON, err := json.Marshal(obj{"outbounds": preparedTargets})
-	if err != nil {
-		return nil, err
-	}
-	targetsCfg, err := confserial.LoadJSONConfig(bytes.NewReader(targetsJSON))
-	if err != nil {
-		return nil, err
-	}
-	if err := rewriteHysteriaProbeOutbounds(targetsCfg); err != nil {
-		return nil, err
-	}
-
 	results := make([]ProbeResultItem, len(spec.Targets))
 	for i, target := range spec.Targets {
 		results[i] = ProbeResultItem{ID: target.ID, Millis: -1}
@@ -365,10 +455,9 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 	}
 	jobs := make(chan job, len(spec.Targets))
 	for i, target := range spec.Targets {
-		var obCfg *core.OutboundHandlerConfig
-		if i < len(targetsCfg.Outbound) {
-			obCfg = targetsCfg.Outbound[i]
-		}
+		// Load each target individually so one malformed node (e.g. bad UUID/key) fails only
+		// itself instead of aborting the entire probe batch.
+		obCfg := loadProbeOutboundConfig(preparedTargets[i])
 		jobs <- job{index: i, id: target.ID, cfg: obCfg}
 	}
 	close(jobs)
@@ -407,6 +496,21 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 	return results, nil
 }
 
+func loadProbeOutboundConfig(ob obj) *core.OutboundHandlerConfig {
+	raw, err := json.Marshal(obj{"outbounds": []obj{ob}})
+	if err != nil {
+		return nil
+	}
+	cfg, err := confserial.LoadJSONConfig(bytes.NewReader(raw))
+	if err != nil || len(cfg.Outbound) == 0 {
+		return nil
+	}
+	if err := rewriteHysteriaProbeOutbounds(cfg); err != nil {
+		return nil
+	}
+	return cfg.Outbound[0]
+}
+
 func measureProbeHandler(
 	parent context.Context,
 	handler xoutbound.Handler,
@@ -438,18 +542,28 @@ func measureProbeHandler(
 				opts := pipe.OptionsFromContext(dispatchCtx)
 				ur, uw := pipe.New(opts...)
 				dr, dw := pipe.New(opts...)
+				// cnc.Connection.SetDeadline is a no-op; interrupt all pipe ends when reqCtx expires
+				// so blackholed/stalled servers unblock immediately without leaking goroutines.
+				stopInterrupt := context.AfterFunc(connCtx, func() {
+					common.Interrupt(ur)
+					common.Interrupt(uw)
+					common.Interrupt(dr)
+					common.Interrupt(dw)
+				})
 				go handler.Dispatch(dispatchCtx, &transport.Link{Reader: ur, Writer: dw})
 				raw := cnc.NewConnection(
 					cnc.ConnectionInputMulti(uw),
 					cnc.ConnectionOutputMulti(dr),
 					cnc.ConnectionOnClose(closeFunc(func() error {
+						stopInterrupt()
 						connCancel()
+						common.Interrupt(ur)
 						common.Interrupt(uw)
+						common.Interrupt(dr)
 						common.Interrupt(dw)
 						return nil
 					})),
 				)
-				_ = raw.SetDeadline(time.Now().Add(timeout))
 				connsMu.Lock()
 				conns = append(conns, raw)
 				connsMu.Unlock()

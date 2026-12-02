@@ -896,8 +896,12 @@ private interface Dwm : Library {
 
 internal fun effectiveRequestTimeout(request: ServiceRequest, defaultMillis: Long): Long =
     if (request.command == "probe") {
-        val perNode = request.probe?.timeoutMillis?.toLong() ?: 5_000L
-        maxOf(defaultMillis, perNode * 4L + 15_000L).coerceIn(30_000L, 120_000L)
+        val probe = request.probe
+        val perNode = probe?.timeoutMillis?.toLong()?.coerceAtLeast(500L) ?: 5_000L
+        val targets = probe?.targets?.size?.coerceAtLeast(1) ?: 1
+        val concurrency = probe?.concurrency?.coerceIn(1, 16) ?: 8
+        val waves = (targets + concurrency - 1) / concurrency
+        maxOf(defaultMillis, perNode * waves + 20_000L).coerceIn(30_000L, 120_000L)
     } else {
         defaultMillis
     }
@@ -906,13 +910,18 @@ fun probeServiceExecutable(): File? {
     DesktopPlatform.serviceExecutable()?.takeIf { it.isFile }?.let { return it }
     val windows = System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)
     val binary = if (windows) "yumi-service.exe" else "yumi-service"
+    val launcherDir = System.getProperty("jpackage.app-path")?.let(::File)?.parentFile
     val cwd = File(System.getProperty("user.dir") ?: ".")
-    val candidates = listOf(
-        File(cwd, "runtime/$binary"),
-        File(cwd, "../runtime/$binary"),
-        File(cwd, "service/$binary"),
-        File(cwd, "../service/$binary"),
-    )
+    val candidates = buildList {
+        if (launcherDir != null) {
+            add(File(launcherDir, "service/$binary"))
+            add(File(launcherDir, "app/resources/service/$binary"))
+        }
+        add(File(cwd, "runtime/$binary"))
+        add(File(cwd, "../runtime/$binary"))
+        add(File(cwd, "service/$binary"))
+        add(File(cwd, "../service/$binary"))
+    }
     return candidates.firstOrNull { it.isFile && (windows || it.canExecute()) }
 }
 

@@ -267,12 +267,14 @@ object ConnectRequestFactory {
         concurrency: Int = 8,
     ): ProbeSpec {
         val usable = nodes.filter { XrayConfigFactory.unsupported(it) == null }.distinctBy { it.id }
-        val targets = usable.map { node ->
-            ProbeTargetSpec(
-                id = node.id,
-                outbound = XrayConfigFactory.buildDesktopOutbound(node, settings),
-                fragment = XrayConfigFactory.effectiveFragment(node, settings)?.toSpec(),
-            )
+        val targets = usable.mapNotNull { node ->
+            runCatching {
+                ProbeTargetSpec(
+                    id = node.id,
+                    outbound = XrayConfigFactory.buildDesktopOutbound(node, settings),
+                    fragment = XrayConfigFactory.effectiveFragment(node, settings)?.toSpec(),
+                )
+            }.getOrNull()
         }
         val probeUrl = settings.probeUrl.trim().takeIf { ProbeTargets.isValidProbeUrl(it) }
             ?: ProbeTargets.DEFAULT_URL

@@ -21,14 +21,24 @@ import kotlin.random.Random
 object ServerAddressResolver {
 
     const val DEFAULT_DOH = "https://1.1.1.1/dns-query"
+    private const val SECONDARY_DOH = "https://8.8.8.8/dns-query"
     private const val TIMEOUT_MILLIS = 3_000
     private const val MIN_TTL_SECONDS = 60
     private const val MAX_TTL_SECONDS = 3_600
+    private const val NEGATIVE_TTL_MILLIS = 30_000L
+    private const val ENDPOINT_BACKOFF_MILLIS = 60_000L
 
     private data class CacheKey(val dohUrl: String, val host: String)
-    private data class Entry(val address: String, val expiresAtMillis: Long)
+    private data class Entry(val address: String?, val expiresAtMillis: Long)
+
+    private sealed interface QueryResult {
+        data class Found(val address: String, val ttlSeconds: Int) : QueryResult
+        data object NoRecord : QueryResult
+        data object TransportError : QueryResult
+    }
 
     private val cache = ConcurrentHashMap<CacheKey, Entry>()
+    private val endpointBackoffUntil = ConcurrentHashMap<String, Long>()
 
     /**
      * Validates a DoH endpoint URL: must be `https://`, carry a valid non-blank host, and must not
@@ -82,31 +92,60 @@ object ServerAddressResolver {
         val now = System.currentTimeMillis()
         cache[key]?.takeIf { it.expiresAtMillis > now }?.let { return it.address }
 
-        val (address, ttl) = runCatching { query(normalizedHost, effectiveDoh) }.getOrNull() ?: return null
-        val ttlMillis = ttl.coerceIn(MIN_TTL_SECONDS, MAX_TTL_SECONDS) * 1_000L
-        cache[key] = Entry(address, now + ttlMillis)
-        return address
+        val candidates = if (effectiveDoh == DEFAULT_DOH) {
+            listOf(DEFAULT_DOH, SECONDARY_DOH)
+        } else {
+            listOf(effectiveDoh)
+        }
+        for (endpoint in candidates) {
+            val backoff = endpointBackoffUntil[endpoint]
+            if (backoff != null && backoff > now) continue
+            when (val outcome = query(normalizedHost, endpoint)) {
+                is QueryResult.Found -> {
+                    val ttlMillis = outcome.ttlSeconds.coerceIn(MIN_TTL_SECONDS, MAX_TTL_SECONDS) * 1_000L
+                    cache[key] = Entry(outcome.address, now + ttlMillis)
+                    return outcome.address
+                }
+                QueryResult.NoRecord -> {
+                    cache[key] = Entry(null, now + NEGATIVE_TTL_MILLIS)
+                    return null
+                }
+                QueryResult.TransportError -> {
+                    endpointBackoffUntil[endpoint] = now + ENDPOINT_BACKOFF_MILLIS
+                }
+            }
+        }
+        cache[key] = Entry(null, now + NEGATIVE_TTL_MILLIS)
+        return null
     }
 
     internal fun clearCache() {
         cache.clear()
+        endpointBackoffUntil.clear()
     }
 
-    private fun query(host: String, dohUrl: String): Pair<String, Int>? {
+    private fun query(host: String, dohUrl: String): QueryResult {
         val id = Random.nextInt(0, 0xFFFF)
         val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(buildQuestion(id, host))
         val separator = if ('?' in dohUrl) '&' else '?'
         val url = URL("$dohUrl${separator}dns=$encoded")
-        val connection = url.openConnection() as HttpURLConnection
+        val connection = try {
+            url.openConnection() as HttpURLConnection
+        } catch (_: Exception) {
+            return QueryResult.TransportError
+        }
         connection.instanceFollowRedirects = false
         connection.connectTimeout = TIMEOUT_MILLIS
         connection.readTimeout = TIMEOUT_MILLIS
         connection.useCaches = false
         connection.setRequestProperty("Accept", "application/dns-message")
         return try {
-            if (connection.responseCode != 200) return null
+            if (connection.responseCode != 200) return QueryResult.TransportError
             val body = connection.inputStream.use { it.readBytes() }
-            parseFirstAddress(body, id)
+            val parsed = parseFirstAddress(body, id)
+            if (parsed != null) QueryResult.Found(parsed.first, parsed.second) else QueryResult.NoRecord
+        } catch (_: Exception) {
+            QueryResult.TransportError
         } finally {
             connection.disconnect()
         }

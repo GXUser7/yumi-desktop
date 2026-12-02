@@ -207,4 +207,37 @@ class LatencyTesterCoreProbeTest {
             assertEquals("hy-domain.example", coreResolvedIps["domain-hy2"])
         }
     }
+
+    @Test
+    fun `url test resolves unique domains in parallel before invoking core prober`() = runBlocking {
+        val nodes = List(12) { idx ->
+            vlessNode("n-$idx", server = "host-$idx.example.com", port = 443)
+        }
+        val resolveHook: (ProxyNode, String) -> ProxyNode = { node, _ ->
+            Thread.sleep(150)
+            node.copy(server = "198.51.100.1", tls = node.tls?.copy(serverName = node.server))
+        }
+        val probedServers = ConcurrentHashMap<String, String>()
+        val prober = CoreProber { batch, _, _, _, onResult ->
+            batch.forEach {
+                probedServers[it.id] = it.server
+                onResult(it.id, 28)
+            }
+        }
+        val tester = LatencyTester(
+            settingsProvider = { AppSettings(pingMode = PingMode.UrlTest, resolveServerAddress = true) },
+            coreProber = prober,
+            resolveNode = resolveHook,
+        )
+
+        val started = System.nanoTime()
+        val results = tester.measureAll(nodes, PingMode.UrlTest)
+        val elapsedMillis = (System.nanoTime() - started) / 1_000_000L
+
+        assertEquals(12, results.size)
+        assertTrue(results.all { !it.failed && it.millis == 28 })
+        assertTrue(probedServers.values.all { it == "198.51.100.1" })
+        // 12 * 150ms sequentially would take >= 1800ms; parallel resolution completes in ~1 wave.
+        assertTrue("expected parallel DoH pre-resolution, took ${elapsedMillis}ms", elapsedMillis < 1_200L)
+    }
 }

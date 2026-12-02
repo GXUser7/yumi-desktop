@@ -197,10 +197,10 @@ class RoutingAppsTest {
                     }
                 }
 
-                onNodeWithTag("routing-apps-switch").performScrollTo().assertIsOn()
-                onNodeWithTag("routing-sites-switch").performScrollTo().assertIsOn()
+                onNodeWithTag("routing-apps-switch").assertIsDisplayed().assertIsOn()
+                onNodeWithTag("routing-sites-switch").assertIsDisplayed().assertIsOn()
 
-                onNodeWithTag("routing-apps-switch").performScrollTo().performClick()
+                onNodeWithTag("routing-apps-switch").performClick()
                 waitUntil { !model.desktop.value.applicationsEnabled }
                 onNodeWithTag("routing-apps-switch").assertIsOff()
                 onNodeWithTag("routing-app-chrome.exe").performScrollTo().assertIsDisplayed()
@@ -209,7 +209,7 @@ class RoutingAppsTest {
                 assertEquals(listOf("example.com"), afterAppsOff.domains)
                 assertEquals(listOf("192.0.2.0/24"), afterAppsOff.networks)
 
-                onNodeWithTag("routing-sites-switch").performScrollTo().performClick()
+                onNodeWithTag("routing-sites-switch").performClick()
                 waitUntil { !model.desktop.value.sitesEnabled }
                 onNodeWithTag("routing-sites-switch").assertIsOff()
                 val afterBothOff = ConnectRequestFactory.options(model.settings.value, model.desktop.value)
@@ -221,8 +221,8 @@ class RoutingAppsTest {
                 assertEquals(listOf("192.0.2.0/24"), model.desktop.value.networks)
                 capture("routing-switches-off")
 
-                onNodeWithTag("routing-apps-switch").performScrollTo().performClick()
-                onNodeWithTag("routing-sites-switch").performScrollTo().performClick()
+                onNodeWithTag("routing-apps-switch").performClick()
+                onNodeWithTag("routing-sites-switch").performClick()
                 waitUntil { model.desktop.value.applicationsEnabled && model.desktop.value.sitesEnabled }
                 val afterBothOn = ConnectRequestFactory.options(model.settings.value, model.desktop.value)
                 assertEquals(listOf("chrome.exe"), afterBothOn.applications)

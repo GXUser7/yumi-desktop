@@ -1,0 +1,45 @@
+package com.mydrop.vpn.data
+
+import com.mydrop.vpn.core.model.AppLanguage
+import com.mydrop.vpn.shared.R
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class StringsParityTest {
+    @Test fun russianAndEnglishStringTablesShareAllKeysAndFormatRoutingStrings() {
+        val ruText = checkNotNull(Strings::class.java.getResourceAsStream("/strings-ru.json")).bufferedReader().use { it.readText() }
+        val enText = checkNotNull(Strings::class.java.getResourceAsStream("/strings-en.json")).bufferedReader().use { it.readText() }
+        val ruObj = Json.parseToJsonElement(ruText).jsonObject
+        val enObj = Json.parseToJsonElement(enText).jsonObject
+
+        // Every non-plural string key must exist in both languages and be non-blank.
+        val ruRegular = ruObj.keys.filter { '.' !in it }.toSet()
+        val enRegular = enObj.keys.filter { '.' !in it }.toSet()
+        assertEquals("RU and EN regular string keys must match", ruRegular, enRegular)
+        for (key in ruRegular) {
+            assertFalse("RU string $key must not be blank", ruObj.getValue(key).jsonPrimitive.content.isBlank())
+            assertFalse("EN string $key must not be blank", enObj.getValue(key).jsonPrimitive.content.isBlank())
+        }
+
+        // Every plural base ID must exist in both languages.
+        val ruPluralBases = ruObj.keys.filter { '.' in it }.map { it.substringBefore('.') }.toSet()
+        val enPluralBases = enObj.keys.filter { '.' in it }.map { it.substringBefore('.') }.toSet()
+        assertEquals("RU and EN plural IDs must match", ruPluralBases, enPluralBases)
+
+        // Exercise routing strings and plurals in both languages.
+        val ru = Strings { AppLanguage.Russian }
+        val en = Strings { AppLanguage.English }
+        for (s in listOf(ru, en)) {
+            assertFalse(s.get(R.string.routing_page_title).startsWith("#"))
+            assertTrue(s.get(R.string.routing_summary_except_rules, s.plural(R.plurals.routing_rules_count, 3)).contains("3"))
+            assertTrue(s.get(R.string.routing_sites_bulk_error_line, 2, "bad").contains("2"))
+            assertTrue(s.plural(R.plurals.routing_apps_count, 1).contains("1"))
+            assertTrue(s.plural(R.plurals.routing_sites_count, 5).contains("5"))
+        }
+    }
+}

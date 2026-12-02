@@ -1,16 +1,20 @@
 package com.yumi.desktop
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollbarAdapter
-import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -21,15 +25,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.mydrop.vpn.shared.R
 import com.yumi.desktop.model.RuleValidation
 import com.yumi.desktop.platform.AppCatalog
 import com.yumi.desktop.platform.DesktopApp
@@ -42,32 +55,34 @@ import javax.swing.JFileChooser
 import javax.swing.filechooser.FileNameExtensionFilter
 
 /*
- * Choosing applications for split tunnelling, the way Clash lets you: type a name, or pick it.
- *
- * The list is everything Yumi could find on the machine — what is running now first, then what is
- * installed — with the program's own icon, the name people know it by and the process name the
- * rule is written with. Typing filters it; typing something it does not have offers to add exactly
- * what was typed as a process name, so a program that is not installed yet, or lives somewhere no
- * list reaches, is one Enter away. The file dialog is still there for the rare case, as the last
- * resort it should always have been.
+ * Choosing applications for split tunnelling: search, filter by running/selected, type any
+ * process name directly, or browse for an executable as a last resort.
  */
+
+private enum class AppPickerFilter { All, Running, Selected }
 
 @Composable
 fun AppPickerDialog(m: DesktopModel, selected: List<String>, onDone: (List<String>) -> Unit, onDismiss: () -> Unit) {
     var chosen by remember { mutableStateOf(selected) }
     var query by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf(AppPickerFilter.All) }
     var apps by remember { mutableStateOf<List<DesktopApp>?>(null) }
     LaunchedEffect(Unit) { apps = m.discoverApps() }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
-    val chosenKeys = chosen.map { it.lowercase() }.toSet()
+    val chosenKeys = remember(chosen) { chosen.map { it.lowercase() }.toSet() }
 
-    val visible = remember(apps, query) {
+    val visible = remember(apps, query, filter, chosenKeys) {
         val all = apps.orEmpty()
+        val byTab = when (filter) {
+            AppPickerFilter.All -> all
+            AppPickerFilter.Running -> all.filter { it.running }
+            AppPickerFilter.Selected -> all.filter { it.process.lowercase() in chosenKeys }
+        }
         val needle = query.trim().lowercase()
-        if (needle.isEmpty()) all else all.filter { needle in it.name.lowercase() || needle in it.process.lowercase() }
+        if (needle.isEmpty()) byTab else byTab.filter { needle in it.name.lowercase() || needle in it.process.lowercase() }
     }
-    // What typing would add: the text as a process name, unless the list already has it.
+    // What typing would add: the text as a process name, unless the catalog already has it.
     val typed = remember(query, apps) {
         runCatching { RuleValidation.application(query) }.getOrNull()
             ?.takeIf { query.isNotBlank() && apps.orEmpty().none { a -> a.process.equals(it, true) } }
@@ -78,72 +93,160 @@ fun AppPickerDialog(m: DesktopModel, selected: List<String>, onDone: (List<Strin
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
-            Modifier.width(620.dp).heightIn(max = 720.dp),
+            Modifier
+                .widthIn(max = 620.dp)
+                .fillMaxWidth(0.92f)
+                .heightIn(max = 680.dp)
+                .testTag("app-picker-dialog"),
             shape = RoundedCornerShape(Radii.extraLargeIncreased),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
-            Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Kicker(m.text("Раздельное туннелирование", "Split tunnelling"))
-                    Text(m.text("Приложения", "Applications"), style = MaterialTheme.typography.displaySmall)
+            Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Kicker(m.strings.get(R.string.routing_picker_kicker))
+                    Text(m.strings.get(R.string.routing_apps_title), style = MaterialTheme.typography.displaySmall)
                 }
-                Box(Modifier.onPreviewKeyEvent { event ->
-                    // Enter adds what was typed, the way a command palette would.
-                    if (event.key == Key.Enter && typed != null) { toggle(typed); query = ""; true } else false
-                }) {
+                Box(
+                    Modifier.onPreviewKeyEvent { event ->
+                        if (event.type == KeyEventType.KeyDown && event.key == Key.Enter && typed != null) {
+                            toggle(typed)
+                            query = ""
+                            true
+                        } else false
+                    },
+                ) {
                     GlassField(
-                        query,
-                        { query = it },
-                        Modifier.fillMaxWidth().focusRequester(focus),
-                        placeholder = m.text("Найти или вписать имя, например chrome.exe", "Search, or type a name like chrome.exe"),
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier.fillMaxWidth().focusRequester(focus).testTag("app-picker-search"),
+                        placeholder = m.strings.get(R.string.routing_picker_search),
                         leading = Icons.Rounded.Search,
+                        singleLineHeight = 44.dp,
+                        textStyle = MaterialTheme.typography.bodyMedium,
+                        trailing = if (query.isNotEmpty()) {
+                            {
+                                PanelIconButton(
+                                    Icons.Rounded.Close,
+                                    m.strings.get(R.string.action_clear),
+                                    size = 30.dp,
+                                ) { query = "" }
+                            }
+                        } else null,
                     )
                 }
-                if (typed != null) PickerRow(
-                    icon = null,
-                    title = m.text("Добавить «$typed»", "Add “$typed”"),
-                    subtitle = m.text("Правило по имени процесса — как в Clash", "A rule by process name, as in Clash"),
-                    checked = typed.lowercase() in chosenKeys,
-                    leading = Icons.Rounded.Add,
-                ) { toggle(typed); query = "" }
 
-                Box(Modifier.weight(1f, fill = false).heightIn(min = 120.dp)) {
+                // Quick filter pills: All / Running / Selected
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    PickerFilterChip(
+                        label = m.strings.get(R.string.routing_picker_filter_all),
+                        selected = filter == AppPickerFilter.All,
+                        modifier = Modifier.testTag("app-picker-filter-all"),
+                    ) { filter = AppPickerFilter.All }
+                    PickerFilterChip(
+                        label = m.strings.get(R.string.routing_picker_filter_running),
+                        selected = filter == AppPickerFilter.Running,
+                        modifier = Modifier.testTag("app-picker-filter-running"),
+                    ) { filter = AppPickerFilter.Running }
+                    PickerFilterChip(
+                        label = m.strings.get(R.string.routing_picker_filter_selected, chosen.size),
+                        selected = filter == AppPickerFilter.Selected,
+                        modifier = Modifier.testTag("app-picker-filter-selected"),
+                    ) { filter = AppPickerFilter.Selected }
+                    Spacer(Modifier.weight(1f))
+                    if (chosen.isNotEmpty()) {
+                        TextButton(
+                            onClick = { chosen = emptyList() },
+                            modifier = Modifier.testTag("app-picker-clear-all"),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(m.strings.get(R.string.routing_picker_clear), style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+
+                if (typed != null) {
+                    PickerRow(
+                        icon = null,
+                        title = m.strings.get(R.string.routing_picker_add_custom_title, typed),
+                        subtitle = m.strings.get(R.string.routing_picker_add_custom_hint),
+                        checked = typed.lowercase() in chosenKeys,
+                        leading = Icons.Rounded.Add,
+                    ) { toggle(typed); query = "" }
+                }
+
+                Box(Modifier.weight(1f, fill = false).heightIn(min = 140.dp)) {
                     val list = rememberLazyListState()
                     when (val found = apps) {
                         null -> Row(Modifier.fillMaxWidth().padding(24.dp), horizontalArrangement = Arrangement.Center) {
                             LoadingIndicator(color = MaterialTheme.colorScheme.primary)
                         }
-                        else -> LazyColumn(state = list, modifier = Modifier.fillMaxWidth().padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            // What was chosen but is nowhere on the list — typed by hand, or not
-                            // installed right now — stays visible so it can be taken off again.
-                            val loose = chosen.filter { c -> found.none { it.process.equals(c, true) } }
-                            if (query.isBlank() && loose.isNotEmpty()) {
-                                item { Kicker(m.text("Добавлено вручную", "Added by hand"), Modifier.padding(top = 4.dp, bottom = 4.dp)) }
-                                items(loose, key = { "loose-$it" }) { process ->
-                                    PickerRow(null, AppCatalog.prettify(process), process, checked = true, leading = Icons.Rounded.Terminal) { toggle(process) }
+                        else -> LazyColumn(
+                            state = list,
+                            modifier = Modifier.fillMaxWidth().padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            // Manually added entries not present in the catalog remain toggleable here.
+                            val needle = query.trim().lowercase()
+                            val loose = chosen.filter { c ->
+                                found.none { it.process.equals(c, true) } &&
+                                    (filter != AppPickerFilter.Running) &&
+                                    (needle.isEmpty() || needle in c.lowercase() || needle in AppCatalog.prettify(c).lowercase())
+                            }
+                            if (loose.isNotEmpty()) {
+                                item(key = "hdr-loose") {
+                                    Kicker(m.strings.get(R.string.routing_picker_section_manual), Modifier.padding(top = 4.dp, bottom = 4.dp))
+                                }
+                                items(loose, key = { "loose-${it.lowercase()}" }) { process ->
+                                    PickerRow(
+                                        icon = null,
+                                        title = AppCatalog.prettify(process),
+                                        subtitle = process,
+                                        checked = true,
+                                        leading = Icons.Rounded.Terminal,
+                                    ) { toggle(process) }
                                 }
                             }
                             val running = visible.filter { it.running }
                             val installed = visible.filter { !it.running }
                             if (running.isNotEmpty()) {
-                                item { Kicker(m.text("Запущены сейчас", "Running now"), Modifier.padding(top = 8.dp, bottom = 4.dp)) }
-                                items(running, key = { "run-" + it.process.lowercase() }) { app ->
-                                    PickerRow(rememberAppIcon(app.path), app.name, app.process, app.process.lowercase() in chosenKeys) { toggle(app.process) }
+                                item(key = "hdr-running") {
+                                    Kicker(m.strings.get(R.string.routing_picker_section_running), Modifier.padding(top = 8.dp, bottom = 4.dp))
+                                }
+                                items(running, key = { "run-${it.process.lowercase()}" }) { app ->
+                                    PickerRow(
+                                        icon = rememberAppIcon(app.path),
+                                        title = app.name,
+                                        subtitle = app.process,
+                                        checked = app.process.lowercase() in chosenKeys,
+                                    ) { toggle(app.process) }
                                 }
                             }
                             if (installed.isNotEmpty()) {
-                                item { Kicker(m.text("Установлены", "Installed"), Modifier.padding(top = 8.dp, bottom = 4.dp)) }
-                                items(installed, key = { "inst-" + it.process.lowercase() }) { app ->
-                                    PickerRow(rememberAppIcon(app.path), app.name, app.process, app.process.lowercase() in chosenKeys) { toggle(app.process) }
+                                item(key = "hdr-installed") {
+                                    Kicker(m.strings.get(R.string.routing_picker_section_installed), Modifier.padding(top = 8.dp, bottom = 4.dp))
+                                }
+                                items(installed, key = { "inst-${it.process.lowercase()}" }) { app ->
+                                    PickerRow(
+                                        icon = rememberAppIcon(app.path),
+                                        title = app.name,
+                                        subtitle = app.process,
+                                        checked = app.process.lowercase() in chosenKeys,
+                                    ) { toggle(app.process) }
                                 }
                             }
-                            if (visible.isEmpty() && typed == null) item {
-                                Text(
-                                    m.text("Ничего не нашлось. Впиши имя процесса — например, game.exe.", "Nothing found. Type a process name — game.exe, for example."),
-                                    Modifier.padding(16.dp),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                            if (visible.isEmpty() && loose.isEmpty() && typed == null) {
+                                item(key = "empty") {
+                                    Text(
+                                        m.strings.get(R.string.routing_picker_empty),
+                                        Modifier.padding(16.dp),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                     }
@@ -154,10 +257,8 @@ fun AppPickerDialog(m: DesktopModel, selected: List<String>, onDone: (List<Strin
                     TextButton(onClick = {
                         val chooser = JFileChooser()
                         if (DesktopPlatform.isWindows) {
-                            chooser.fileFilter = FileNameExtensionFilter(m.text("Программы Windows (*.exe)", "Windows programs (*.exe)"), "exe")
+                            chooser.fileFilter = FileNameExtensionFilter(m.strings.get(R.string.routing_picker_browse_filter), "exe")
                         } else {
-                            // A mac program is a directory, a Linux one a bare binary; anything the
-                            // file manager shows is a name the rule can carry.
                             chooser.fileSelectionMode = JFileChooser.FILES_AND_DIRECTORIES
                         }
                         val owner = KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow
@@ -171,19 +272,52 @@ fun AppPickerDialog(m: DesktopModel, selected: List<String>, onDone: (List<Strin
                     }) {
                         Icon(Icons.Rounded.FolderOpen, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text(m.text("Обзор…", "Browse…"))
+                        Text(m.strings.get(R.string.routing_picker_browse))
                     }
                     Spacer(Modifier.weight(1f))
                     Text(
-                        m.text("Выбрано: ${chosen.size}", "Chosen: ${chosen.size}"),
+                        m.strings.get(R.string.routing_picker_selected_count, chosen.size),
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    TextButton(onClick = onDismiss) { Text(m.text("Отмена", "Cancel")) }
-                    AccentButton(m.text("Готово", "Done")) { onDone(chosen) }
+                    TextButton(onClick = onDismiss) { Text(m.strings.get(R.string.action_cancel)) }
+                    AccentButton(m.strings.get(R.string.routing_picker_done), Modifier.testTag("app-picker-done")) { onDone(chosen) }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PickerFilterChip(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val scheme = MaterialTheme.colorScheme
+    val bg by animateColorAsState(
+        if (selected) scheme.primaryContainer else scheme.onSurface.copy(alpha = 0.06f),
+        colorTween(),
+        label = "picker-chip-bg",
+    )
+    val fg by animateColorAsState(
+        if (selected) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+        colorTween(),
+        label = "picker-chip-fg",
+    )
+    val ring by animateColorAsState(
+        if (selected) scheme.primary.copy(alpha = 0.6f) else Color.Transparent,
+        colorTween(),
+        label = "picker-chip-ring",
+    )
+    Box(
+        modifier
+            .semantics { this.selected = selected }
+            .pressMorph(interaction)
+            .clip(PillShape)
+            .background(bg)
+            .border(BorderStroke(1.dp, ring), PillShape)
+            .clickable(interaction, indication = null, role = Role.Tab, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = fg, maxLines = 1)
     }
 }
 
@@ -197,10 +331,21 @@ private fun PickerRow(
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val scheme = MaterialTheme.colorScheme
     val container by animateColorAsState(
-        if (checked) MaterialTheme.colorScheme.secondaryContainer else androidx.compose.ui.graphics.Color.Transparent,
+        when {
+            checked -> scheme.primaryContainer.copy(alpha = if (isLightTheme()) 0.85f else 0.65f)
+            hovered -> scheme.onSurface.copy(alpha = 0.06f)
+            else -> Color.Transparent
+        },
         colorTween(),
         label = "picker-row",
+    )
+    val ring by animateColorAsState(
+        if (checked) scheme.primary.copy(alpha = 0.65f) else Color.Transparent,
+        colorTween(),
+        label = "picker-row-ring",
     )
     Row(
         Modifier
@@ -208,6 +353,8 @@ private fun PickerRow(
             .pressMorph(interaction)
             .clip(RowShape)
             .background(container)
+            .border(BorderStroke(1.5.dp, ring), RowShape)
+            .hoverable(interaction)
             .clickable(interaction, indication = null, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -216,7 +363,7 @@ private fun PickerRow(
         AppIcon(icon, leading)
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Checkbox(checked, { onClick() })
     }
@@ -228,13 +375,17 @@ fun AppIcon(
     icon: ImageBitmap?,
     fallback: androidx.compose.ui.graphics.vector.ImageVector = Icons.Rounded.Apps,
     modifier: Modifier = Modifier,
+    size: Dp = 40.dp,
 ) {
+    val corner = if (size <= 36.dp) 11.dp else 12.dp
+    val imageSize = (size.value * 0.7f).dp
+    val fallbackSize = (size.value * 0.54f).dp
     Box(
-        modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f)),
+        modifier.size(size).clip(RoundedCornerShape(corner)).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f)),
         contentAlignment = Alignment.Center,
     ) {
-        if (icon != null) Image(icon, null, Modifier.size(28.dp))
-        else Icon(fallback, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (icon != null) Image(icon, null, Modifier.size(imageSize))
+        else Icon(fallback, null, Modifier.size(fallbackSize), tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

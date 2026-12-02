@@ -396,6 +396,8 @@ fun GlassField(
     shape: androidx.compose.ui.graphics.Shape = if (singleLine) PillShape else RowShape,
     containerColor: Color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (isLightTheme()) 0.05f else 0.07f),
     singleLineHeight: Dp? = null,
+    textStyle: androidx.compose.ui.text.TextStyle = MaterialTheme.typography.bodyLarge,
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
     val ring by animateColorAsState(
@@ -414,7 +416,7 @@ fun GlassField(
             onValueChange = onValueChange,
             singleLine = singleLine,
             minLines = minLines,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+            textStyle = textStyle.copy(color = MaterialTheme.colorScheme.onSurface),
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused },
             decorationBox = { inner ->
@@ -425,20 +427,27 @@ fun GlassField(
                         .clip(shape)
                         .background(containerColor)
                         .border(BorderStroke(1.5.dp, ring), shape)
-                        .padding(horizontal = 18.dp, vertical = if (singleLine && singleLineHeight != null) 0.dp else if (singleLine) 13.dp else 14.dp),
+                        .padding(
+                            start = 16.dp,
+                            end = if (trailing != null) 8.dp else 16.dp,
+                            top = if (singleLine && singleLineHeight != null) 0.dp else if (singleLine) 13.dp else 14.dp,
+                            bottom = if (singleLine && singleLineHeight != null) 0.dp else if (singleLine) 13.dp else 14.dp,
+                        ),
                     verticalAlignment = if (singleLine) Alignment.CenterVertically else Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (leading != null) Icon(leading, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (leading != null) Icon(leading, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     Box(Modifier.weight(1f)) {
                         if (value.isEmpty() && placeholder != null) Text(
                             placeholder,
-                            style = MaterialTheme.typography.bodyLarge,
+                            style = textStyle,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                             maxLines = if (singleLine) 1 else minLines,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         inner()
                     }
+                    if (trailing != null) trailing()
                 }
             },
         )

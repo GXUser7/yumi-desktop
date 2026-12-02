@@ -25,6 +25,7 @@ import javax.imageio.ImageIO
 
 fun main(args: Array<String>) {
     val launchedAt = System.nanoTime()
+    val portable = DesktopPlatform.initializePortable(args)
     val benchmark = "--ui-benchmark" in args
     val preview = "--ui-preview" in args
     val demo = "--ui-demo" in args || benchmark || preview
@@ -51,9 +52,10 @@ fun main(args: Array<String>) {
         smoke -> object:TunnelBackend {
             override suspend fun request(request:ServiceRequest)=ServiceStatus(state="unavailable",error="service_unavailable")
         }
+        portable.enabled -> PortableTunnelBackend(portable)
         else -> if (DesktopPlatform.isWindows) WindowsTunnelBackend() else UnixTunnelBackend()
     }
-    val model=DesktopModel(backend,directory)
+    val model=DesktopModel(backend,directory,portable=portable)
     application {
         val traySupported = remember { java.awt.SystemTray.isSupported() }
         var trayFailed by remember { mutableStateOf(false) }
@@ -75,12 +77,13 @@ fun main(args: Array<String>) {
                 closing = true
                 scope.launch {
                     try {
-                        val shouldUpdate = !smoke && model.desktop.value.autoUpdate && model.updates.installed
+                        val shouldUpdate = !smoke && !portable.isReadOnly && model.desktop.value.autoUpdate && model.updates.installed
                         model.close()
                         if (shouldUpdate) runCatching { launchReadyUpdate(relaunch = false) }
                     } finally {
                         runCatching { lock.release() }
                         runCatching { lockFile.close() }
+                        if (portable.isReadOnly) runCatching { portable.dataDirectory?.deleteRecursively() }
                         exitApplication()
                     }
                 }
@@ -96,6 +99,7 @@ fun main(args: Array<String>) {
                         try { model.close() } finally {
                             runCatching { lock.release() }
                             runCatching { lockFile.close() }
+                            if (portable.isReadOnly) runCatching { portable.dataDirectory?.deleteRecursively() }
                             exitApplication()
                         }
                     } else closing = false
@@ -145,7 +149,7 @@ fun main(args: Array<String>) {
             )
             Separator();Item(strings.text("Выйти","Exit"),onClick=close)
         }
-        Window(onCloseRequest={if(traySupported&&!smoke&&!trayFailed)visible=false else close()},visible=visible,title="Yumi Desktop",state=windowState,icon=icon) {
+        Window(onCloseRequest={if(traySupported&&!smoke&&!trayFailed)visible=false else close()},visible=visible,title=if(portable.enabled) "Yumi Desktop · Portable" else "Yumi Desktop",state=windowState,icon=icon) {
             LaunchedEffect(Unit){window.minimumSize=Dimension(680,600);if(smoke){window.isAlwaysOnTop=true;window.toFront()}}
             LaunchedEffect(activation) { if (activation > 0) restoreApplicationWindow(window) }
             // The title bar is drawn by Windows, not by us, so the only way it stops being the one

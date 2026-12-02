@@ -1,6 +1,7 @@
 package com.yumi.desktop.update
 
 import com.mydrop.vpn.core.model.Version
+import com.yumi.desktop.platform.DesktopPlatform
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.*
@@ -24,22 +25,43 @@ data class DesktopRelease(
     val checksumUrl: String,
     val size: Long,
     val signatureUrl: String? = null,
+    val fileName: String = assetName(version),
 ) {
-    val fileName get() = assetName(version)
     val pageUrl get() = "https://github.com/GXUser7/yumi-desktop/releases/tag/v$version"
 }
 
 /**
- * The asset this build installs, spelled for the platform it runs on; a release carries all of
- * them. Linux picks between the two package formats by the system it finds itself on, the same
- * choice the elevated installer would make.
+ * The asset this build installs, spelled for the platform, architecture, and mode (installed vs
+ * portable) it runs on; a release carries all of them. Linux installed builds pick between deb and
+ * rpm by the system they find themselves on; portable builds always select the portable archive.
  */
-fun assetName(version: String): String = when {
-    System.getProperty("os.name").startsWith("Windows") -> "Yumi-Desktop-$version-windows-x64-setup.exe"
-    System.getProperty("os.name") == "Mac OS X" -> "Yumi-Desktop-$version-macos-arm64.pkg"
-    File("/etc/debian_version").isFile || File("/etc/alpine-release").isFile || File("/etc/lsb-release").isFile ->
-        "Yumi-Desktop-$version-linux-amd64.deb"
-    else -> "Yumi-Desktop-$version-linux-amd64.rpm"
+fun assetName(
+    version: String,
+    portable: Boolean = DesktopPlatform.isPortable,
+    osName: String = System.getProperty("os.name").orEmpty(),
+    osArch: String = System.getProperty("os.arch").orEmpty(),
+    isDebianLike: Boolean = File("/etc/debian_version").isFile || File("/etc/alpine-release").isFile || File("/etc/lsb-release").isFile,
+): String {
+    val arch = osArch.lowercase()
+    val isArm64 = arch == "aarch64" || arch == "arm64"
+    return when {
+        osName.startsWith("Windows", ignoreCase = true) ->
+            if (portable) "Yumi-Desktop-$version-windows-x64-portable.zip"
+            else "Yumi-Desktop-$version-windows-x64-setup.exe"
+        osName.equals("Mac OS X", ignoreCase = true) || osName.contains("Darwin", ignoreCase = true) -> {
+            val macArch = if (isArm64) "arm64" else "x64"
+            if (portable) "Yumi-Desktop-$version-macos-$macArch-portable.zip"
+            else "Yumi-Desktop-$version-macos-$macArch.pkg"
+        }
+        else -> {
+            val linuxArch = if (isArm64) "arm64" else "amd64"
+            when {
+                portable -> "Yumi-Desktop-$version-linux-$linuxArch-portable.tar.gz"
+                isDebianLike -> "Yumi-Desktop-$version-linux-$linuxArch.deb"
+                else -> "Yumi-Desktop-$version-linux-$linuxArch.rpm"
+            }
+        }
+    }
 }
 
 data class VerifiedUpdate(val release: DesktopRelease, val file: File, val sha256: String) {
@@ -95,9 +117,10 @@ class GitHubUpdates(
     private val directory: File,
     private val transport: UpdateTransport,
     private val publicKeyBase64: String = configuredPublicKey(),
+    private val portable: Boolean = DesktopPlatform.isPortable,
 ) : UpdateSource {
     override suspend fun latest(): DesktopRelease? =
-        parseReleases(transport.open(FEED).use { it.readLimited(2_000_000).decodeToString() }, publicKeyBase64)
+        parseReleases(transport.open(FEED).use { it.readLimited(2_000_000).decodeToString() }, publicKeyBase64, portable)
 
     override fun purge() = purgeStale(keepName = null)
 
@@ -182,7 +205,13 @@ class GitHubUpdates(
         }
 
         /** Accept numeric stable releases and legacy beta tags; drafts and unrelated assets never qualify. */
-        fun parseReleases(body: String, publicKeyBase64: String = configuredPublicKey()): DesktopRelease? {
+        fun parseReleases(
+            body: String,
+            publicKeyBase64: String = configuredPublicKey(),
+            portable: Boolean = DesktopPlatform.isPortable,
+            osName: String = System.getProperty("os.name").orEmpty(),
+            osArch: String = System.getProperty("os.arch").orEmpty(),
+        ): DesktopRelease? {
             val requireSignature = publicKeyBase64.isNotBlank()
             val candidates = Json.parseToJsonElement(body).jsonArray.mapNotNull { item ->
                 val release = item.jsonObject
@@ -190,7 +219,7 @@ class GitHubUpdates(
                 val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
                 if (!tag.matches(Regex("v[0-9]+\\.[0-9]+\\.[0-9]+"))) return@mapNotNull null
                 val version = tag.drop(1)
-                val name = assetName(version)
+                val name = assetName(version, portable = portable, osName = osName, osArch = osArch)
                 val assets = release["assets"]?.jsonArray ?: return@mapNotNull null
                 fun asset(file: String) = assets.map { it.jsonObject }.firstOrNull { it["name"]?.jsonPrimitive?.contentOrNull == file }
                 val installer = asset(name) ?: return@mapNotNull null
@@ -210,6 +239,7 @@ class GitHubUpdates(
                     checksumUrl = url(checksum, "$name.sha256") ?: return@mapNotNull null,
                     size = size,
                     signatureUrl = signatureUrl,
+                    fileName = name,
                 )
             }
             return candidates.maxWithOrNull { a, b -> when {

@@ -26,7 +26,9 @@ class DesktopModel(
     private val checkTunnel: suspend (ProbeEndpoint) -> Boolean = DefaultCheckTunnel,
     private val serviceInstaller: (suspend () -> ServiceRepair)? =
         if (backend is UnixTunnelBackend && DesktopPlatform.serviceExecutable() != null) ({ DesktopPlatform.repairService() }) else null,
+    val portable: PortableEnvironment = DesktopPlatform.portableEnvironment(),
 ) {
+    val isPortable get() = portable.enabled
     val canInstallService get() = serviceInstaller != null
     val serviceInstalling = MutableStateFlow(false)
     val message = MutableStateFlow<String?>(null)
@@ -39,9 +41,14 @@ class DesktopModel(
     private var requestedNode: ProxyNode? = null
     val desktop = JsonStore(File(directory, "desktop.json"), DesktopSettings.serializer(), DesktopSettings(), scope)
     val updates = DesktopUpdater(
-        scope, GitHubUpdates(File(directory, "updates"), HttpsUpdateTransport(AppVersion)), desktop.state, AppVersion,
-        installed = DesktopPlatform.installedDirectory() != null,
-        automatic = backend !is DemoBackend && System.getProperty("jpackage.app-path") != null,
+        scope,
+        GitHubUpdates(File(directory, "updates"), HttpsUpdateTransport(AppVersion), portable = portable.enabled),
+        desktop.state,
+        AppVersion,
+        installed = if (portable.enabled) portable.canSelfUpdate else DesktopPlatform.installedDirectory() != null,
+        automatic = backend !is DemoBackend && !portable.isReadOnly && (System.getProperty("jpackage.app-path") != null || portable.enabled),
+        portable = portable.enabled,
+        readOnlyPortable = portable.isReadOnly,
     )
     val strings = Strings { settings.value.language }
     val logs = LogRepository(strings)
@@ -86,6 +93,7 @@ class DesktopModel(
     private val startupRefresh: Job?
     @Volatile private var startupConnectPending = desktop.value.connectOnLaunch
     @Volatile private var settingsReconnectPending = false
+    @Volatile private var proxyFallbackNotified = false
     private val subscriptionService = SubscriptionService(logs, strings, identity = {
         DeviceIdentity(settings.value.deviceId, System.getProperty("os.name"), System.getProperty("os.version"), "Yumi Desktop")
     }, probeEndpoint = { status.value.probe() })
@@ -106,6 +114,20 @@ class DesktopModel(
         // The window never moves the tunnel between servers on its own, whatever a settings file
         // carried over from a phone says.
         if (settings.value.autoFailover) settings.update { it.copy(autoFailover = false) }
+        if (portable.enabled && desktop.value.launchAtLogin) desktop.update { it.copy(launchAtLogin = false) }
+        if (portable.isReadOnly && backend !is DemoBackend) {
+            message.value = when (portable.readOnlyReason) {
+                PortableReadOnlyReason.AppTranslocation -> text(
+                    "Yumi запущен в изолированном режиме macOS (App Translocation) только для чтения — настройки и подписки не сохранятся. Переместите папку Yumi Portable через Finder в другое место или выполните xattr -dr com.apple.quarantine и запустите снова.",
+                    "Yumi is running under macOS App Translocation (read-only) — settings and subscriptions will not be saved. Move the Yumi Portable folder in Finder or run xattr -dr com.apple.quarantine and relaunch.",
+                )
+                PortableReadOnlyReason.ReadOnlyDirectory -> text(
+                    "Папка портативной версии недоступна для записи — настройки и подписки не сохранятся. Переместите папку Yumi в каталог с правами на запись.",
+                    "The portable folder is read-only — settings and subscriptions will not be saved. Move the Yumi folder to a writable location.",
+                )
+                PortableReadOnlyReason.None -> null
+            }
+        }
         // Applications used to be kept as full paths; the rules are process names now.
         val names = desktop.value.applications.mapNotNull { runCatching { RuleValidation.application(it) }.getOrNull() }.distinct()
         if (names != desktop.value.applications) desktop.update { it.copy(applications = names) }
@@ -331,6 +353,27 @@ class DesktopModel(
     private suspend fun connectNode(node: ProxyNode?) {
         if (node == null) { message.value = text("Добавьте подписку и выберите сервер.", "Add a subscription and choose a server."); return }
         settingsReconnectPending = false
+        var startedProxyFallback = false
+        if (backend is PortableTunnelBackend) {
+            serviceInstalling.value = true
+            val outcome = try { backend.ensureStarted() } finally { serviceInstalling.value = false }
+            when (outcome) {
+                PortableHelperStartOutcome.MissingService -> {
+                    updateStatus(ServiceStatus(state = "unavailable", error = "service_missing", mode = "portable"))
+                    return
+                }
+                PortableHelperStartOutcome.Failed -> {
+                    updateStatus(ServiceStatus(state = "unavailable", error = "service_unavailable", mode = "portable"))
+                    message.value = text(
+                        "Не удалось запустить портативный туннель или прокси-режим Yumi.",
+                        "Could not start the portable Yumi tunnel or proxy helper.",
+                    )
+                    return
+                }
+                PortableHelperStartOutcome.StartedProxyFallback -> startedProxyFallback = true
+                PortableHelperStartOutcome.StartedTun, PortableHelperStartOutcome.AlreadyRunning -> Unit
+            }
+        }
         val request = ConnectRequestFactory.create(node, settings.value, desktop.value)
         // Preserve geo/service metadata while the connect command is in flight. Dropping it
         // makes afterStatus mistake the next poll for newly downloaded databases and reconnect.
@@ -342,6 +385,14 @@ class DesktopModel(
             requestedNode = node
             val reply = backend.request(request)
             updateStatus(reply)
+            if (startedProxyFallback && !proxyFallbackNotified) {
+                proxyFallbackNotified = true
+                val endpoint = reply.proxyAddress.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                message.value = text(
+                    "Подключение в портативном режиме системного прокси$endpoint без прав администратора. Для полного TUN-туннеля, килл свитча и раздельного туннелирования приложений нужны права администратора.",
+                    "Connected in portable System Proxy mode$endpoint without administrator privileges. Full TUN mode, kill switch, and per-app split tunneling require administrator privileges.",
+                )
+            }
             if (reply.error == "hot_swap_failed") {
                 if (reply.nodeId != node.id) requestedNode = null
                 val summary = text("Не удалось сменить сервер. Предыдущее соединение сохранено.", "Could not switch servers. The previous connection is still active.")
@@ -370,8 +421,18 @@ class DesktopModel(
         commands.withLock {
             val before = desktop.value
             val previous = ConnectRequestFactory.options(settings.value, before)
-            val next = transform(before)
-            if (next.launchAtLogin != before.launchAtLogin) DesktopPlatform.setLaunchAtLogin(next.launchAtLogin)
+            var next = transform(before)
+            if (next.launchAtLogin != before.launchAtLogin) {
+                if (portable.enabled && next.launchAtLogin) {
+                    next = next.copy(launchAtLogin = false)
+                    message.value = text(
+                        "Автозапуск при входе отключён в портативном режиме, чтобы не оставлять записей в системе и не ломаться при переносе папки.",
+                        "Launch at sign-in is disabled in Portable Mode so Yumi leaves no system entries and does not break when moved.",
+                    )
+                } else if (!portable.enabled) {
+                    DesktopPlatform.setLaunchAtLogin(next.launchAtLogin)
+                }
+            }
             val loweringShield = before.killSwitch && !next.killSwitch
             desktop.update { next }
             if (!next.connectOnLaunch) startupConnectPending = false
@@ -662,6 +723,9 @@ class DesktopModel(
                 commands.withLock {
                     if (status.value.state in listOf("connected", "connecting", "disconnecting") || status.value.killSwitch) {
                         updateStatus(backend.request(ServiceRequest(command = "disconnect")))
+                    }
+                    if (backend is PortableTunnelBackend) {
+                        backend.shutdown()
                     }
                 }
             }

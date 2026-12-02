@@ -24,6 +24,8 @@ class DesktopUpdater(
     val installed: Boolean,
     automatic: Boolean,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    val portable: Boolean = false,
+    val readOnlyPortable: Boolean = false,
 ) {
     private val mutable = MutableStateFlow<DesktopUpdateState>(DesktopUpdateState.Idle)
     val state = mutable.asStateFlow()

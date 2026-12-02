@@ -40,14 +40,33 @@ const (
 )
 
 var (
-	shieldCounter uint64
-	ifaceNameRe   = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,32}$`)
-	shieldTableRe = regexp.MustCompile(`^yumi_shield_[0-9]+(?:_[0-9]+)?$`)
+	shieldCounter         uint64
+	ifaceNameRe           = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,32}$`)
+	shieldTableRe         = regexp.MustCompile(`^yumi_shield_[0-9]+(?:_[0-9]+)?$`)
+	portableShieldTableRe = regexp.MustCompile(`^yumi_portable_shield_[0-9]+(?:_[0-9]+)?$`)
 
 	findNFTPath   = defaultFindNFTPath
 	nftEnv        = func() []string { return []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"} }
 	nftRetryDelay = 50 * time.Millisecond
 )
+
+func isPortableFirewall() bool {
+	return os.Getenv("YUMI_PORTABLE") == "1"
+}
+
+func activeShieldTablePrefix() string {
+	if isPortableFirewall() {
+		return "yumi_portable_shield"
+	}
+	return "yumi_shield"
+}
+
+func activeShieldTablePattern() *regexp.Regexp {
+	if isPortableFirewall() {
+		return portableShieldTableRe
+	}
+	return shieldTableRe
+}
 
 type nftShield struct {
 	nftPath string
@@ -160,7 +179,7 @@ func Enable(ref TunRef, permitLAN bool) (Firewall, error) {
 	if err != nil {
 		return nil, errors.New("nft not found: " + err.Error())
 	}
-	table := fmt.Sprintf("yumi_shield_%d_%d", os.Getpid(), atomic.AddUint64(&shieldCounter, 1))
+	table := fmt.Sprintf("%s_%d_%d", activeShieldTablePrefix(), os.Getpid(), atomic.AddUint64(&shieldCounter, 1))
 	ruleset, err := buildRuleset(table, ref, permitLAN, os.Getuid())
 	if err != nil {
 		return nil, err
@@ -217,9 +236,10 @@ func CleanupLeftovers() error {
 		}
 		return err
 	}
+	pattern := activeShieldTablePattern()
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.Fields(strings.TrimSpace(line))
-		if len(fields) == 3 && fields[0] == "table" && fields[1] == "inet" && shieldTableRe.MatchString(fields[2]) {
+		if len(fields) == 3 && fields[0] == "table" && fields[1] == "inet" && pattern.MatchString(fields[2]) {
 			if err := deleteNFTTable(nftPath, fields[2]); err != nil {
 				return err
 			}

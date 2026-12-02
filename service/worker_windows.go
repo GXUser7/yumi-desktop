@@ -86,7 +86,7 @@ func worker() {
 	initial.Status.ConnectedAt = time.Now().UnixMilli()
 	// The adapter the core just made, for the supervisor's kill switch to let through. Opened
 	// rather than created, so closing the handle leaves the adapter where it is.
-	if adapter, err := wintun.OpenAdapter("Yumi"); err == nil {
+	if adapter, err := wintun.OpenAdapter(tunAdapterName()); err == nil {
 		initial.Status.TunLUID = adapter.LUID()
 		_ = adapter.Close()
 	}
@@ -187,7 +187,7 @@ func worker() {
 }
 
 func cleanAdapter() {
-	adapter, err := wintun.OpenAdapter("Yumi")
+	adapter, err := wintun.OpenAdapter(tunAdapterName())
 	if err != nil {
 		return
 	}

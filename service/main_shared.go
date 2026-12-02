@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -83,10 +84,36 @@ type supervisor struct {
 	geoDir      string
 	geoUpdating bool
 	geoError    string
+
+	// Portable mode runtime state.
+	portable     bool
+	proxyMode    bool
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
+	proxyMu      sync.Mutex
+	proxyActive  bool
+	proxyAddr    string
+	socksAddr    string
+	httpPort     int
+	socksPort    int
 }
 
 func newSupervisor() *supervisor {
-	return &supervisor{status: Status{Version: 1, State: "disconnected"}, geoDir: geoDirectory()}
+	return &supervisor{
+		status:     Status{Version: 1, State: "disconnected"},
+		geoDir:     geoDirectory(),
+		portable:   portableMode,
+		proxyMode:  proxyMode,
+		shutdownCh: make(chan struct{}),
+	}
+}
+
+func (s *supervisor) requestShutdown() {
+	s.shutdownOnce.Do(func() {
+		if s.shutdownCh != nil {
+			close(s.shutdownCh)
+		}
+	})
 }
 
 func (s *supervisor) resolveOutbound(selected string) (string, error) {
@@ -104,6 +131,17 @@ func (s *supervisor) snapshot() Status {
 	dir := s.geoDir
 	status.SysTimezone = s.sysTimezone
 	status.SysNote = s.sysNote
+	if s.proxyMode {
+		status.Mode = "proxy"
+		if status.ProxyAddress == "" {
+			status.ProxyAddress = s.proxyAddr
+		}
+		if status.SocksAddress == "" {
+			status.SocksAddress = s.socksAddr
+		}
+	} else if s.portable {
+		status.Mode = "tun"
+	}
 	s.mu.Unlock()
 	geo := inspectGeo(dir)
 	status.GeoReady = geo.Ready
@@ -271,11 +309,19 @@ func (s *supervisor) stop() {
 			<-done
 		}
 	}
-	if !s.shieldUp.Load() {
+	if !s.proxyMode && !s.shieldUp.Load() {
 		restoreWorkerNetwork()
 	}
-	s.releaseLocationMode()
+	if s.proxyMode {
+		s.releaseSystemProxy()
+	} else {
+		s.releaseLocationMode()
+	}
 	s.mu.Lock()
+	s.proxyAddr = ""
+	s.socksAddr = ""
+	s.httpPort = 0
+	s.socksPort = 0
 	s.status = Status{Version: 1, State: "disconnected"}
 	s.mu.Unlock()
 }
@@ -362,6 +408,9 @@ func (s *supervisor) monitorDefaultRoute(generation uint64, done <-chan struct{}
 }
 
 func (s *supervisor) connect(r Request) error {
+	if s.proxyMode {
+		return s.connectProxy(r)
+	}
 	s.mu.Lock()
 	dir := s.geoDir
 	s.mu.Unlock()
@@ -438,13 +487,25 @@ func (s *supervisor) connect(r Request) error {
 	if err != nil {
 		return errors.New("worker_unavailable")
 	}
-	child := exec.Command(exe, "--worker")
+	workerArgs := []string{"--worker"}
+	if s.portable {
+		workerArgs = append(workerArgs, "--portable")
+		if root := dataRoot(); root != "" {
+			workerArgs = append(workerArgs, "--state-dir", root)
+		}
+	}
+	child := exec.Command(exe, workerArgs...)
 	child.SysProcAttr = childProcAttr()
 	// Where the core looks for geoip.dat and geosite.dat; the name is the core's own
 	// (common/platform: xray.location.asset, spelt as an environment variable).
+	env := os.Environ()
 	if dir != "" {
-		child.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+dir)
+		env = append(env, "XRAY_LOCATION_ASSET="+dir)
 	}
+	if root := dataRoot(); s.portable && root != "" {
+		env = append(env, "YUMI_STATE_DIR="+root)
+	}
+	child.Env = env
 	// Everything the worker says on stderr - a Go panic, a driver refusing to load, the core's
 	// own complaints - used to go to io.Discard. That is the one thing a tunnel that will not
 	// start must not do: the app can only report "could not start", and the sentence that says
@@ -561,6 +622,226 @@ func (s *supervisor) connect(r Request) error {
 	return nil
 }
 
+func (s *supervisor) connectProxy(r Request) error {
+	s.mu.Lock()
+	dir := s.geoDir
+	s.mu.Unlock()
+	geo := r.Options.BypassRussia && inspectGeo(dir).Ready
+	reqCopy := cloneRequestForConnect(r)
+	s.mu.Lock()
+	hot := s.child != nil && reflect.DeepEqual(s.options, r.Options) && s.geoEnabled == geo &&
+		s.httpPort > 0 && s.socksPort > 0 &&
+		(s.status.State == "connected" || s.status.State == "disconnected")
+	previous, currentInput := s.status, s.stdin
+	httpPort, socksPort := s.httpPort, s.socksPort
+	proxyAddr, socksAddr := s.proxyAddr, s.socksAddr
+	s.mu.Unlock()
+	if hot {
+		initial := switchingStatus(previous, r.NodeID)
+		initial.ServerCountry = r.ServerCountry
+		initial.Mode = "proxy"
+		initial.ProxyAddress = proxyAddr
+		initial.SocksAddress = socksAddr
+		config := buildProxyConfig(r, httpPort, socksPort, initial.ProbePort, initial.ProbeUser, initial.ProbePassword, geo)
+		s.mu.Lock()
+		s.lastRequest = &reqCopy
+		if previous.State != "connected" {
+			s.status = initial
+		}
+		s.mu.Unlock()
+		if err := json.NewEncoder(currentInput).Encode(obj{
+			"config": config,
+			"status": initial,
+			"group":  r.Group,
+		}); err != nil {
+			return errors.New("worker_unavailable")
+		}
+		return nil
+	}
+	s.stop()
+	probePort, err := freePort()
+	if err != nil {
+		return errors.New("probe_port_unavailable")
+	}
+	httpPort, err = freePort()
+	if err != nil {
+		return errors.New("probe_port_unavailable")
+	}
+	socksPort, err = freePort()
+	if err != nil {
+		return errors.New("probe_port_unavailable")
+	}
+	proxyAddr = fmt.Sprintf("127.0.0.1:%d", httpPort)
+	socksAddr = fmt.Sprintf("127.0.0.1:%d", socksPort)
+	initial := Status{
+		Version:       1,
+		State:         "connecting",
+		Mode:          "proxy",
+		ProxyAddress:  proxyAddr,
+		SocksAddress:  socksAddr,
+		NodeID:        r.NodeID,
+		ServerCountry: r.ServerCountry,
+		ProbePort:     probePort,
+		ProbeUser:     randomSecret(),
+		ProbePassword: randomSecret(),
+	}
+	config := buildProxyConfig(r, httpPort, socksPort, probePort, initial.ProbeUser, initial.ProbePassword, geo)
+	exe, err := os.Executable()
+	if err != nil {
+		return errors.New("worker_unavailable")
+	}
+	workerArgs := []string{"--worker", "--proxy"}
+	if s.portable {
+		workerArgs = append(workerArgs, "--portable")
+		if root := dataRoot(); root != "" {
+			workerArgs = append(workerArgs, "--state-dir", root)
+		}
+	}
+	child := exec.Command(exe, workerArgs...)
+	child.SysProcAttr = childProcAttr()
+	env := os.Environ()
+	if dir != "" {
+		env = append(env, "XRAY_LOCATION_ASSET="+dir)
+	}
+	if root := dataRoot(); root != "" {
+		env = append(env, "YUMI_STATE_DIR="+root)
+	}
+	child.Env = env
+	journal := workerJournal()
+	if journal != nil {
+		child.Stderr = journal
+	} else {
+		child.Stderr = io.Discard
+	}
+	closeJournal := func() {
+		if journal != nil {
+			_ = journal.Close()
+			journal = nil
+		}
+	}
+	input, err := child.StdinPipe()
+	if err != nil {
+		closeJournal()
+		return errors.New("worker_unavailable")
+	}
+	output, err := child.StdoutPipe()
+	if err != nil {
+		closeJournal()
+		input.Close()
+		return errors.New("worker_unavailable")
+	}
+	if err = child.Start(); err != nil {
+		closeJournal()
+		input.Close()
+		output.Close()
+		return errors.New("worker_unavailable")
+	}
+	closeJournal()
+	done := make(chan struct{})
+	s.mu.Lock()
+	s.child = child
+	s.stdin = input
+	s.done = done
+	s.status = initial
+	s.options = reqCopy.Options
+	s.lastRequest = &reqCopy
+	s.geoEnabled = geo
+	s.outboundName = ""
+	s.httpPort = httpPort
+	s.socksPort = socksPort
+	s.proxyAddr = proxyAddr
+	s.socksAddr = socksAddr
+	generation := s.generation
+	s.mu.Unlock()
+	go func() {
+		scanner := bufio.NewScanner(output)
+		scanner.Buffer(make([]byte, 4096), maxFrame)
+		for scanner.Scan() {
+			var status Status
+			if json.Unmarshal(scanner.Bytes(), &status) == nil && status.Version == 1 {
+				status.Mode = "proxy"
+				if status.ProxyAddress == "" {
+					status.ProxyAddress = proxyAddr
+				}
+				if status.SocksAddress == "" {
+					status.SocksAddress = socksAddr
+				}
+				s.recordWorkerStatus(generation, status)
+				if status.State == "connected" {
+					go func() {
+						s.commands.Lock()
+						defer s.commands.Unlock()
+						s.mu.Lock()
+						currentGen := s.generation == generation
+						bypassLAN := s.options != nil && s.options.BypassLAN
+						s.mu.Unlock()
+						if currentGen {
+							s.applyProxyMode(proxyAddr, socksAddr, bypassLAN)
+						}
+					}()
+				}
+			}
+		}
+		_ = child.Wait()
+		s.mu.Lock()
+		current := s.generation == generation
+		if current {
+			s.child = nil
+			s.stdin = nil
+			s.done = nil
+			s.options = nil
+			s.lastRequest = nil
+			s.httpPort = 0
+			s.socksPort = 0
+			s.proxyAddr = ""
+			s.socksAddr = ""
+			if s.status.State != "failed" {
+				s.status = Status{Version: 1, State: "failed", Mode: "proxy", Error: "worker_stopped"}
+			}
+		}
+		s.mu.Unlock()
+		if current {
+			s.releaseSystemProxy()
+		}
+		close(done)
+	}()
+	err = json.NewEncoder(input).Encode(obj{
+		"config": config,
+		"status": initial,
+		"group":  r.Group,
+	})
+	if err != nil {
+		s.stop()
+		return errors.New("worker_unavailable")
+	}
+	return nil
+}
+
+func (s *supervisor) applyProxyMode(httpAddr, socksAddr string, bypassLAN bool) {
+	s.proxyMu.Lock()
+	defer s.proxyMu.Unlock()
+	if s.proxyActive {
+		return
+	}
+	note, err := applySystemProxy(httpAddr, socksAddr, bypassLAN)
+	if err != nil {
+		journalLine("system proxy apply: " + detailOf(err))
+		return
+	}
+	if note == "" {
+		s.proxyActive = true
+	}
+}
+
+func (s *supervisor) releaseSystemProxy() {
+	s.proxyMu.Lock()
+	defer s.proxyMu.Unlock()
+	if err := restoreSystemProxy(); err != nil {
+		journalLine("system proxy restore: " + detailOf(err))
+	}
+	s.proxyActive = false
+}
+
 func (s *supervisor) handle(r Request) Status {
 	if r.Command == "status" {
 		return s.snapshot()
@@ -575,6 +856,9 @@ func (s *supervisor) handle(r Request) Status {
 		status.KillSwitch = s.shieldUp.Load()
 		return status
 	}
+	if r.Command == "shutdown" && !s.portable {
+		return Status{Version: 1, State: "failed", Error: "unknown_command", KillSwitch: s.shieldUp.Load()}
+	}
 	s.commands.Lock()
 	defer s.commands.Unlock()
 	switch r.Command {
@@ -582,6 +866,13 @@ func (s *supervisor) handle(r Request) Status {
 		s.stop()
 		s.releaseShield()
 		s.releaseLocationMode()
+		s.releaseSystemProxy()
+	case "shutdown":
+		s.stop()
+		s.releaseShield()
+		s.releaseLocationMode()
+		s.releaseSystemProxy()
+		s.requestShutdown()
 	case "geo_update":
 		s.updateGeo()
 	case "connect":
@@ -727,6 +1018,7 @@ func shutdownSupervisor(s *supervisor) {
 	defer s.commands.Unlock()
 	s.stop()
 	s.releaseShield()
+	s.releaseSystemProxy()
 }
 
 // childProcAttr is per-OS: Windows keeps a console off the worker's desktop session, unix needs

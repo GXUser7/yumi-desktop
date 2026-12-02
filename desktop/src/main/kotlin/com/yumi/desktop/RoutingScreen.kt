@@ -50,8 +50,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.toggleableState
-import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -646,7 +644,6 @@ private fun ModeSegment(
 
 /* ── Compact Automatic Bypass & Traffic Filters Bar (LAN + Russia/GeoDB + v1.1.0 filters) ─── */
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AutoBypassBar(
     m: DesktopModel,
@@ -657,129 +654,180 @@ private fun AutoBypassBar(
     GlassPanel(
         Modifier.fillMaxWidth(),
         shape = TileShape,
-        padding = PaddingValues(horizontal = 18.dp, vertical = 11.dp),
-        spacing = 9.dp,
+        padding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+        spacing = 8.dp,
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val sideBySide = maxWidth >= 740.dp
-            if (sideBySide) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    LanBypassRow(m, settings, Modifier.weight(0.95f))
-                    Box(Modifier.width(1.dp).height(38.dp).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)))
-                    RussiaBypassRow(m, current, status, Modifier.weight(1.25f))
-                }
-            } else {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (sideBySide) 8.dp else 10.dp)) {
+                if (sideBySide) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        LanBypassRow(m, settings, Modifier.weight(0.95f))
+                        Box(Modifier.width(1.dp).height(38.dp).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)))
+                        RussiaBypassRow(m, current, status, Modifier.weight(1.25f))
+                    }
+                } else {
                     LanBypassRow(m, settings, Modifier.fillMaxWidth())
                     HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f))
                     RussiaBypassRow(m, current, status, Modifier.fillMaxWidth())
                 }
+                HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f))
+                if (sideBySide) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        RoutingFilterSwitchRow(
+                            label = m.strings.get(R.string.settings_provider_routing),
+                            subtitle = m.strings.get(R.string.settings_provider_routing_subtitle),
+                            icon = Icons.AutoMirrored.Rounded.AltRoute,
+                            checked = settings.providerRouting,
+                            switchTag = "routing-provider-switch",
+                            compactRow = true,
+                            modifier = Modifier.weight(1.26f),
+                            onToggle = { enabled -> m.changeSettings({ it.copy(providerRouting = enabled) }, true) },
+                        )
+                        Box(Modifier.width(1.dp).height(24.dp).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)))
+                        RoutingFilterSwitchRow(
+                            label = m.strings.get(R.string.settings_block_quic),
+                            subtitle = m.strings.get(R.string.settings_block_quic_subtitle),
+                            icon = Icons.Rounded.Bolt,
+                            checked = settings.blockQuic,
+                            switchTag = "routing-quic-switch",
+                            compactRow = true,
+                            modifier = Modifier.weight(0.88f),
+                            onToggle = { enabled -> m.changeSettings({ it.copy(blockQuic = enabled) }, true) },
+                        )
+                        Box(Modifier.width(1.dp).height(24.dp).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)))
+                        RoutingFilterSwitchRow(
+                            label = m.strings.get(R.string.settings_block_ads),
+                            subtitle = m.strings.get(R.string.settings_block_ads_subtitle),
+                            icon = Icons.Rounded.Block,
+                            checked = settings.blockAds,
+                            switchTag = "routing-ads-switch",
+                            compactRow = true,
+                            modifier = Modifier.weight(0.96f),
+                            onToggle = { enabled -> m.changeSettings({ it.copy(blockAds = enabled) }, true) },
+                        )
+                    }
+                } else {
+                    RoutingFilterSwitchRow(
+                        label = m.strings.get(R.string.settings_provider_routing),
+                        subtitle = m.strings.get(R.string.settings_provider_routing_subtitle),
+                        icon = Icons.AutoMirrored.Rounded.AltRoute,
+                        checked = settings.providerRouting,
+                        switchTag = "routing-provider-switch",
+                        compactRow = false,
+                        modifier = Modifier.fillMaxWidth(),
+                        onToggle = { enabled -> m.changeSettings({ it.copy(providerRouting = enabled) }, true) },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f))
+                    RoutingFilterSwitchRow(
+                        label = m.strings.get(R.string.settings_block_quic),
+                        subtitle = m.strings.get(R.string.settings_block_quic_subtitle),
+                        icon = Icons.Rounded.Bolt,
+                        checked = settings.blockQuic,
+                        switchTag = "routing-quic-switch",
+                        compactRow = false,
+                        modifier = Modifier.fillMaxWidth(),
+                        onToggle = { enabled -> m.changeSettings({ it.copy(blockQuic = enabled) }, true) },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f))
+                    RoutingFilterSwitchRow(
+                        label = m.strings.get(R.string.settings_block_ads),
+                        subtitle = m.strings.get(R.string.settings_block_ads_subtitle),
+                        icon = Icons.Rounded.Block,
+                        checked = settings.blockAds,
+                        switchTag = "routing-ads-switch",
+                        compactRow = false,
+                        modifier = Modifier.fillMaxWidth(),
+                        onToggle = { enabled -> m.changeSettings({ it.copy(blockAds = enabled) }, true) },
+                    )
+                }
             }
-        }
-        HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f))
-        FlowRow(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            RoutingFilterTogglePill(
-                label = m.strings.get(R.string.settings_provider_routing),
-                tooltip = m.strings.get(R.string.settings_provider_routing_subtitle),
-                icon = Icons.AutoMirrored.Rounded.AltRoute,
-                checked = settings.providerRouting,
-                modifier = Modifier.testTag("routing-provider-switch"),
-                onToggle = { enabled -> m.changeSettings({ it.copy(providerRouting = enabled) }, true) },
-            )
-            RoutingFilterTogglePill(
-                label = m.strings.get(R.string.settings_block_quic),
-                tooltip = m.strings.get(R.string.settings_block_quic_subtitle),
-                icon = Icons.Rounded.Bolt,
-                checked = settings.blockQuic,
-                modifier = Modifier.testTag("routing-quic-switch"),
-                onToggle = { enabled -> m.changeSettings({ it.copy(blockQuic = enabled) }, true) },
-            )
-            RoutingFilterTogglePill(
-                label = m.strings.get(R.string.settings_block_ads),
-                tooltip = m.strings.get(R.string.settings_block_ads_subtitle),
-                icon = Icons.Rounded.Block,
-                checked = settings.blockAds,
-                modifier = Modifier.testTag("routing-ads-switch"),
-                onToggle = { enabled -> m.changeSettings({ it.copy(blockAds = enabled) }, true) },
-            )
         }
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun RoutingFilterTogglePill(
+private fun RoutingFilterSwitchRow(
     label: String,
-    tooltip: String,
+    subtitle: String,
     icon: ImageVector,
     checked: Boolean,
+    switchTag: String,
+    compactRow: Boolean,
     modifier: Modifier = Modifier,
     onToggle: (Boolean) -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
     val scheme = MaterialTheme.colorScheme
-    val light = isLightTheme()
-    val container by animateColorAsState(
-        when {
-            checked -> scheme.primaryContainer.copy(alpha = if (light) 0.92f else 0.78f)
-            hovered -> scheme.onSurface.copy(alpha = 0.10f)
-            else -> scheme.onSurface.copy(alpha = 0.055f)
-        },
-        colorTween(),
-        label = "routing-filter-bg",
-    )
-    val content by animateColorAsState(
-        if (checked) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
-        colorTween(),
-        label = "routing-filter-fg",
-    )
     TooltipArea(
         tooltip = {
             Surface(shape = RowShape, color = scheme.inverseSurface, shadowElevation = 6.dp) {
                 Text(
-                    tooltip,
+                    subtitle,
                     Modifier.widthIn(max = 320.dp).padding(horizontal = 12.dp, vertical = 8.dp),
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.inverseOnSurface,
                 )
             }
         },
+        modifier = modifier,
         delayMillis = 280,
         tooltipPlacement = TooltipPlacement.ComponentRect(Alignment.BottomStart, Alignment.BottomStart, DpOffset(0.dp, 8.dp)),
     ) {
         Row(
-            modifier
-                .semantics { toggleableState = if (checked) ToggleableState.On else ToggleableState.Off }
-                .pressMorph(interaction)
-                .clip(PillShape)
-                .background(container)
-                .hoverable(interaction)
-                .clickable(interaction, indication = null, role = Role.Switch) { onToggle(!checked) }
-                .padding(start = 10.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+            Modifier.fillMaxWidth().clickable(interaction, indication = null) { onToggle(!checked) },
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (compactRow) 10.dp else 12.dp),
         ) {
-            Icon(
-                if (checked) Icons.Rounded.Check else icon,
-                null,
-                Modifier.size(15.dp),
-                tint = if (checked) scheme.primary else content,
-            )
-            Text(
-                label,
-                style = MaterialTheme.typography.labelMedium,
-                color = content,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            if (compactRow) {
+                Box(
+                    Modifier
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (checked) scheme.primaryContainer else scheme.onSurface.copy(alpha = 0.07f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        icon,
+                        null,
+                        Modifier.size(15.dp),
+                        tint = if (checked) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+                    )
+                }
+                Text(
+                    label,
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                PresetIconBadge(icon, active = checked)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(label, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Switch(
+                checked = checked,
+                onCheckedChange = onToggle,
+                modifier = Modifier.testTag(switchTag),
+                interactionSource = interaction,
             )
         }
     }

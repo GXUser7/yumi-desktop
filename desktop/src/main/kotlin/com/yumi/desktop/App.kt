@@ -18,9 +18,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -134,7 +131,7 @@ enum class Page(val ru: String, val en: String, val icon: ImageVector) {
                                     ) { shown ->
                                         when (shown) {
                                             Page.Connect -> ConnectPage(model, onServers = { page = Page.Servers }, onPair = openPairing)
-                                            Page.Servers -> ServersPage(model)
+                                            Page.Servers -> ServersPage(model, onOpenSubscriptions = { page = Page.Subscriptions })
                                             Page.Subscriptions -> SubscriptionsPage(model, onAdd = { add = true }, onPair = openPairing)
                                             Page.Routing -> RoutingPage(model)
                                             Page.Speed -> SpeedPage(model)
@@ -326,22 +323,6 @@ enum class Page(val ru: String, val en: String, val icon: ImageVector) {
 }
 
 /* ── Shared bits ──────────────────────────────────────────────────────────────────────────── */
-
-/**
- * Latency, bucketed. Users act on "fast / usable / bad", and a continuous gradient would imply a
- * precision a handshake probe does not have.
- */
-@Composable private fun LatencyLabel(m: DesktopModel, result: LatencyResult?) {
-    val semantic = LocalSemanticColors.current
-    val (text, color) = when {
-        result == null -> "—" to semantic.latencyDead
-        result.failed -> m.strings.get(R.string.servers_latency_failed) to semantic.latencySlow
-        result.millis < 150 -> m.strings.get(R.string.servers_latency_value, result.millis) to semantic.latencyFast
-        result.millis < 400 -> m.strings.get(R.string.servers_latency_value, result.millis) to semantic.latencyMedium
-        else -> m.strings.get(R.string.servers_latency_value, result.millis) to semantic.latencySlow
-    }
-    Text(text, style = MonoStyle.copy(fontSize = MaterialTheme.typography.labelLarge.fontSize), color = color, maxLines = 1)
-}
 
 /** Badges worth showing on a desktop: "Auto ×N" says nothing here, where a group rides its first server. */
 
@@ -899,135 +880,7 @@ private val ReadingWidth = 860.dp
     }
 }
 
-/* ── Servers ──────────────────────────────────────────────────────────────────────────────── */
-
-@Composable private fun ServersPage(m: DesktopModel) {
-    val profiles by m.profiles.state.collectAsState()
-    val settings by m.settings.settings.collectAsState()
-    val pinging by m.pinging.collectAsState()
-    val status by m.collectUiStatus()
-    val activeNode by m.activeNode.collectAsState()
-    val query by m.serverQuery.collectAsState()
-    val visibleNodes = remember(profiles.nodes, profiles.subscriptions) { profiles.visibleNodes }
-    val matches = remember(
-        visibleNodes,
-        query,
-        settings.serverFilterProtocols,
-        settings.serverFilterCountries,
-        settings.serverFilterCountryMode,
-        settings.serverSort,
-        if (settings.serverSort == ServerSort.Latency) profiles.latencies else null,
-    ) {
-        m.filteredServers(visibleNodes, query, settings, profiles.latencies)
-    }
-    val filteringActive = query.isNotBlank() ||
-        settings.serverFilterProtocols.isNotEmpty() ||
-        settings.serverFilterCountries.isNotEmpty()
-    val sources = remember(profiles.subscriptions) { profiles.subscriptions.associate { it.id to (it.remoteTitle ?: it.name) } }
-    val list = rememberLazyListState()
-    val frameProbe = LocalUiFrameProbe.current
-    DisposableEffect(list, frameProbe) {
-        frameProbe?.servers = list
-        onDispose { frameProbe?.servers = null }
-    }
-
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        PageTitle(
-            m.strings.get(R.string.servers_title),
-            m.strings.get(R.string.servers_subtitle,
-                m.strings.plural(R.plurals.servers, visibleNodes.size),
-                m.strings.plural(R.plurals.sources, profiles.subscriptions.size)),
-            description = m.text("Выбери сервер и проверь задержку перед подключением.", "Choose a server and check its latency before connecting."),
-            controlsBelow = true,
-        )
-        Row(Modifier.fillMaxWidth().height(if (LocalCompactLayout.current) 64.dp else 48.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f).glass(PillShape, glassTint())) {
-                GlassField(query, m::searchServers, Modifier.fillMaxWidth().testTag("server-search"),
-                    placeholder = m.strings.get(R.string.servers_search_placeholder), leading = Icons.Rounded.Search,
-                    containerColor = Color.Transparent, singleLineHeight = 48.dp)
-            }
-            AccentButton(
-                if (pinging) m.text("Заново", "Restart") else m.text("Пинг", "Ping"),
-                Modifier.testTag("ping-servers"),
-                icon = if (pinging) Icons.Rounded.Refresh else Icons.Rounded.Bolt,
-                enabled = matches.isNotEmpty(),
-            ) { m.ping() }
-        }
-        ServerFiltersBar(m, visibleNodes, settings)
-        Box(Modifier.weight(1f).fillMaxWidth().glass(PanelShape, glassTint()).testTag("server-panel")) {
-            Column(Modifier.fillMaxSize()) {
-                Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 30.dp, top = 18.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Kicker(m.text("Сервер", "Server"), Modifier.weight(1f))
-                    if (pinging) Text(m.text("Проверяем…", "Measuring…"), Modifier.padding(end = 16.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                    Kicker(m.text("Задержка", "Latency"))
-                }
-                // Fixed height: restarting a probe never shifts the list under the pointer.
-                Box(Modifier.fillMaxWidth().height(2.dp)) {
-                    if (pinging) LinearProgressIndicator(Modifier.fillMaxSize())
-                    else HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
-                }
-                if (matches.isEmpty()) Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                    Text(m.strings.get(if (!filteringActive) R.string.servers_empty_hint else R.string.servers_empty_filtered_hint),
-                        style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-                } else Box(Modifier.weight(1f)) {
-                    LazyColumn(
-                        state = list,
-                        modifier = Modifier.fillMaxSize().padding(end = 12.dp).testTag("server-list"),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        items(matches, key = { it.id }, contentType = { "server" }) { node ->
-                            ServerListRow(m, node, node.id == profiles.selectedNodeId,
-                                node.id == (activeNode?.id ?: status.nodeId) && status.state == "connected", profiles.latencies[node.id], sources[node.subscriptionId])
-                        }
-                    }
-                    VerticalScrollbar(rememberScrollbarAdapter(list), Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(vertical = 10.dp))
-                }
-            }
-        }
-    }
-}
-
-@Composable private fun ServerListRow(m: DesktopModel, node: ProxyNode, selected: Boolean, connected: Boolean, latency: LatencyResult?, source: String?) {
-    val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-    val scheme = MaterialTheme.colorScheme
-    val details = remember(node, source) { (listOf(node.protocol.label) + node.badges + listOfNotNull(source)).distinct().joinToString(" · ") }
-    Row(
-        Modifier.fillMaxWidth().testTag("server-card-${node.id}")
-            .semantics { this.selected = selected }
-            .clip(RowShape)
-            .background(when { selected -> scheme.primary.copy(alpha = 0.12f); hovered -> scheme.onSurface.copy(alpha = 0.05f); else -> Color.Transparent })
-            .hoverable(interaction)
-            .clickable(interaction, indication = null, role = androidx.compose.ui.semantics.Role.RadioButton) { m.selectNode(node.id) }
-            .padding(horizontal = 14.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        Box(Modifier.size(28.dp).clip(CircleShape)
-            .then(if (selected) Modifier.background(scheme.primary) else Modifier.border(1.5.dp, scheme.outlineVariant, CircleShape)), contentAlignment = Alignment.Center) {
-            if (selected) Icon(Icons.Rounded.Check, m.text("Выбран", "Selected"), Modifier.size(18.dp), tint = scheme.onPrimary)
-        }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(rememberEmojiText(node.name, 17.sp), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(details, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        Column(Modifier.width(92.dp), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            LatencyLabel(m, latency)
-            if (connected) Text(m.text("Подключён", "Connected"), style = MaterialTheme.typography.labelSmall, color = LocalSemanticColors.current.connected)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-            PanelIconButton(Icons.Rounded.Bolt, m.strings.get(R.string.servers_measure_latency), size = 34.dp) {
-                m.pingNode(node.id)
-            }
-            if (node.subscriptionId == null) {
-                PanelIconButton(Icons.Rounded.DeleteOutline, m.strings.get(R.string.servers_delete), size = 34.dp) {
-                    m.removeNode(node.id)
-                }
-            }
-        }
-    }
-}
+/* ── Servers lives in ServersScreen.kt and ServerFilters.kt ─────────────────────────────────── */
 
 /* ── Subscriptions ────────────────────────────────────────────────────────────────────────── */
 

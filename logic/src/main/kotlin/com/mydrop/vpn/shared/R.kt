@@ -757,6 +757,30 @@ const val routing_custom_empty_hint = 752
 const val routing_custom_kind_geo = 753
 const val routing_custom_kind_rule = 754
 const val routing_summary_with_custom = 755
+
+const val servers_ping_action = 756
+const val servers_ping_restart = 757
+const val servers_ping_stop = 758
+const val servers_ping_progress = 759
+const val servers_ping_measuring = 760
+const val servers_fastest_tooltip = 761
+const val servers_country_other = 762
+const val servers_country_europe = 763
+const val servers_group_by_country = 764
+const val servers_sources_label = 765
+const val servers_sources_all = 766
+const val servers_filter_auto = 767
+const val servers_column_server = 768
+const val servers_column_latency = 769
+const val servers_filtered_count = 770
+const val servers_reachable_count = 771
+const val servers_badge_connected = 772
+const val servers_badge_selected = 773
+const val servers_jump_selected_tooltip = 774
+const val servers_missing_active_title = 775
+const val servers_missing_active_hint = 776
+const val servers_open_subscriptions = 777
+const val servers_no_verify_badge = 778
 }
 object plurals {
 const val servers = 10000

@@ -44,6 +44,9 @@ class DesktopModel(
     val activeNode = MutableStateFlow<ProxyNode?>(null)
     val activeLatency = MutableStateFlow<LatencyResult?>(null)
     val serverQuery = MutableStateFlow("")
+    val serverSourceFilter = MutableStateFlow<String?>(null)
+    val serverAutoOnly = MutableStateFlow(false)
+    val serverGroupByCountry = MutableStateFlow(false)
     private var requestedNode: ProxyNode? = null
     val desktop = JsonStore(File(directory, "desktop.json"), DesktopSettings.serializer(), DesktopSettings(), scope)
     val updates = DesktopUpdater(
@@ -75,6 +78,10 @@ class DesktopModel(
     private val busyCount = AtomicInteger(0)
     val busy = MutableStateFlow(false)
     val pinging = MutableStateFlow(false)
+    val pingProgress = MutableStateFlow<Pair<Int, Int>?>(null)
+    val completedPingSequence = MutableStateFlow(0L)
+    val pingingNodeIds = MutableStateFlow<Set<String>>(emptySet())
+    private val singlePingJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     val speed = MutableStateFlow(SpeedTestState())
     val localAddresses = MutableStateFlow<List<LocalAddress>>(emptyList())
     val selectedAddress = MutableStateFlow(localAddresses.value.firstOrNull())
@@ -164,11 +171,23 @@ class DesktopModel(
     init {
         pingJob = scope.launch {
             pingRequests.filter { it.sequence > 0 }.collectLatest { request ->
+                if (request.nodes.isEmpty()) {
+                    pinging.value = false
+                    pingProgress.value = null
+                    return@collectLatest
+                }
                 pinging.value = true
-                try { measureServers(request.nodes) }
+                pingProgress.value = 0 to request.nodes.size
+                try {
+                    measureServers(request.nodes)
+                    completedPingSequence.value = request.sequence
+                }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { message.value = text("Не удалось измерить задержку.", "Could not measure latency.") }
-                finally { pinging.value = false }
+                finally {
+                    pinging.value = false
+                    pingProgress.value = null
+                }
             }
         }
         if (settings.value.deviceId.isBlank()) settings.update {
@@ -889,31 +908,49 @@ class DesktopModel(
         query: String = serverQuery.value,
         appSettings: AppSettings = settings.value,
         latencies: Map<String, LatencyResult> = profiles.state.value.latencies,
+        sourceFilter: String? = serverSourceFilter.value,
+        autoOnly: Boolean = serverAutoOnly.value,
+        sources: Map<String, String> = profiles.state.value.subscriptions.associate { it.id to (it.remoteTitle ?: it.name) },
     ): List<ProxyNode> {
         val facetFiltered = ServerFilter.filterNodes(nodes, appSettings)
-        val needle = query.trim()
-        val queried = if (needle.isEmpty()) {
+        val scoped = if (sourceFilter == null && !autoOnly) {
             facetFiltered
         } else {
-            facetFiltered.filter {
-                it.name.contains(needle, ignoreCase = true) ||
-                    it.server.contains(needle, ignoreCase = true) ||
-                    it.protocol.label.contains(needle, ignoreCase = true)
-            }
-        }
-        return when (appSettings.serverSort) {
-            ServerSort.Default -> queried
-            ServerSort.Name -> queried.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
-            ServerSort.Protocol -> queried.sortedBy { it.protocol.label }
-            ServerSort.Latency -> queried.sortedBy { node ->
-                val result = latencies[node.id]
-                when {
-                    result == null -> Int.MAX_VALUE - 1
-                    result.failed -> Int.MAX_VALUE
-                    else -> result.millis
+            facetFiltered.filter { node ->
+                if (autoOnly && node.group == null) return@filter false
+                if (sourceFilter != null) {
+                    val nodeSource = node.subscriptionId ?: MANUAL_SOURCE_FILTER
+                    if (nodeSource != sourceFilter) return@filter false
                 }
+                true
             }
         }
+        val needle = query.trim().lowercase(Locale.ROOT)
+        val russian = strings.russian
+        val europeLabel = if (russian) "Европа" else "Europe"
+        val otherLabel = if (russian) "Другие" else "Other"
+        val countryNameCache = if (needle.isNotEmpty()) HashMap<String, String>() else null
+        val queried = if (needle.isEmpty()) {
+            scoped
+        } else {
+            scoped.filter { node ->
+                if (node.name.lowercase(Locale.ROOT).contains(needle)) return@filter true
+                if (node.server.lowercase(Locale.ROOT).contains(needle)) return@filter true
+                if (node.protocol.label.lowercase(Locale.ROOT).contains(needle)) return@filter true
+                val sourceTitle = node.subscriptionId?.let { sources[it] }
+                if (sourceTitle != null && sourceTitle.lowercase(Locale.ROOT).contains(needle)) return@filter true
+                val iso = WorldMap.countryCodeOf(node.name)
+                if (iso != null) {
+                    if (iso.lowercase(Locale.ROOT) == needle) return@filter true
+                    val localized = countryNameCache!!.getOrPut(iso) {
+                        ServerListHelpers.countryDisplayName(iso, russian, europeLabel, otherLabel).lowercase(Locale.ROOT)
+                    }
+                    if (localized.contains(needle)) return@filter true
+                }
+                false
+            }
+        }
+        return ServerListHelpers.sortNodes(queried, appSettings.serverSort, latencies)
     }
 
     /** collectLatest cancels and joins the previous sweep before starting this one. */
@@ -922,6 +959,26 @@ class DesktopModel(
     fun searchServers(query: String) {
         serverQuery.value = query
         if (pinging.value) ping()
+    }
+
+    fun setServerSourceFilter(sourceId: String?) {
+        serverSourceFilter.value = sourceId
+        if (pinging.value) ping()
+    }
+
+    fun setServerAutoOnly(enabled: Boolean) {
+        serverAutoOnly.value = enabled
+        if (pinging.value) ping()
+    }
+
+    fun setServerGroupByCountry(enabled: Boolean) {
+        serverGroupByCountry.value = enabled
+    }
+
+    fun clearCountryFilter() {
+        val hadCountries = settings.value.serverFilterCountries.isNotEmpty()
+        settings.update { it.copy(serverFilterCountries = emptySet(), serverFilterCountryMode = CountryFilterMode.Include) }
+        if (hadCountries && pinging.value) ping()
     }
 
     fun toggleProtocolFilter(protocol: Protocol) {
@@ -952,8 +1009,15 @@ class DesktopModel(
         settings.update { it.copy(serverSort = sort) }
     }
 
-    fun resetServerFilters() {
-        val hadFacet = settings.value.serverFilterProtocols.isNotEmpty() || settings.value.serverFilterCountries.isNotEmpty()
+    fun resetServerFilters(clearQuery: Boolean = false) {
+        val hadFacet = settings.value.serverFilterProtocols.isNotEmpty() ||
+            settings.value.serverFilterCountries.isNotEmpty() ||
+            serverSourceFilter.value != null ||
+            serverAutoOnly.value ||
+            (clearQuery && serverQuery.value.isNotBlank())
+        if (clearQuery) serverQuery.value = ""
+        serverSourceFilter.value = null
+        serverAutoOnly.value = false
         settings.update {
             it.copy(
                 serverFilterProtocols = emptySet(),
@@ -965,19 +1029,20 @@ class DesktopModel(
         if (hadFacet && pinging.value) ping()
     }
 
+    fun selectFastestMatch(candidates: List<ProxyNode> = matchingServers()): ProxyNode? {
+        val fastest = ServerListHelpers.findFastest(candidates, profiles.state.value.latencies) ?: return null
+        selectNode(fastest.id)
+        return fastest
+    }
+
     fun selectFastestServer() {
         val candidates = filteredServers(query = "")
         if (profiles.nodes.isNotEmpty() && candidates.isEmpty()) {
             message.value = text("По активным фильтрам серверы не найдены.", "No servers match the active filters.")
             return
         }
-        val latencies = profiles.state.value.latencies
-        val fastest = candidates.minByOrNull { node ->
-            val lr = latencies[node.id]
-            if (lr == null || lr.failed || lr.millis <= 0) Int.MAX_VALUE else lr.millis
-        }
-        val bestResult = fastest?.let { latencies[it.id] }
-        if (fastest == null || bestResult == null || bestResult.failed || bestResult.millis <= 0) {
+        val fastest = ServerListHelpers.findFastest(candidates, profiles.state.value.latencies)
+        if (fastest == null) {
             message.value = strings.get(R.string.message_measure_first)
             return
         }
@@ -986,11 +1051,36 @@ class DesktopModel(
 
     fun pingNode(id: String) {
         val node = profiles.nodes.firstOrNull { it.id == id } ?: return
-        pingRequests.update { PingRequest(it.sequence + 1, listOf(node)) }
+        val mode = settings.value.pingMode
+        lateinit var job: Job
+        job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = try { probeSingle(node, mode) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { LatencyResult(node.id, 0, System.currentTimeMillis(), failed = true) }
+                ensureActive()
+                if (profiles.allNodes.any { it.id == result.nodeId }) profiles.recordLatency(result)
+            } finally {
+                if (singlePingJobs.remove(id, job)) {
+                    pingingNodeIds.update { it - id }
+                }
+            }
+        }
+        if (singlePingJobs.putIfAbsent(id, job) != null) {
+            job.cancel()
+            return
+        }
+        pingingNodeIds.update { it + id }
+        job.start()
     }
 
     fun ping() { val nodes = matchingServers(); pingRequests.update { PingRequest(it.sequence + 1, nodes) } }
+    fun pingAndTrack(): Long {
+        val nodes = matchingServers()
+        return pingRequests.updateAndGet { PingRequest(it.sequence + 1, nodes) }.sequence
+    }
     fun pingAll() { val nodes = profiles.nodes; pingRequests.update { PingRequest(it.sequence + 1, nodes) } }
+    fun cancelPing() { pingRequests.update { PingRequest(it.sequence + 1, emptyList()) } }
 
     fun refreshServiceLogs(): Job {
         serviceLogsRefreshing.value = true
@@ -1008,12 +1098,15 @@ class DesktopModel(
 
     private suspend fun measureServers(nodes: List<ProxyNode>) = coroutineScope {
         val pending = java.util.concurrent.ConcurrentLinkedQueue<LatencyResult>()
+        val completed = AtomicInteger(0)
+        val total = nodes.size
         fun flush() {
             val batch = buildList { while (true) add(pending.poll() ?: break) }
             if (batch.isNotEmpty()) {
                 val ids = profiles.allNodes.mapTo(HashSet()) { it.id }
                 profiles.recordLatencies(batch.filter { it.nodeId in ids })
             }
+            pingProgress.value = completed.get().coerceAtMost(total) to total
         }
         val writer = launch { while (isActive) { delay(250); flush() } }
         val mode = settings.value.pingMode
@@ -1021,7 +1114,10 @@ class DesktopModel(
         val remaining = java.util.concurrent.ConcurrentLinkedQueue(nodes)
         try {
             if (measureLatency == null && backend !is DemoBackend) {
-                latencyTester.measureAll(nodes, mode) { result -> pending.add(result) }
+                latencyTester.measureAll(nodes, mode) { result ->
+                    pending.add(result)
+                    completed.incrementAndGet()
+                }
             } else {
                 List(minOf(16, nodes.size)) {
                     launch {
@@ -1030,6 +1126,7 @@ class DesktopModel(
                             val result = probeSingle(node, mode)
                             ensureActive()
                             pending.add(result)
+                            completed.incrementAndGet()
                         }
                     }
                 }.joinAll()
@@ -1118,6 +1215,9 @@ class DesktopModel(
         statusJob.cancel()
         refreshJob.cancel()
         pingJob.cancel()
+        singlePingJobs.values.toList().forEach { it.cancel() }
+        singlePingJobs.clear()
+        pingingNodeIds.value = emptySet()
         connectionProbe?.cancel()
         tunnelMonitor?.cancel()
         try {

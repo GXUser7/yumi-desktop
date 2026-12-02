@@ -40,6 +40,20 @@ class StringsParityTest {
             assertTrue(s.get(R.string.routing_sites_bulk_error_line, 2, "bad").contains("2"))
             assertTrue(s.plural(R.plurals.routing_apps_count, 1).contains("1"))
             assertTrue(s.plural(R.plurals.routing_sites_count, 5).contains("5"))
+
+            // Exercise redesigned Servers screen strings in both languages.
+            assertFalse(s.get(R.string.servers_ping_action).startsWith("#"))
+            assertFalse(s.get(R.string.servers_fastest).startsWith("#"))
+            assertFalse(s.get(R.string.servers_filter_countries).startsWith("#"))
+            assertFalse(s.get(R.string.servers_group_by_country).startsWith("#"))
+            assertFalse(s.get(R.string.servers_sources_label).startsWith("#"))
+            assertFalse(s.get(R.string.servers_filter_auto).startsWith("#"))
+            assertFalse(s.get(R.string.servers_filter_clear).startsWith("#"))
+            assertFalse(s.get(R.string.servers_missing_active_title).startsWith("#"))
+            assertFalse(s.get(R.string.servers_open_subscriptions).startsWith("#"))
+            assertTrue(s.get(R.string.servers_ping_progress, 12, 601).contains("601"))
+            assertTrue(s.get(R.string.servers_filtered_count, 7, 601).contains("7"))
+            assertTrue(s.get(R.string.servers_reachable_count, 42).contains("42"))
         }
     }
 }

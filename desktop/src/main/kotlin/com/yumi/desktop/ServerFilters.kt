@@ -1,205 +1,538 @@
 package com.yumi.desktop
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Clear
-import androidx.compose.material.icons.rounded.Public
-import androidx.compose.material.icons.rounded.SwapVert
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.mydrop.vpn.core.model.AppSettings
 import com.mydrop.vpn.core.model.CountryFilterMode
 import com.mydrop.vpn.core.model.Protocol
-import com.mydrop.vpn.core.model.ProxyNode
-import com.mydrop.vpn.core.model.ServerFilter
 import com.mydrop.vpn.core.model.ServerSort
-import com.mydrop.vpn.core.model.WorldMap
 import com.mydrop.vpn.shared.R
+import com.mydrop.vpn.ui.components.rememberEmojiText
+import com.mydrop.vpn.ui.theme.LocalSemanticColors
+import com.mydrop.vpn.ui.theme.MonoStyle
 
-@OptIn(ExperimentalLayoutApi::class)
+/* ── Unified Filter & Sort Strip (integrates v1.1.0 persisted ServerFilter + grouping) ────── */
+
 @Composable
-internal fun ServerFiltersBar(
+internal fun ServersFilterBar(
     m: DesktopModel,
-    nodes: List<ProxyNode>,
     settings: AppSettings,
+    activeProtocols: Set<Protocol>,
+    availableProtocols: List<Protocol>,
+    activeCountries: Set<String>,
+    subscriptionCountries: List<CountryBucket>,
+    groupByCountry: Boolean,
+    sourceFilter: String?,
+    availableSources: List<SourceBucket>,
+    autoOnly: Boolean,
+    autoCount: Int,
+    hasActiveFilter: Boolean,
+    onSortChange: (ServerSort) -> Unit,
+    onToggleCountry: (String) -> Unit,
+    onCountryModeChange: (CountryFilterMode) -> Unit,
+    onClearCountries: () -> Unit,
+    onToggleGroupByCountry: () -> Unit,
+    onToggleProtocol: (Protocol) -> Unit,
+    onSourceFilterChange: (String?) -> Unit,
+    onToggleAutoOnly: () -> Unit,
+    onClearFilters: () -> Unit,
 ) {
-    val s = m.strings
-    val availableProtocols = remember(nodes) {
-        ServerFilter.availableProtocols(nodes).sortedBy { it.label }
-    }
-    val availableCountries = remember(nodes) {
-        ServerFilter.availableSubscriptionCountries(nodes).sorted()
-    }
-    val activeProtocols = remember(nodes, settings.serverFilterProtocols) {
-        ServerFilter.resolveProtocols(nodes, settings.serverFilterProtocols)
-    }
-    val activeCountries = remember(nodes, settings.serverFilterCountries) {
-        ServerFilter.resolveCountries(nodes, settings.serverFilterCountries)
-    }
-    var showCountries by remember { mutableStateOf(false) }
+    val scroll = rememberScrollState()
+    var sortMenuOpen by remember { mutableStateOf(false) }
+    var countryMenuOpen by remember { mutableStateOf(false) }
+    var sourceMenuOpen by remember { mutableStateOf(false) }
 
-    val hasActiveFilter = activeProtocols.isNotEmpty() ||
-        activeCountries.isNotEmpty() ||
-        settings.serverSort != ServerSort.Default
+    val sort = settings.serverSort
+    val sortLabel = m.strings.get(sort.labelRes)
+    val selectedSource = remember(availableSources, sourceFilter) {
+        sourceFilter?.let { key -> availableSources.firstOrNull { it.filterKey == key } }
+    }
+    val singleSelectedCountry = remember(subscriptionCountries, activeCountries) {
+        if (activeCountries.size == 1) {
+            val code = activeCountries.first()
+            subscriptionCountries.firstOrNull { it.code == code }
+        } else null
+    }
 
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            FilterChipPill(
-                label = s.get(R.string.servers_fastest),
-                icon = Icons.Rounded.Bolt,
-                selected = false,
-                enabled = nodes.isNotEmpty(),
-                modifier = Modifier.testTag("fastest-server"),
-            ) { m.selectFastestServer() }
-
-            FilterChipPill(
-                label = "${s.get(R.string.servers_filter_sort_label)}: ${s.get(settings.serverSort.shortLabelRes)}",
-                icon = Icons.Rounded.SwapVert,
-                selected = settings.serverSort != ServerSort.Default,
-                modifier = Modifier.testTag("sort-servers"),
-            ) {
-                val entries = ServerSort.entries
-                val next = entries[(entries.indexOf(settings.serverSort) + 1) % entries.size]
-                m.setServerSort(next)
-            }
-
-            if (availableCountries.isNotEmpty()) {
-                val label = if (activeCountries.isEmpty()) {
-                    s.get(R.string.servers_filter_countries)
-                } else {
-                    val mode = if (settings.serverFilterCountryMode == CountryFilterMode.Exclude) "≠ " else ""
-                    "$mode${s.get(R.string.servers_filter_countries)} (${activeCountries.size})"
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+            .drawWithContent {
+                drawContent()
+                val fadeWidth = 24.dp.toPx()
+                if (scroll.canScrollBackward) {
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(Color.Transparent, Color.Black),
+                            startX = 0f,
+                            endX = fadeWidth,
+                        ),
+                        size = Size(fadeWidth, size.height),
+                        blendMode = BlendMode.DstIn,
+                    )
                 }
-                FilterChipPill(
-                    label = label,
-                    icon = Icons.Rounded.Public,
-                    selected = activeCountries.isNotEmpty() || showCountries,
-                    modifier = Modifier.testTag("country-filter-toggle"),
-                ) { showCountries = !showCountries }
+                if (scroll.canScrollForward) {
+                    val startX = (size.width - fadeWidth).coerceAtLeast(0f)
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(Color.Black, Color.Transparent),
+                            startX = startX,
+                            endX = size.width,
+                        ),
+                        topLeft = Offset(startX, 0f),
+                        size = Size(fadeWidth, size.height),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
             }
-
-            availableProtocols.forEach { protocol ->
-                FilterChipPill(
-                    label = protocol.label,
-                    selected = protocol in activeProtocols,
-                    modifier = Modifier.testTag("filter-protocol-${protocol.name}"),
-                ) { m.toggleProtocolFilter(protocol) }
-            }
-
-            if (hasActiveFilter) {
-                FilterChipPill(
-                    label = s.get(R.string.servers_filter_clear),
-                    icon = Icons.Rounded.Clear,
-                    selected = false,
-                    modifier = Modifier.testTag("clear-server-filters"),
-                ) { m.resetServerFilters() }
+            .horizontalScroll(scroll)
+            .testTag("servers-filter-bar"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        // 1. Sort dropdown chip
+        Box {
+            ServerToolbarChip(
+                label = sortLabel,
+                selected = sort != ServerSort.Default,
+                leadingIcon = Icons.Rounded.SwapVert,
+                trailingChevron = true,
+                modifier = Modifier.testTag("sort-servers"),
+                onClick = { sortMenuOpen = true },
+            )
+            DropdownMenu(
+                expanded = sortMenuOpen,
+                onDismissRequest = { sortMenuOpen = false },
+                shape = RoundedCornerShape(18.dp),
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                ServerSort.entries.forEach { option ->
+                    val chosen = option == sort
+                    DropdownMenuItem(
+                        modifier = Modifier.testTag("servers-sort-${option.name.lowercase()}"),
+                        text = {
+                            Text(
+                                m.strings.get(option.labelRes),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            )
+                        },
+                        trailingIcon = if (chosen) {
+                            { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) }
+                        } else null,
+                        onClick = {
+                            sortMenuOpen = false
+                            onSortChange(option)
+                        },
+                    )
+                }
             }
         }
 
-        if (showCountries && availableCountries.isNotEmpty()) {
-            GlassPanel(Modifier.fillMaxWidth()) {
-                Column(
-                    Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CountryFilterMode.entries.forEach { mode ->
-                            val text = when (mode) {
-                                CountryFilterMode.Include -> s.get(R.string.servers_filter_country_mode_include)
-                                CountryFilterMode.Exclude -> s.get(R.string.servers_filter_country_mode_exclude)
-                            }
-                            FilterChipPill(
-                                label = text,
-                                selected = settings.serverFilterCountryMode == mode,
-                            ) { m.setCountryFilterMode(mode) }
-                        }
+        // 2. Countries multi-select Include/Exclude filter + Group-by-country dropdown chip
+        if (subscriptionCountries.isNotEmpty() || groupByCountry) {
+            Box {
+                val excludePrefix = if (settings.serverFilterCountryMode == CountryFilterMode.Exclude && activeCountries.isNotEmpty()) "≠ " else ""
+                val countryText = when {
+                    singleSelectedCountry != null -> {
+                        val flagPrefix = if (singleSelectedCountry.flag.isNotEmpty()) "${singleSelectedCountry.flag} " else ""
+                        "$excludePrefix$flagPrefix${singleSelectedCountry.displayName}"
                     }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        availableCountries.forEach { code ->
-                            val flag = WorldMap.flagOf(code).orEmpty()
-                            FilterChipPill(
-                                label = if (flag.isNotEmpty()) "$flag $code" else code,
-                                selected = code in activeCountries,
+                    activeCountries.isNotEmpty() -> "$excludePrefix${m.strings.get(R.string.servers_filter_countries)} (${activeCountries.size})"
+                    groupByCountry -> "${m.strings.get(R.string.servers_filter_countries)} · ${subscriptionCountries.size}"
+                    else -> m.strings.get(R.string.servers_filter_countries)
+                }
+                val hasFlag = singleSelectedCountry?.flag?.isNotEmpty() == true
+                ServerToolbarChip(
+                    label = countryText,
+                    selected = activeCountries.isNotEmpty() || groupByCountry,
+                    leadingIcon = if (hasFlag) null else Icons.Rounded.Public,
+                    trailingChevron = true,
+                    emojiText = hasFlag,
+                    modifier = Modifier.testTag("country-filter-toggle"),
+                    onClick = { countryMenuOpen = true },
+                )
+                DropdownMenu(
+                    expanded = countryMenuOpen,
+                    onDismissRequest = { countryMenuOpen = false },
+                    modifier = Modifier.widthIn(min = 264.dp, max = 320.dp).heightIn(max = 420.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    // Group-by-country collapsible sections toggle
+                    DropdownMenuItem(
+                        modifier = Modifier.testTag("servers-group-country-toggle"),
+                        text = {
+                            Text(
+                                m.strings.get(R.string.servers_group_by_country),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.ViewAgenda,
+                                null,
+                                Modifier.size(18.dp),
+                                tint = if (groupByCountry) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        },
+                        trailingIcon = if (groupByCountry) {
+                            { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) }
+                        } else null,
+                        onClick = {
+                            countryMenuOpen = false
+                            onToggleGroupByCountry()
+                        },
+                    )
+
+                    if (subscriptionCountries.isNotEmpty()) {
+                        HorizontalDivider(
+                            Modifier.padding(vertical = 4.dp),
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
+                        )
+
+                        // v1.1.0 Include / Exclude mode switcher inside the dropdown
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CountryModePill(
+                                label = m.strings.get(R.string.servers_filter_country_mode_include),
+                                selected = settings.serverFilterCountryMode == CountryFilterMode.Include,
+                                modifier = Modifier.weight(1f).testTag("country-mode-include"),
+                                onClick = { onCountryModeChange(CountryFilterMode.Include) },
+                            )
+                            CountryModePill(
+                                label = m.strings.get(R.string.servers_filter_country_mode_exclude),
+                                selected = settings.serverFilterCountryMode == CountryFilterMode.Exclude,
+                                modifier = Modifier.weight(1f).testTag("country-mode-exclude"),
+                                onClick = { onCountryModeChange(CountryFilterMode.Exclude) },
+                            )
+                        }
+
+                        // Clear country selection ("All countries")
+                        DropdownMenuItem(
+                            modifier = Modifier.testTag("servers-country-all"),
+                            text = {
+                                Text(
+                                    m.strings.get(R.string.servers_filter_countries_all),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (activeCountries.isEmpty()) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (activeCountries.isEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                )
+                            },
+                            trailingIcon = if (activeCountries.isEmpty()) {
+                                { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) }
+                            } else null,
+                            onClick = {
+                                onClearCountries()
+                                countryMenuOpen = false
+                            },
+                        )
+
+                        val semantic = LocalSemanticColors.current
+                        subscriptionCountries.forEach { bucket ->
+                            val code = bucket.code ?: return@forEach
+                            val chosen = code in activeCountries
+                            val line = if (bucket.flag.isNotEmpty()) "${bucket.flag} ${bucket.displayName}" else bucket.displayName
+                            DropdownMenuItem(
                                 modifier = Modifier.testTag("filter-country-$code"),
-                            ) { m.toggleCountryFilter(code) }
+                                text = {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            rememberEmojiText(line, 14.sp),
+                                            Modifier.weight(1f),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (bucket.bestLatencyMs != null) {
+                                            Text(
+                                                m.strings.get(R.string.servers_latency_value, bucket.bestLatencyMs),
+                                                style = MonoStyle.copy(fontSize = 11.sp),
+                                                color = latencyColor(bucket.bestLatencyMs, semantic),
+                                            )
+                                        }
+                                        Text(
+                                            bucket.count.toString(),
+                                            style = MonoStyle.copy(fontSize = 11.sp),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        if (chosen) {
+                                            Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                        }
+                                    }
+                                },
+                                onClick = { onToggleCountry(code) },
+                            )
                         }
                     }
                 }
             }
+        }
+
+        // 3. Subscription / source filter dropdown (only when >1 source exists)
+        if (availableSources.size > 1) {
+            Box {
+                ServerToolbarChip(
+                    label = selectedSource?.title ?: m.strings.get(R.string.servers_sources_label),
+                    selected = sourceFilter != null,
+                    leadingIcon = Icons.Rounded.Cloud,
+                    trailingChevron = true,
+                    emojiText = selectedSource != null,
+                    modifier = Modifier.testTag("servers-source-filter"),
+                    onClick = { sourceMenuOpen = true },
+                )
+                DropdownMenu(
+                    expanded = sourceMenuOpen,
+                    onDismissRequest = { sourceMenuOpen = false },
+                    modifier = Modifier.widthIn(min = 220.dp, max = 300.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    DropdownMenuItem(
+                        modifier = Modifier.testTag("servers-source-all"),
+                        text = {
+                            Text(
+                                m.strings.get(R.string.servers_sources_all),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (sourceFilter == null) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (sourceFilter == null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            )
+                        },
+                        trailingIcon = if (sourceFilter == null) {
+                            { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) }
+                        } else null,
+                        onClick = {
+                            sourceMenuOpen = false
+                            onSourceFilterChange(null)
+                        },
+                    )
+                    availableSources.forEach { bucket ->
+                        val chosen = sourceFilter == bucket.filterKey
+                        DropdownMenuItem(
+                            modifier = Modifier.testTag("servers-source-${bucket.filterKey}"),
+                            text = {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        rememberEmojiText(bucket.title, 13.sp),
+                                        Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        bucket.count.toString(),
+                                        style = MonoStyle.copy(fontSize = 11.sp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            },
+                            onClick = {
+                                sourceMenuOpen = false
+                                onSourceFilterChange(bucket.filterKey)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. Auto / Failover groups filter chip (only when Auto balancer groups exist)
+        if (autoCount > 0) {
+            ServerToolbarChip(
+                label = "${m.strings.get(R.string.servers_filter_auto)} · $autoCount",
+                selected = autoOnly,
+                leadingIcon = Icons.Rounded.AutoAwesome,
+                modifier = Modifier.testTag("servers-filter-auto"),
+                onClick = onToggleAutoOnly,
+            )
+        }
+
+        // 5. Multi-select Protocol filter chips (v1.1.0 ServerFilter.availableProtocols)
+        if (availableProtocols.size > 1) {
+            availableProtocols.forEach { proto ->
+                val active = proto in activeProtocols
+                ServerToolbarChip(
+                    label = proto.label,
+                    selected = active,
+                    modifier = Modifier.testTag("filter-protocol-${proto.name}"),
+                    onClick = { onToggleProtocol(proto) },
+                )
+            }
+        }
+
+        // 6. Reset filters chip (only when any filter/sort is active)
+        if (hasActiveFilter) {
+            ServerToolbarChip(
+                label = m.strings.get(R.string.servers_filter_clear),
+                selected = false,
+                leadingIcon = Icons.Rounded.FilterAltOff,
+                modifier = Modifier.testTag("clear-server-filters"),
+                onClick = onClearFilters,
+            )
         }
     }
 }
 
 @Composable
-private fun FilterChipPill(
+private fun CountryModePill(
     label: String,
     selected: Boolean,
     modifier: Modifier = Modifier,
-    icon: ImageVector? = null,
-    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
+    val scheme = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
-    val bg = if (selected) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
-    }
-    val fg = when {
-        !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-        selected -> MaterialTheme.colorScheme.onPrimary
-        else -> MaterialTheme.colorScheme.onSurface
-    }
-    Row(
+    val bg by animateColorAsState(
+        if (selected) scheme.primaryContainer else scheme.onSurface.copy(alpha = 0.07f),
+        colorTween(),
+        label = "country-mode-bg",
+    )
+    val fg by animateColorAsState(
+        if (selected) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+        colorTween(),
+        label = "country-mode-fg",
+    )
+    Box(
         modifier
+            .semantics { this.selected = selected }
             .pressMorph(interaction)
             .clip(PillShape)
             .background(bg)
-            .clickable(interaction, indication = null, enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .clickable(interaction, indication = null, role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        if (icon != null) Icon(icon, null, Modifier.size(15.dp), tint = fg)
-        Text(label, style = MaterialTheme.typography.labelLarge, color = fg, maxLines = 1)
+        Text(label, style = MaterialTheme.typography.labelSmall, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+internal fun ServerToolbarChip(
+    label: String,
+    selected: Boolean,
+    leadingIcon: ImageVector? = null,
+    trailingChevron: Boolean = false,
+    emojiText: Boolean = false,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val scheme = MaterialTheme.colorScheme
+    val light = isLightTheme()
+    val bg by animateColorAsState(
+        when {
+            selected -> scheme.primaryContainer.copy(alpha = if (light) 0.90f else 0.72f)
+            hovered -> scheme.onSurface.copy(alpha = if (light) 0.10f else 0.12f)
+            else -> scheme.onSurface.copy(alpha = if (light) 0.06f else 0.075f)
+        },
+        colorTween(),
+        label = "toolbar-chip-bg",
+    )
+    val fg by animateColorAsState(
+        if (selected) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+        colorTween(),
+        label = "toolbar-chip-fg",
+    )
+    val ring by animateColorAsState(
+        if (selected) scheme.primary.copy(alpha = 0.52f) else Color.Transparent,
+        colorTween(),
+        label = "toolbar-chip-ring",
+    )
+
+    Row(
+        modifier
+            .height(31.dp)
+            .semantics { this.selected = selected }
+            .pressMorph(interaction)
+            .clip(PillShape)
+            .background(bg)
+            .then(if (selected) Modifier.border(BorderStroke(1.dp, ring), PillShape) else Modifier)
+            .hoverable(interaction)
+            .clickable(interaction, indication = null, role = Role.Tab, onClick = onClick)
+            .padding(
+                start = if (leadingIcon != null) 9.dp else 12.dp,
+                end = if (trailingChevron) 7.dp else 12.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (leadingIcon != null) {
+            Icon(leadingIcon, null, Modifier.size(15.dp), tint = fg)
+        }
+        if (emojiText) {
+            Text(
+                rememberEmojiText(label, 12.sp),
+                style = MaterialTheme.typography.labelMedium,
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (trailingChevron) {
+            Icon(Icons.Rounded.ArrowDropDown, null, Modifier.size(16.dp), tint = fg)
+        }
     }
 }

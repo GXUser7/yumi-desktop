@@ -43,17 +43,21 @@ class RoutingScreenshotsTest {
             )
         }
         model.desktop.update {
-            it.copy(
-                palette = Palette.Glacier,
-                splitMode = SplitMode.ExceptSelected,
-                applications = listOf("Telegram.exe", "chrome.exe", "Discord.exe"),
-                applicationsEnabled = true,
-                domains = listOf("example.ru", "habr.com"),
-                networks = listOf("203.0.113.0/24"),
-                sitesEnabled = true,
-                bypassRussia = true,
-                liveBackdrop = false,
-            )
+            it.withSplitMode(SplitMode.ExceptSelected)
+                .updateActiveRules { r ->
+                    r.copy(
+                        applications = listOf("Telegram.exe", "chrome.exe", "Discord.exe"),
+                        applicationsEnabled = true,
+                        domains = listOf("example.ru", "habr.com"),
+                        networks = listOf("203.0.113.0/24"),
+                        sitesEnabled = true,
+                    )
+                }
+                .copy(
+                    palette = Palette.Glacier,
+                    bypassRussia = true,
+                    liveBackdrop = false,
+                )
         }
         model.knownApps.value = listOf(
             DesktopApp("Telegram.exe", "Telegram", null, running = true),

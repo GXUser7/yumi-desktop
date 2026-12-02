@@ -9,6 +9,7 @@ import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import com.mydrop.vpn.core.model.AppLanguage
 import com.mydrop.vpn.core.model.ThemeMode
+import com.yumi.desktop.model.ConnectRequestFactory
 import com.yumi.desktop.model.SplitMode
 import com.yumi.desktop.platform.DesktopApp
 import kotlinx.coroutines.Dispatchers
@@ -101,10 +102,12 @@ class RoutingScreenTest {
                 onNodeWithTag("routing-apps-switch").assertIsDisplayed().assertIsOn()
                 onNodeWithTag("routing-sites-switch").assertIsDisplayed().assertIsOn()
 
-                // Switch routing mode
+                // Switch routing mode — OnlySelected starts with its own clean list while ExceptSelected keeps its saved rules.
                 onNodeWithTag("routing-mode-only").performClick()
                 waitUntil { model.desktop.value.splitMode == SplitMode.OnlySelected }
                 onNodeWithTag("routing-mode-only").assertIsSelected()
+                onNodeWithTag("routing-app-telegram.exe").assertDoesNotExist()
+                onNodeWithTag("routing-site-example.ru").assertDoesNotExist()
 
                 fun textField(tag: String) = onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag(tag)))
 
@@ -112,7 +115,7 @@ class RoutingScreenTest {
                 textField("routing-site-input").performTextInput("https://bad/url")
                 onNodeWithTag("routing-site-add").performClick()
                 onNodeWithTag("routing-site-error").assertIsDisplayed()
-                assertEquals(listOf("example.ru"), model.desktop.value.domains)
+                assertEquals(emptyList(), model.desktop.value.domains)
 
                 // Batch paste of domain + IP commits both immediately
                 textField("routing-site-input").performTextReplacement("habr.com, 198.51.100.7")
@@ -148,6 +151,118 @@ class RoutingScreenTest {
                 textField("routing-sites-bulk-input").performTextReplacement("good.example\n192.0.2.0/24")
                 onNodeWithTag("routing-sites-bulk-save").performClick()
                 waitUntil { model.desktop.value.domains == listOf("good.example") && model.desktop.value.networks == listOf("192.0.2.0/24") }
+
+                // Switching back to ExceptSelected restores its saved apps and sites without losing OnlySelected's list.
+                onNodeWithTag("routing-mode-except").performClick()
+                waitUntil { model.desktop.value.splitMode == SplitMode.ExceptSelected }
+                assertEquals(listOf("Telegram.exe", "chrome.exe"), model.desktop.value.applications)
+                assertEquals(listOf("example.ru"), model.desktop.value.domains)
+                assertEquals(listOf("203.0.113.0/24"), model.desktop.value.networks)
+                onNodeWithTag("routing-app-telegram.exe").performScrollTo().assertIsDisplayed()
+                onNodeWithTag("routing-site-example.ru").performScrollTo().assertIsDisplayed()
+            }
+        } finally {
+            runBlocking { model.close() }
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun switchingModesPreservesIndependentListsTogglesAndResetsTransientState() {
+        val directory = Files.createTempDirectory("yumi-routing-modes-").toFile()
+        seedDemo(directory)
+        val model = DesktopModel(DemoBackend(), directory)
+        model.settings.update { it.copy(language = AppLanguage.English, themeMode = ThemeMode.Dark, bypassLan = true) }
+        model.desktop.update {
+            it.updateActiveRules { r ->
+                r.copy(
+                    applications = listOf("Telegram.exe"),
+                    applicationsEnabled = true,
+                    domains = listOf("example.ru"),
+                    networks = listOf("203.0.113.0/24"),
+                    sitesEnabled = true,
+                )
+            }
+        }
+        model.knownApps.value = listOf(
+            DesktopApp("Telegram.exe", "Telegram", null, running = true),
+            DesktopApp("discord.exe", "Discord", null, running = false),
+        )
+        try {
+            runComposeUiTest {
+                setContent {
+                    CompositionLocalProvider(LocalAnimationsActive provides false, LocalBackdropDispatcher provides Dispatchers.Unconfined) {
+                        Box(Modifier.requiredSize(1080.dp, 720.dp)) { YumiApp(model, Page.Routing) }
+                    }
+                }
+                fun textField(tag: String) = onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag(tag)))
+
+                // Pause applications in ExceptSelected and create transient error + inline-edit + filter states.
+                onNodeWithTag("routing-apps-switch").performClick()
+                waitUntil { !model.desktop.value.applicationsEnabled }
+                onNodeWithTag("routing-apps-switch").assertIsOff()
+
+                textField("routing-apps-search").performTextInput("tele")
+                textField("routing-site-input").performTextInput("https://invalid/entry")
+                onNodeWithTag("routing-site-add").performClick()
+                onNodeWithTag("routing-site-error").assertIsDisplayed()
+                onNodeWithTag("routing-site-edit-example.ru").performClick()
+                onNodeWithTag("routing-site-editing-example.ru").assertIsDisplayed()
+
+                // Switch to OnlySelected: transient errors/edits clear immediately, toggles default to on, and ExceptSelected count stays visible.
+                onNodeWithTag("routing-mode-only").performClick()
+                waitUntil { model.desktop.value.splitMode == SplitMode.OnlySelected }
+                onNodeWithTag("routing-mode-only").assertIsSelected()
+                onNodeWithTag("routing-mode-except-count", useUnmergedTree = true).assertTextEquals("3")
+                onNodeWithTag("routing-apps-switch").assertIsOn()
+                onNodeWithTag("routing-sites-switch").assertIsOn()
+                onNodeWithTag("routing-site-error").assertDoesNotExist()
+                onNodeWithTag("routing-site-editing-example.ru").assertDoesNotExist()
+                onNodeWithTag("routing-app-telegram.exe").assertDoesNotExist()
+                onNodeWithTag("routing-site-example.ru").assertDoesNotExist()
+
+                // Add rules in OnlySelected and pause sites there independently.
+                textField("routing-apps-search").performTextInput("discord")
+                onNodeWithTag("routing-apps-quick-add").assertIsDisplayed().performClick()
+                waitUntil { model.desktop.value.applications.any { it.startsWith("discord", ignoreCase = true) } }
+
+                textField("routing-site-input").performTextInput("youtube.com")
+                onNodeWithTag("routing-site-add").performClick()
+                waitUntil { model.desktop.value.domains == listOf("youtube.com") }
+
+                onNodeWithTag("routing-sites-switch").performClick()
+                waitUntil { !model.desktop.value.sitesEnabled }
+                onNodeWithTag("routing-sites-switch").assertIsOff()
+
+                val onlyOptions = ConnectRequestFactory.options(model.settings.value, model.desktop.value)
+                assertEquals(SplitMode.OnlySelected, onlyOptions.splitMode)
+                assertTrue(onlyOptions.applications.any { it.startsWith("discord", ignoreCase = true) })
+                assertEquals(emptyList(), onlyOptions.domains)
+                assertEquals(emptyList(), onlyOptions.networks)
+
+                // Switch back to ExceptSelected: restores its own lists and paused-apps toggle, shows OnlySelected saved count.
+                onNodeWithTag("routing-mode-except").performClick()
+                waitUntil { model.desktop.value.splitMode == SplitMode.ExceptSelected }
+                onNodeWithTag("routing-mode-except").assertIsSelected()
+                onNodeWithTag("routing-mode-only-count", useUnmergedTree = true).assertTextEquals("2")
+                onNodeWithTag("routing-apps-switch").assertIsOff()
+                onNodeWithTag("routing-sites-switch").assertIsOn()
+                onNodeWithTag("routing-app-telegram.exe").performScrollTo().assertIsDisplayed()
+                onNodeWithTag("routing-site-example.ru").performScrollTo().assertIsDisplayed()
+                onNodeWithTag("routing-site-youtube.com").assertDoesNotExist()
+
+                val exceptOptions = ConnectRequestFactory.options(model.settings.value, model.desktop.value)
+                assertEquals(SplitMode.ExceptSelected, exceptOptions.splitMode)
+                assertEquals(emptyList(), exceptOptions.applications)
+                assertEquals(listOf("example.ru"), exceptOptions.domains)
+                assertEquals(listOf("203.0.113.0/24"), exceptOptions.networks)
+
+                // Switch back to OnlySelected again to verify round-trip UI restoration.
+                onNodeWithTag("routing-mode-only").performClick()
+                waitUntil { model.desktop.value.splitMode == SplitMode.OnlySelected }
+                onNodeWithTag("routing-apps-switch").assertIsOn()
+                onNodeWithTag("routing-sites-switch").assertIsOff()
+                onNodeWithTag("routing-site-youtube.com").performScrollTo().assertIsDisplayed()
+                onNodeWithTag("routing-site-example.ru").assertDoesNotExist()
             }
         } finally {
             runBlocking { model.close() }

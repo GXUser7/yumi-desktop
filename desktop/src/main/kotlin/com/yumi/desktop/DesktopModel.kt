@@ -129,8 +129,8 @@ class DesktopModel(
             }
         }
         // Applications used to be kept as full paths; the rules are process names now.
-        val names = desktop.value.applications.mapNotNull { runCatching { RuleValidation.application(it) }.getOrNull() }.distinct()
-        if (names != desktop.value.applications) desktop.update { it.copy(applications = names) }
+        val normalized = desktop.value.normalizedApplications()
+        if (normalized != desktop.value) desktop.update { normalized }
         // Once on launch, before any waiting, so startup auto-connect uses an up-to-date server list.
         startupRefresh = if (settings.value.subscriptionAutoUpdate) {
             scope.launch { refreshDue(startup = true) }
@@ -421,7 +421,7 @@ class DesktopModel(
         commands.withLock {
             val before = desktop.value
             val previous = ConnectRequestFactory.options(settings.value, before)
-            var next = transform(before)
+            var next = transform(before).syncActiveRules()
             if (next.launchAtLogin != before.launchAtLogin) {
                 if (portable.enabled && next.launchAtLogin) {
                     next = next.copy(launchAtLogin = false)

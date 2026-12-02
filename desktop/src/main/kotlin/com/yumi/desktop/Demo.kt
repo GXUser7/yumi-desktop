@@ -72,7 +72,14 @@ fun seedDemo(directory: File, nodeCount: Int = 6) {
             it.copy(deviceId = "demo", mtu = 1500, routingMode = RoutingMode.Global, autoFailover = false, subscriptionAutoUpdate = false, visualizer = Visualizer.Planet, language = AppLanguage.Russian)
         }
         val desktop = JsonStore(File(directory, "desktop.json"), DesktopSettings.serializer(), DesktopSettings(), scope)
-        desktop.update { it.copy(applications = listOf("Telegram.exe", "chrome.exe", "Discord.exe"), domains = listOf("example.ru"), killSwitch = true) }
+        desktop.update {
+            it.updateActiveRules { rules ->
+                rules.copy(
+                    applications = listOf("Telegram.exe", "chrome.exe", "Discord.exe"),
+                    domains = listOf("example.ru"),
+                )
+            }.copy(killSwitch = true)
+        }
 
         val profiles = ProfileRepository(directory, scope)
         val subscription = profiles.upsertSubscriptionSource("Yumi Cloud", "https://subscription.example/demo", null, emptyMap())

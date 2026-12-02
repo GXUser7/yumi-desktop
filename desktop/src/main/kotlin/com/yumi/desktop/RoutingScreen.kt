@@ -248,6 +248,10 @@ internal fun RoutingPage(m: DesktopModel) {
     var bulkEditing by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) { if (known.isEmpty()) m.discoverApps() }
+    LaunchedEffect(current.splitMode) {
+        picking = false
+        bulkEditing = false
+    }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = LocalCompactLayout.current
@@ -317,7 +321,9 @@ internal fun RoutingPage(m: DesktopModel) {
             selected = current.applications,
             onDone = { chosen ->
                 picking = false
-                if (chosen != current.applications) m.changeDesktop({ it.copy(applications = chosen) })
+                if (chosen != current.applications) {
+                    m.changeDesktop({ it.updateActiveRules { r -> r.copy(applications = chosen) } })
+                }
             },
             onDismiss = { picking = false },
         )
@@ -331,7 +337,7 @@ internal fun RoutingPage(m: DesktopModel) {
             onSave = { nextDomains, nextNetworks ->
                 bulkEditing = false
                 if (nextDomains != current.domains || nextNetworks != current.networks) {
-                    m.changeDesktop({ it.copy(domains = nextDomains, networks = nextNetworks) })
+                    m.changeDesktop({ it.updateActiveRules { r -> r.copy(domains = nextDomains, networks = nextNetworks) } })
                 }
             },
             onDismiss = { bulkEditing = false },
@@ -348,9 +354,9 @@ private fun RoutingHeaderIsland(
     current: DesktopSettings,
     compact: Boolean,
 ) {
-    val activeApps = if (current.applicationsEnabled) current.applications.size else 0
-    val activeSites = if (current.sitesEnabled) current.domains.size + current.networks.size else 0
-    val totalActiveRules = activeApps + activeSites
+    val totalActiveRules = current.activeRules().activeRuleCount
+    val exceptSavedCount = current.rulesFor(SplitMode.ExceptSelected).ruleCount
+    val onlySavedCount = current.rulesFor(SplitMode.OnlySelected).ruleCount
     val summaryText = remember(current.splitMode, totalActiveRules, m.strings.russian) {
         when (current.splitMode) {
             SplitMode.ExceptSelected -> if (totalActiveRules == 0) {
@@ -414,9 +420,11 @@ private fun RoutingHeaderIsland(
             ModeSegmentedControl(
                 m = m,
                 mode = current.splitMode,
+                exceptCount = exceptSavedCount,
+                onlyCount = onlySavedCount,
                 compact = compact,
                 onSelect = { chosen ->
-                    if (chosen != current.splitMode) m.changeDesktop({ it.copy(splitMode = chosen) })
+                    if (chosen != current.splitMode) m.changeDesktop({ it.withSplitMode(chosen) })
                 },
             )
         }
@@ -495,6 +503,8 @@ private fun PriorityTooltipButton(m: DesktopModel) {
 private fun ModeSegmentedControl(
     m: DesktopModel,
     mode: SplitMode,
+    exceptCount: Int,
+    onlyCount: Int,
     compact: Boolean,
     onSelect: (SplitMode) -> Unit,
 ) {
@@ -516,6 +526,8 @@ private fun ModeSegmentedControl(
             icon = Icons.Rounded.Shield,
             title = m.strings.get(R.string.routing_mode_except_title),
             subtitle = m.strings.get(R.string.routing_mode_except_hint),
+            savedCount = exceptCount,
+            countTag = "routing-mode-except-count",
             selected = mode == SplitMode.ExceptSelected,
             compact = compact,
             onClick = { onSelect(SplitMode.ExceptSelected) },
@@ -526,6 +538,8 @@ private fun ModeSegmentedControl(
             icon = Icons.Rounded.FilterAlt,
             title = m.strings.get(R.string.routing_mode_only_title),
             subtitle = m.strings.get(R.string.routing_mode_only_hint),
+            savedCount = onlyCount,
+            countTag = "routing-mode-only-count",
             selected = mode == SplitMode.OnlySelected,
             compact = compact,
             onClick = { onSelect(SplitMode.OnlySelected) },
@@ -540,6 +554,8 @@ private fun ModeSegment(
     icon: ImageVector,
     title: String,
     subtitle: String,
+    savedCount: Int,
+    countTag: String,
     selected: Boolean,
     compact: Boolean,
     onClick: () -> Unit,
@@ -590,6 +606,18 @@ private fun ModeSegment(
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(title, style = MaterialTheme.typography.titleSmall, color = content, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = subColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (!compact && savedCount > 0) {
+            Text(
+                savedCount.toString(),
+                Modifier
+                    .testTag(countTag)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (selected) scheme.onPrimary.copy(alpha = 0.18f) else scheme.onSurface.copy(alpha = 0.08f))
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                style = MonoStyle.copy(fontSize = 11.sp),
+                color = if (selected) scheme.onPrimary else scheme.onSurfaceVariant,
+            )
         }
         if (selected && !compact) {
             Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = content)
@@ -811,7 +839,7 @@ private fun AppsRulePanel(
     modifier: Modifier,
     onOpenPicker: () -> Unit,
 ) {
-    var query by remember { mutableStateOf("") }
+    var query by remember(current.splitMode) { mutableStateOf("") }
     val appsAlpha by animateFloatAsState(if (current.applicationsEnabled) 1f else 0.55f, colorTween(), label = "routing-apps-alpha")
     val knownByProcess = remember(known) { known.associateBy { it.process.lowercase() } }
 
@@ -833,7 +861,7 @@ private fun AppsRulePanel(
     fun addQuickProcess(process: String) {
         m.changeDesktop({ d ->
             if (d.applications.any { it.equals(process, ignoreCase = true) }) d
-            else d.copy(applications = d.applications + process)
+            else d.updateActiveRules { r -> r.copy(applications = r.applications + process) }
         })
         query = ""
     }
@@ -845,7 +873,7 @@ private fun AppsRulePanel(
             count = current.applications.size,
             enabled = current.applicationsEnabled,
             switchTag = "routing-apps-switch",
-            onToggleEnabled = { m.changeDesktop({ d -> d.copy(applicationsEnabled = it) }) },
+            onToggleEnabled = { enabled -> m.changeDesktop({ d -> d.updateActiveRules { r -> r.copy(applicationsEnabled = enabled) } }) },
             extraActions = {
                 CompactTonalAction(
                     text = m.strings.get(R.string.routing_apps_choose),
@@ -922,6 +950,11 @@ private fun AppsRulePanel(
             )
         } else if (useLazy) {
             val listState = rememberLazyListState()
+            LaunchedEffect(current.splitMode) {
+                if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+                    listState.scrollToItem(0)
+                }
+            }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 LazyColumn(
                     state = listState,
@@ -934,7 +967,11 @@ private fun AppsRulePanel(
                             process = process,
                             app = knownByProcess[process.lowercase()],
                             alpha = appsAlpha,
-                            onRemove = { m.changeDesktop({ d -> d.copy(applications = d.applications.filterNot { it.equals(process, ignoreCase = true) }) }) },
+                            onRemove = {
+                                m.changeDesktop({ d ->
+                                    d.updateActiveRules { r -> r.copy(applications = r.applications.filterNot { it.equals(process, ignoreCase = true) }) }
+                                })
+                            },
                         )
                     }
                 }
@@ -949,7 +986,11 @@ private fun AppsRulePanel(
                             process = process,
                             app = knownByProcess[process.lowercase()],
                             alpha = appsAlpha,
-                            onRemove = { m.changeDesktop({ d -> d.copy(applications = d.applications.filterNot { it.equals(process, ignoreCase = true) }) }) },
+                            onRemove = {
+                                m.changeDesktop({ d ->
+                                    d.updateActiveRules { r -> r.copy(applications = r.applications.filterNot { it.equals(process, ignoreCase = true) }) }
+                                })
+                            },
                         )
                     }
                 }
@@ -1047,14 +1088,14 @@ private fun SitesRulePanel(
     modifier: Modifier,
     onOpenBulk: () -> Unit,
 ) {
-    var input by remember { mutableStateOf("") }
-    var inputError by remember { mutableStateOf<String?>(null) }
-    var filter by remember { mutableStateOf(SiteFilter.All) }
-    var searchOpen by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
-    var editingKey by remember { mutableStateOf<String?>(null) }
-    var editDraft by remember { mutableStateOf("") }
-    var editError by remember { mutableStateOf<String?>(null) }
+    var input by remember(current.splitMode) { mutableStateOf("") }
+    var inputError by remember(current.splitMode) { mutableStateOf<String?>(null) }
+    var filter by remember(current.splitMode) { mutableStateOf(SiteFilter.All) }
+    var searchOpen by remember(current.splitMode) { mutableStateOf(false) }
+    var searchQuery by remember(current.splitMode) { mutableStateOf("") }
+    var editingKey by remember(current.splitMode) { mutableStateOf<String?>(null) }
+    var editDraft by remember(current.splitMode) { mutableStateOf("") }
+    var editError by remember(current.splitMode) { mutableStateOf<String?>(null) }
 
     val sitesAlpha by animateFloatAsState(if (current.sitesEnabled) 1f else 0.55f, colorTween(), label = "routing-sites-alpha")
     val allRules = remember(current.domains, current.networks) {
@@ -1083,7 +1124,9 @@ private fun SitesRulePanel(
         if (result.addedCount > 0) {
             m.changeDesktop({ d ->
                 val fresh = RoutingRuleParser.parseBatch(rawInput, d.domains, d.networks)
-                if (fresh.addedCount > 0) d.copy(domains = fresh.nextDomains, networks = fresh.nextNetworks) else d
+                if (fresh.addedCount > 0) {
+                    d.updateActiveRules { r -> r.copy(domains = fresh.nextDomains, networks = fresh.nextNetworks) }
+                } else d
             })
         }
         when {
@@ -1114,7 +1157,9 @@ private fun SitesRulePanel(
             is SiteEditResult.Success -> {
                 m.changeDesktop({ d ->
                     when (val fresh = RoutingRuleParser.replace(rule, rawDraft, d.domains, d.networks)) {
-                        is SiteEditResult.Success -> d.copy(domains = fresh.nextDomains, networks = fresh.nextNetworks)
+                        is SiteEditResult.Success -> {
+                            d.updateActiveRules { r -> r.copy(domains = fresh.nextDomains, networks = fresh.nextNetworks) }
+                        }
                         else -> d
                     }
                 })
@@ -1143,8 +1188,8 @@ private fun SitesRulePanel(
         }
         m.changeDesktop({ d ->
             when (rule) {
-                is SiteRule.Domain -> d.copy(domains = d.domains.filterNot { it.equals(rule.value, ignoreCase = true) })
-                is SiteRule.Network -> d.copy(networks = d.networks.filterNot { it.equals(rule.value, ignoreCase = true) })
+                is SiteRule.Domain -> d.updateActiveRules { r -> r.copy(domains = r.domains.filterNot { it.equals(rule.value, ignoreCase = true) }) }
+                is SiteRule.Network -> d.updateActiveRules { r -> r.copy(networks = r.networks.filterNot { it.equals(rule.value, ignoreCase = true) }) }
             }
         })
     }
@@ -1156,7 +1201,7 @@ private fun SitesRulePanel(
             count = allRules.size,
             enabled = current.sitesEnabled,
             switchTag = "routing-sites-switch",
-            onToggleEnabled = { m.changeDesktop({ d -> d.copy(sitesEnabled = it) }) },
+            onToggleEnabled = { enabled -> m.changeDesktop({ d -> d.updateActiveRules { r -> r.copy(sitesEnabled = enabled) } }) },
             extraActions = {
                 TooltipArea(
                     tooltip = {
@@ -1332,6 +1377,11 @@ private fun SitesRulePanel(
             )
         } else if (useLazy) {
             val listState = rememberLazyListState()
+            LaunchedEffect(current.splitMode) {
+                if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+                    listState.scrollToItem(0)
+                }
+            }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 LazyColumn(
                     state = listState,

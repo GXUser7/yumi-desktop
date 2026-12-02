@@ -89,9 +89,15 @@ private fun decodeReply(reply: ByteArray): ServiceStatus =
 class WindowsTunnelBackend internal constructor(
     private val pipeName: String = DesktopPlatform.PIPE_NAME,
     private val timeoutMillis: Long = 15_000L,
-    private val expectedOwnerSid: String = DesktopPlatform.LOCAL_SYSTEM_SID,
+    private val expectedOwnerSids: Set<String> = setOf(DesktopPlatform.LOCAL_SYSTEM_SID),
 ) : TunnelBackend {
-    constructor() : this(DesktopPlatform.PIPE_NAME, 15_000L, DesktopPlatform.LOCAL_SYSTEM_SID)
+    internal constructor(
+        pipeName: String,
+        timeoutMillis: Long,
+        expectedOwnerSid: String,
+    ) : this(pipeName, timeoutMillis, setOf(expectedOwnerSid))
+
+    constructor() : this(DesktopPlatform.PIPE_NAME, 15_000L, setOf(DesktopPlatform.LOCAL_SYSTEM_SID))
 
     override suspend fun request(request: ServiceRequest): ServiceStatus {
         if (!DesktopPlatform.isWindows) {
@@ -139,7 +145,7 @@ class WindowsTunnelBackend internal constructor(
                         if (cancelled.get()) {
                             throw CancellationException("Windows pipe request cancelled")
                         }
-                        val handle = DesktopPlatform.openVerifiedPipe(pipeName, expectedOwnerSid, lastOpenError)
+                        val handle = DesktopPlatform.openVerifiedPipe(pipeName, expectedOwnerSids, lastOpenError)
                         synchronized(handleLock) {
                             if (cancelled.get()) {
                                 Kernel32.INSTANCE.CloseHandle(handle)
@@ -167,7 +173,7 @@ class WindowsTunnelBackend internal constructor(
                             val code = if (openErr != 0) {
                                 DesktopPlatform.classifyWindowsPipeOpenError(openErr)
                             } else {
-                                DesktopPlatform.diagnoseWindowsPipe(pipeName, expectedOwnerSid)
+                                DesktopPlatform.diagnoseWindowsPipe(pipeName, expectedOwnerSids)
                             }
                             cont.resume(ServiceStatus(state = "unavailable", error = code))
                         }
@@ -286,8 +292,33 @@ object DesktopPlatform {
     val isWindows = System.getProperty("os.name").startsWith("Windows")
     val isMac = System.getProperty("os.name") == "Mac OS X"
 
+    @Volatile private var cachedPortable: PortableEnvironment? = null
+
+    fun initializePortable(args: Array<String>): PortableEnvironment {
+        val detected = PortableDetector.detect(cliPortable = "--portable" in args)
+        cachedPortable = detected
+        return detected
+    }
+
+    fun portableEnvironment(): PortableEnvironment =
+        cachedPortable ?: PortableDetector.detect().also { cachedPortable = it }
+
+    internal fun resetPortableForTests(override: PortableEnvironment? = null) {
+        cachedPortable = override
+    }
+
+    val isPortable: Boolean get() = portableEnvironment().enabled
+
+    fun portableDirectory(): File? = portableEnvironment().takeIf { it.enabled }?.rootDirectory
+
+    fun canSelfUpdate(): Boolean = if (isPortable) portableEnvironment().canSelfUpdate else installedDirectory() != null
+
     fun dataDirectory(): File {
         System.getProperty("yumi.dataDir")?.let { return ensurePrivateDirectory(File(it)) }
+        val portable = portableEnvironment()
+        if (portable.enabled && portable.dataDirectory != null) {
+            return ensurePrivateDirectory(portable.dataDirectory)
+        }
         val home = System.getProperty("user.home")
         val base = when {
             isWindows -> System.getenv("LOCALAPPDATA") ?: File(home, "AppData/Local").path
@@ -322,6 +353,10 @@ object DesktopPlatform {
     }.getOrDefault(emptyList())
 
     fun setLaunchAtLogin(enabled: Boolean) {
+        if (isPortable) {
+            if (enabled) throw PortableFeatureUnavailableException("Launch at sign-in is disabled in Portable Mode")
+            return
+        }
         when {
             isWindows -> setLaunchAtLoginWindows(enabled)
             isMac -> setLaunchAtLoginMac(enabled)
@@ -532,6 +567,12 @@ object DesktopPlatform {
         pipeName: String,
         expectedOwnerSid: String = LOCAL_SYSTEM_SID,
         lastErrorOut: AtomicInteger? = null,
+    ): WinNT.HANDLE = openVerifiedPipe(pipeName, setOf(expectedOwnerSid), lastErrorOut)
+
+    internal fun openVerifiedPipe(
+        pipeName: String,
+        expectedOwnerSids: Set<String>,
+        lastErrorOut: AtomicInteger? = null,
     ): WinNT.HANDLE {
         val handle = Kernel32.INSTANCE.CreateFile(
             pipeName,
@@ -548,17 +589,20 @@ object DesktopPlatform {
             throw java.io.IOException("CreateFile failed for pipe ($err)")
         }
         val ownerSid = readObjectOwnerSid(handle)
-        if (ownerSid != expectedOwnerSid) {
+        if (ownerSid == null || ownerSid !in expectedOwnerSids) {
             Kernel32.INSTANCE.CloseHandle(handle)
             throw SecurityException("Untrusted pipe owner SID: ${ownerSid ?: "unknown"}")
         }
         return handle
     }
 
-    internal fun diagnoseWindowsPipe(pipeName: String, expectedOwnerSid: String = LOCAL_SYSTEM_SID): String {
+    internal fun diagnoseWindowsPipe(pipeName: String, expectedOwnerSid: String = LOCAL_SYSTEM_SID): String =
+        diagnoseWindowsPipe(pipeName, setOf(expectedOwnerSid))
+
+    internal fun diagnoseWindowsPipe(pipeName: String, expectedOwnerSids: Set<String>): String {
         val lastError = AtomicInteger(0)
         return try {
-            val handle = openVerifiedPipe(pipeName, expectedOwnerSid, lastError)
+            val handle = openVerifiedPipe(pipeName, expectedOwnerSids, lastError)
             Kernel32.INSTANCE.CloseHandle(handle)
             // It opens now and did not a moment ago: the service is there and something else went
             // wrong in the exchange. Nothing here can say what, and pretending otherwise would be
@@ -576,18 +620,43 @@ object DesktopPlatform {
         return diagnoseWindowsPipe(PIPE_NAME, LOCAL_SYSTEM_SID)
     }
 
-    /** The tunnel service binary that shipped beside this application, if this is a real install. */
+    /** The tunnel service binary that shipped beside this application, if this is a real install or portable bundle. */
     fun serviceExecutable(): File? {
+        val launcher = System.getProperty("jpackage.app-path")?.takeIf { it.isNotBlank() }?.let(::File)
+            ?: System.getProperty(PortableDetector.PROP_APP_PATH)?.takeIf { it.isNotBlank() }?.let(::File)
+        val portableRoot = portableDirectory()
+        val resources = System.getProperty("compose.application.resources.dir")?.takeIf { it.isNotBlank() }?.let(::File)
         if (isWindows) {
-            val launcher = System.getProperty("jpackage.app-path")?.let(::File) ?: return null
-            return File(launcher.parentFile, "service\\yumi-service.exe").takeIf { it.isFile }
+            val candidates = listOfNotNull(
+                portableRoot?.let { File(it, "service\\yumi-service.exe") },
+                launcher?.parentFile?.let { File(it, "service\\yumi-service.exe") },
+                resources?.let { File(it, "service\\yumi-service.exe") },
+            )
+            return candidates.firstOrNull { it.isFile }
         }
-        // Compose puts the appResourcesRootDir content under app/resources in the image and names
-        // it to the launcher through this property; the fallback walks the same layout by hand.
-        val resources = System.getProperty("compose.application.resources.dir")?.let(::File)
-            ?: System.getProperty("jpackage.app-path")?.let(::File)?.parentFile?.let { File(it, "app/resources") }
-            ?: return null
-        val exe = File(resources, "service/yumi-service").takeIf { it.isFile } ?: return null
+        val bundle = PortableDetector.macAppBundle(launcher)
+        val candidates = buildList {
+            if (isMac) {
+                resources?.let { add(File(it, "service/yumi-service")) }
+                bundle?.let {
+                    add(File(it, "Contents/Resources/service/yumi-service"))
+                    add(File(it, "Contents/app/resources/service/yumi-service"))
+                }
+                portableRoot?.let { add(File(it, "service/yumi-service")) }
+            } else {
+                portableRoot?.let {
+                    add(File(it, "service/yumi-service"))
+                    add(File(it, "lib/app/resources/service/yumi-service"))
+                }
+                resources?.let { add(File(it, "service/yumi-service")) }
+                launcher?.parentFile?.parentFile?.let {
+                    add(File(it, "lib/app/resources/service/yumi-service"))
+                    add(File(it, "service/yumi-service"))
+                }
+            }
+            launcher?.parentFile?.let { add(File(it, "app/resources/service/yumi-service")) }
+        }
+        val exe = candidates.firstOrNull { it.isFile } ?: return null
         // The packaging decides the bit; if a transfer stripped it, restore it quietly rather than
         // fail every connect with a permission error.
         if (!exe.canExecute()) runCatching { exe.setExecutable(true, false) }
@@ -595,6 +664,7 @@ object DesktopPlatform {
     }
 
     fun installedDirectory(): File? {
+        if (isPortable) return null
         val launcher = System.getProperty("jpackage.app-path")?.let(::File) ?: return null
         if (!isWindows) return launcher.parentFile.takeIf { serviceExecutable() != null }
         return launcher.parentFile.takeIf { File(it, "unins000.exe").isFile && serviceExecutable() != null }
@@ -604,16 +674,15 @@ object DesktopPlatform {
 
     /**
      * Installs a downloaded update, on every platform by handing the verified package to the
-     * system's own installer with one elevation prompt.
-     *
-     * On Windows the file is held open exclusively for reading while hashing and launching so
-     * another process cannot swap it in between (TOCTOU). On unix the package is copied into a
-     * root-owned `0700` staging directory, hashed there if [expectedSha256] is provided, and a
-     * detached root worker waits for this JVM to exit before installing.
+     * system's own installer with one elevation prompt, or staging a verified portable archive
+     * swap preserving `data/` when running in Portable Mode.
      */
     fun installUpdate(file: File, expectedSha256: String = "", relaunch: Boolean = true): Boolean {
         if (!file.isFile) return false
         if (expectedSha256.isNotBlank() && !sha256Pattern.matches(expectedSha256)) return false
+        if (isPortable) {
+            return PortableUpdater.installPortableUpdate(file, expectedSha256, relaunch)
+        }
         return when {
             isWindows -> installUpdateWindows(file, expectedSha256, relaunch)
             file.name.endsWith(".deb") -> launchUpdate(file, expectedSha256) { pkg -> "dpkg -i $pkg" }
@@ -793,9 +862,41 @@ object DesktopPlatform {
      * would be a second definition, and the entire bug this repairs was two answers to that
      * question disagreeing. Windows spells the answer as a SID, unix as a decimal uid.
      */
+    internal fun elevatedRunMac(command: String): ServiceRepair = elevatedRun(command)
+
+    internal fun isProcessElevated(): Boolean = runCatching {
+        if (isWindows) {
+            val tokenRef = WinNT.HANDLEByReference()
+            if (!Advapi32.INSTANCE.OpenProcessToken(Kernel32.INSTANCE.GetCurrentProcess(), WinNT.TOKEN_QUERY, tokenRef)) {
+                return@runCatching false
+            }
+            val token = tokenRef.value
+            try {
+                val elevation = WinNT.TOKEN_ELEVATION()
+                val size = IntByReference()
+                Advapi32.INSTANCE.GetTokenInformation(
+                    token,
+                    WinNT.TOKEN_INFORMATION_CLASS.TokenElevation,
+                    elevation,
+                    elevation.size(),
+                    size,
+                ) && elevation.TokenIsElevated != 0
+            } finally {
+                Kernel32.INSTANCE.CloseHandle(token)
+            }
+        } else {
+            val proc = ProcessBuilder("id", "-u").start()
+            if (!proc.waitFor(3, TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                return@runCatching false
+            }
+            proc.exitValue() == 0 && proc.inputStream.bufferedReader().use { it.readText() }.trim() == "0"
+        }
+    }.getOrDefault(false)
+
     fun currentUserOwner(): String? = serviceExecutable()?.let(::currentUserOwner)
 
-    private fun currentUserOwner(exe: File): String? = runCatching {
+    internal fun currentUserOwner(exe: File): String? = runCatching {
         val process = ProcessBuilder(exe.absolutePath, "--print-owner").start()
         if (!process.waitFor(5, TimeUnit.SECONDS)) { process.destroyForcibly(); return@runCatching null }
         if (process.exitValue() != 0) return@runCatching null
@@ -862,6 +963,7 @@ object DesktopPlatform {
 
     internal const val PIPE_NAME = "\\\\.\\pipe\\YumiTunnel-v1"
     internal const val LOCAL_SYSTEM_SID = "S-1-5-18"
+    internal const val BUILTIN_ADMINISTRATORS_SID = "S-1-5-32-544"
     private const val MAC_POST_INSTALL_SERVICE = "/Applications/Yumi.app/Contents/Resources/service/yumi-service"
     internal val SOCKET_PATH: String =
         if (System.getProperty("os.name") == "Mac OS X") "/var/run/yumi/tunnel.sock" else "/run/yumi/tunnel.sock"

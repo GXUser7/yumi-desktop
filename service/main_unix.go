@@ -24,6 +24,12 @@ const serviceName = "app.yumi.desktop.tunnel"
 // tunnel claims a high unit number that nothing else is likely to take. The kill switch and the
 // route picker both read this, which is why the two spellings never meet outside this function.
 func tunAdapterName() string {
+	if portableMode {
+		if isDarwin() {
+			return "utun70"
+		}
+		return "YumiPort"
+	}
 	if isDarwin() {
 		return "utun69"
 	}
@@ -40,6 +46,9 @@ func childProcAttr() *syscall.SysProcAttr { return nil }
 // Only the daemon (root) writes here; the app never names a path, it only asks. The override
 // exists for the tests and for running the daemon in a sandbox that owns its own tree.
 func systemStateDirectory() string {
+	if stateDirOverride != "" {
+		return stateDirOverride
+	}
 	if dir := os.Getenv("YUMI_STATE_DIR"); dir != "" {
 		return dir
 	}
@@ -117,10 +126,24 @@ func currentOwner() (string, error) {
 }
 
 func socketPath() string {
+	if ipcEndpointOverride != "" {
+		return ipcEndpointOverride
+	}
 	if isDarwin() {
 		return "/var/run/yumi/tunnel.sock"
 	}
 	return "/run/yumi/tunnel.sock"
+}
+
+func validatePortableSocketPath(path string) bool {
+	if path == "" || !filepath.IsAbs(path) {
+		return false
+	}
+	clean := filepath.Clean(path)
+	if clean == "/run/yumi/tunnel.sock" || clean == "/var/run/yumi/tunnel.sock" {
+		return false
+	}
+	return len(clean) <= 103
 }
 
 /*
@@ -134,30 +157,119 @@ func listenIPC(owner string) (net.Listener, error) {
 		return nil, fmt.Errorf("bad owner uid %q", owner)
 	}
 	path := socketPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	dirPerm := os.FileMode(0o755)
+	if portableMode {
+		dirPerm = 0o700
+	}
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return nil, err
 	}
-	// A socket that answers belongs to a daemon that is already running; taking it away would
-	// leave that daemon deaf. Fail loudly instead.
-	if conn, err := net.DialTimeout("unix", path, 500*time.Millisecond); err == nil {
-		conn.Close()
-		return nil, errors.New("another tunnel service is already listening")
-	} else {
+	if dirInfo, err := os.Lstat(dir); err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return nil, errors.New("socket directory is not regular")
+	}
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, errors.New("socket path exists and is not a socket")
+		}
+		// A socket that answers belongs to a daemon that is already running; taking it away would
+		// leave that daemon deaf. Fail loudly instead.
+		if conn, err := net.DialTimeout("unix", path, 500*time.Millisecond); err == nil {
+			conn.Close()
+			return nil, errors.New("another tunnel service is already listening")
+		}
 		_ = os.Remove(path)
 	}
 	listener, err := net.Listen("unix", path)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(path, 0o660); err != nil {
+	mode := os.FileMode(0o660)
+	if portableMode && proxyMode {
+		mode = 0o600
+	}
+	if err := os.Chmod(path, mode); err != nil {
 		listener.Close()
 		return nil, err
 	}
-	if err := os.Chown(path, uid, -1); err != nil {
-		listener.Close()
-		return nil, err
+	if os.Geteuid() == 0 {
+		if err := os.Chown(path, uid, -1); err != nil {
+			listener.Close()
+			return nil, err
+		}
 	}
 	return listener, nil
+}
+
+func watchParentProcessUnix(parentPID int) <-chan struct{} {
+	ch := make(chan struct{})
+	if parentPID <= 0 {
+		return ch
+	}
+	go func() {
+		defer close(ch)
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if err := syscall.Kill(parentPID, 0); errors.Is(err, syscall.ESRCH) {
+				return
+			}
+			<-ticker.C
+		}
+	}()
+	return ch
+}
+
+func runPortableUnix(owner string, parentPID int) error {
+	if stateDirOverride == "" {
+		return errors.New("portable mode requires --state-dir")
+	}
+	if !validatePortableSocketPath(ipcEndpointOverride) {
+		return errors.New("portable mode requires valid --socket")
+	}
+	if _, err := strconv.Atoi(owner); err != nil {
+		found, err := currentOwner()
+		if err != nil {
+			return err
+		}
+		owner = found
+	}
+	_ = os.Setenv("YUMI_STATE_DIR", stateDirOverride)
+	_ = os.Setenv("YUMI_PORTABLE", "1")
+	if err := secureDirectory(stateDirOverride); err != nil {
+		return err
+	}
+	listener, err := listenIPC(owner)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		listener.Close()
+		_ = os.Remove(socketPath())
+	}()
+	if proxyMode {
+		restoreAbandonedProxy()
+	} else {
+		if err := firewall.CleanupLeftovers(); err != nil {
+			return err
+		}
+		restoreWorkerNetwork()
+		restoreAbandonedLocation()
+	}
+	s := newSupervisor()
+	defer shutdownSupervisor(s)
+	serveUntilClosed(listener, owner, s)
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	parentDone := watchParentProcessUnix(parentPID)
+	select {
+	case <-signals:
+	case <-s.shutdownCh:
+		time.Sleep(150 * time.Millisecond)
+	case <-parentDone:
+	}
+	return nil
 }
 
 /** The one rule: a connection from the owner's uid, and from nobody else. */
@@ -329,14 +441,34 @@ func removeService() error {
 func main() {
 	isWorker := flag.Bool("worker", false, "")
 	isService := flag.Bool("service", false, "")
+	isPortable := flag.Bool("portable", false, "")
+	isProxy := flag.Bool("proxy", false, "")
+	stateDir := flag.String("state-dir", "", "")
+	socketOverride := flag.String("socket", "", "")
+	parentPID := flag.Int("parent-pid", 0, "")
 	installFlag := flag.Bool("install", false, "")
 	removeFlag := flag.Bool("uninstall", false, "")
 	printOwner := flag.Bool("print-owner", false, "")
 	ownerOut := flag.String("owner-out", "", "")
 	owner := flag.String("owner", "", "")
 	flag.Parse()
+	if *isPortable {
+		portableMode = true
+	}
+	if *isProxy {
+		proxyMode = true
+	}
+	if *stateDir != "" {
+		stateDirOverride = *stateDir
+	}
+	if *socketOverride != "" {
+		ipcEndpointOverride = *socketOverride
+	}
 	var err error
 	switch {
+	case *isWorker && *isProxy:
+		runProxyWorker()
+		return
 	case *isWorker:
 		worker()
 		return
@@ -355,6 +487,8 @@ func main() {
 		err = install(*owner)
 	case *removeFlag:
 		err = removeService()
+	case *isPortable:
+		err = runPortableUnix(*owner, *parentPID)
 	case *isService:
 		err = runDaemon(*owner)
 	default:

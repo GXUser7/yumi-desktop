@@ -100,6 +100,10 @@ type Status struct {
     TunName string `json:"tunName,omitempty"`
     // Only answered for the "adapters" command; the once-a-second status poll does not carry them.
     Adapters []Adapter `json:"adapters,omitempty"`
+    // Portable runtime mode ("tun" or "proxy") and local proxy endpoints when running in proxy mode.
+    Mode string `json:"mode,omitempty"`
+    ProxyAddress string `json:"proxyAddress,omitempty"`
+    SocksAddress string `json:"socksAddress,omitempty"`
 }
 
 const maxFrame = 1024 * 1024
@@ -111,7 +115,7 @@ func decodeRequest(data []byte) (Request, error) {
     if len(data) > maxFrame { return r, errors.New("frame_too_large") }
     if err := d.Decode(&r); err != nil { return r, errors.New("invalid_request") }
     if r.Version != 1 { return r, errors.New("unsupported_version") }
-    switch r.Command { case "status", "disconnect", "geo_update", "adapters": return r, nil; case "connect": default: return r, errors.New("unknown_command") }
+    switch r.Command { case "status", "disconnect", "geo_update", "adapters", "shutdown": return r, nil; case "connect": default: return r, errors.New("unknown_command") }
     if r.Options == nil || r.NodeID == "" || len(r.NodeID) > 128 { return r, errors.New("invalid_options") }
     if err := validateOptions(*r.Options); err != nil { return r, err }
     if err := validateOutbound(r.Outbound); err != nil { return r, err }
@@ -168,7 +172,10 @@ func isForbiddenDNSHost(h string) bool {
 // macOS names the tunnel after the utun unit it was given. Both the route picker and request
 // validation need this answer.
 func ownAdapter(name string) bool {
-    return name != "" && (strings.EqualFold(name, "Yumi") || strings.EqualFold(name, tunAdapterName()) || strings.HasPrefix(strings.ToLower(name), "yumi-"))
+    if name == "" { return false }
+    lower := strings.ToLower(name)
+    return lower == "yumi" || lower == "yumiportable" || lower == "yumiport" || lower == "utun70" ||
+        strings.EqualFold(name, tunAdapterName()) || strings.HasPrefix(lower, "yumi-")
 }
 
 func validHost(h string) bool {

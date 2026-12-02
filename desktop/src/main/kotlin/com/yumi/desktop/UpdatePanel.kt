@@ -20,6 +20,9 @@ import java.net.URI
 @Composable
 fun UpdatePanel(m: DesktopModel, settings: DesktopSettings, onInstall: () -> Unit, updater: DesktopUpdater = m.updates) {
     val state by updater.state.collectAsState()
+    // Observe language so UpdatePanel recomposes immediately when language changes in Settings.
+    @Suppress("UNUSED_VARIABLE")
+    val language = m.settings.settings.collectAsState().value.language
     val ioScope = rememberCoroutineScope()
     val release = when (val current = state) {
         is DesktopUpdateState.Available -> current.release
@@ -29,7 +32,32 @@ fun UpdatePanel(m: DesktopModel, settings: DesktopSettings, onInstall: () -> Uni
         else -> null
     }
     GlassPanel(Modifier.fillMaxWidth().testTag("updates")) {
-        SectionTitle(m.text("Обновления", "Updates"), "Yumi Desktop $AppVersion")
+        SectionTitle(
+            m.text("Обновления", "Updates"),
+            if (updater.portable) "Yumi Desktop $AppVersion · Portable" else "Yumi Desktop $AppVersion",
+        )
+        if (updater.portable) {
+            val portableHint = when (m.portable.readOnlyReason) {
+                com.yumi.desktop.platform.PortableReadOnlyReason.AppTranslocation -> m.text(
+                    "Режим только для чтения (macOS App Translocation). Переместите папку через Finder или снимите карантин xattr.",
+                    "Read-only mode (macOS App Translocation). Move the folder in Finder or clear the quarantine attribute.",
+                )
+                com.yumi.desktop.platform.PortableReadOnlyReason.ReadOnlyDirectory -> m.text(
+                    "Портативная папка доступна только для чтения — данные и автообновление отключены.",
+                    "The portable folder is read-only — saving data and self-updates are disabled.",
+                )
+                com.yumi.desktop.platform.PortableReadOnlyReason.None -> m.text(
+                    "Портативный режим · данные хранятся в ${m.directory.absolutePath}",
+                    "Portable Mode · data stored in ${m.directory.absolutePath}",
+                )
+            }
+            Text(
+                portableHint,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (updater.readOnlyPortable) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("portable-mode-status"),
+            )
+        }
         Text(when (val current = state) {
             DesktopUpdateState.Idle -> m.text("Новые версии Yumi — прямо здесь", "New Yumi versions, right here")
             DesktopUpdateState.Checking -> m.text("Проверяю обновления…", "Checking for updates…")
@@ -46,12 +74,25 @@ fun UpdatePanel(m: DesktopModel, settings: DesktopSettings, onInstall: () -> Uni
         }, style = MaterialTheme.typography.bodyLarge)
         if (updater.installed) SwitchRow(
             m.text("Обновлять автоматически", "Update automatically"), settings.autoUpdate,
-            m.text("Проверять и скачивать в фоне. Готовое обновление установится при выходе из Yumi или по кнопке перезапуска. Windows запросит разрешение на установку.",
-                "Check and download in the background. Install on exit or restart now. Windows will ask for permission to install."),
+            if (updater.portable) m.text(
+                "Проверять и скачивать портативный архив в фоне. Обновление применится при выходе из Yumi или по кнопке перезапуска с сохранением папки data.",
+                "Check and download the portable archive in the background. Apply on exit or restart now while preserving your data folder.",
+            ) else m.text(
+                "Проверять и скачивать в фоне. Готовое обновление установится при выходе из Yumi или по кнопке перезапуска. Windows запросит разрешение на установку.",
+                "Check and download in the background. Install on exit or restart now. Windows will ask for permission to install.",
+            ),
         ) { m.changeDesktop(settings.copy(autoUpdate = it)) }
-        else Text(m.text("Автообновление работает в установленном приложении. Для этой копии новую версию можно скачать со страницы выпуска.",
-            "Automatic updates work in the installed application. Download a new version for this copy from its release page."),
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        else Text(
+            if (updater.readOnlyPortable) m.text(
+                "Автообновление отключено, пока портативная папка открыта только для чтения. Переместите её в доступную для записи папку или скачайте новую версию со страницы выпуска.",
+                "Automatic updates are disabled while the portable folder is read-only. Move it to a writable folder or download a new version from the release page.",
+            ) else m.text(
+                "Автообновление работает в установленном приложении. Для этой копии новую версию можно скачать со страницы выпуска.",
+                "Automatic updates work in the installed application. Download a new version for this copy from its release page.",
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         if (state is DesktopUpdateState.Downloading) {
             val download = state as DesktopUpdateState.Downloading
             LinearProgressIndicator(progress = { (download.downloaded.toFloat() / download.total.coerceAtLeast(1)).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())

@@ -7,8 +7,10 @@ import (
 	"flag"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -21,11 +23,18 @@ import (
 
 const serviceName = "YumiTunnel"
 const pipeName = `\\.\pipe\YumiTunnel-v1`
+const portablePipePrefix = `\\.\pipe\YumiPortable-`
 const securityMandatoryMediumRID = 0x2000
 
 // The tunnel's own adapter, as wintun names it. The same name every run: wintun derives a stable
 // GUID from it, which is why the kill switch usually re-finds last run's interface.
-func tunAdapterName() string { return "Yumi" }
+// Portable mode uses a distinct name so it never collides with an installed Yumi service.
+func tunAdapterName() string {
+	if portableMode {
+		return "YumiPortable"
+	}
+	return "Yumi"
+}
 
 // A console window flashing behind the worker is exactly the kind of thing someone notices.
 func childProcAttr() *syscall.SysProcAttr {
@@ -33,6 +42,12 @@ func childProcAttr() *syscall.SysProcAttr {
 }
 
 func programDataRoot() string {
+	if stateDirOverride != "" {
+		return stateDirOverride
+	}
+	if dir := os.Getenv("YUMI_STATE_DIR"); dir != "" {
+		return dir
+	}
 	root := os.Getenv("ProgramData")
 	if root == "" {
 		return ""
@@ -120,6 +135,17 @@ func openDirectoryNoReparse(dir string, access uint32) (windows.Handle, error) {
 func secureDirectory(dir string) error {
 	if dir == "" {
 		return errors.New("empty directory")
+	}
+	if portableMode {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		handle, err := openDirectoryNoReparse(dir, windows.FILE_READ_ATTRIBUTES)
+		if err != nil {
+			return err
+		}
+		_ = windows.CloseHandle(handle)
+		return nil
 	}
 	sd, err := windows.SecurityDescriptorFromString("O:SYG:SYD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;BU)")
 	if err != nil {
@@ -295,14 +321,124 @@ func authenticated(conn net.Conn, owner string) bool {
 	return ok && rid >= securityMandatoryMediumRID
 }
 
+func activePipeName() string {
+	if ipcEndpointOverride != "" {
+		return ipcEndpointOverride
+	}
+	return pipeName
+}
+
+func validatePortablePipeName(name string) bool {
+	if !strings.HasPrefix(name, portablePipePrefix) {
+		return false
+	}
+	suffix := strings.TrimPrefix(name, portablePipePrefix)
+	if len(suffix) < 8 || len(suffix) > 64 {
+		return false
+	}
+	for _, r := range suffix {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func pipeSecurityDescriptor(owner string) string {
+	if portableMode && proxyMode {
+		return "D:P(A;;GA;;;" + owner + ")"
+	}
+	return "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;" + owner + ")"
+}
+
 // Owner-only access (without WRITE_DAC/WRITE_OWNER/FILE_CREATE_PIPE_INSTANCE) and remote-client
 // rejection are both enforced by the pipe implementation.
 func listenIPC(owner string) (net.Listener, error) {
-	return winio.ListenPipe(pipeName, &winio.PipeConfig{
-		SecurityDescriptor: "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;" + owner + ")",
+	target := activePipeName()
+	if portableMode && !proxyMode {
+		// Pin owner to BUILTIN\Administrators (S-1-5-32-544) for elevated UAC portable instances so
+		// the desktop client verifies pipe authenticity deterministically; fall back if not elevated.
+		if l, err := winio.ListenPipe(target, &winio.PipeConfig{
+			SecurityDescriptor: "O:BA" + pipeSecurityDescriptor(owner),
+			InputBufferSize:    65536,
+			OutputBufferSize:   65536,
+		}); err == nil {
+			return l, nil
+		}
+	}
+	return winio.ListenPipe(target, &winio.PipeConfig{
+		SecurityDescriptor: pipeSecurityDescriptor(owner),
 		InputBufferSize:    65536,
 		OutputBufferSize:   65536,
 	})
+}
+
+func watchParentProcessWindows(parentPID int) <-chan struct{} {
+	ch := make(chan struct{})
+	if parentPID <= 0 {
+		return ch
+	}
+	go func() {
+		defer close(ch)
+		h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(parentPID))
+		if err != nil {
+			return
+		}
+		defer windows.CloseHandle(h)
+		_, _ = windows.WaitForSingleObject(h, windows.INFINITE)
+	}()
+	return ch
+}
+
+func runPortableWindows(owner string, parentPID int) error {
+	if stateDirOverride == "" {
+		return errors.New("portable mode requires --state-dir")
+	}
+	if !validatePortablePipeName(ipcEndpointOverride) {
+		return errors.New("portable mode requires valid --pipe")
+	}
+	if owner == "" {
+		found, err := currentOwner()
+		if err != nil {
+			return err
+		}
+		owner = found
+	}
+	if _, err := windows.StringToSid(owner); err != nil {
+		return err
+	}
+	if err := ensureProgramDataTree(); err != nil {
+		return err
+	}
+	if proxyMode {
+		restoreAbandonedProxy()
+	} else {
+		restoreAbandonedLocation()
+	}
+	listener, err := listenIPC(owner)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	s := newSupervisor()
+	defer func() {
+		shutdownSupervisor(s)
+		if !proxyMode {
+			cleanAdapter()
+		}
+	}()
+	serveUntilClosed(listener, owner, s)
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	parentDone := watchParentProcessWindows(parentPID)
+	select {
+	case <-signals:
+	case <-s.shutdownCh:
+		time.Sleep(150 * time.Millisecond)
+	case <-parentDone:
+	}
+	return nil
 }
 
 func ensureProgramDataTree() error {
@@ -452,6 +588,11 @@ func removeService() error {
 func main() {
 	isWorker := flag.Bool("worker", false, "")
 	isService := flag.Bool("service", false, "")
+	isPortable := flag.Bool("portable", false, "")
+	isProxy := flag.Bool("proxy", false, "")
+	stateDir := flag.String("state-dir", "", "")
+	pipeOverride := flag.String("pipe", "", "")
+	parentPID := flag.Int("parent-pid", 0, "")
 	installFlag := flag.Bool("install", false, "")
 	removeFlag := flag.Bool("uninstall", false, "")
 	// Two sinks for one answer. The app runs this as itself and reads stdout; the installer runs
@@ -461,8 +602,23 @@ func main() {
 	ownerOut := flag.String("owner-out", "", "")
 	owner := flag.String("owner", "", "")
 	flag.Parse()
+	if *isPortable {
+		portableMode = true
+	}
+	if *isProxy {
+		proxyMode = true
+	}
+	if *stateDir != "" {
+		stateDirOverride = *stateDir
+	}
+	if *pipeOverride != "" {
+		ipcEndpointOverride = *pipeOverride
+	}
 	var err error
 	switch {
+	case *isWorker && *isProxy:
+		runProxyWorker()
+		return
 	case *isWorker:
 		worker()
 		return
@@ -481,6 +637,8 @@ func main() {
 		err = install(*owner)
 	case *removeFlag:
 		err = removeService()
+	case *isPortable:
+		err = runPortableWindows(*owner, *parentPID)
 	case *isService:
 		if _, err = windows.StringToSid(*owner); err == nil {
 			err = svc.Run(serviceName, &tunnelService{*owner})

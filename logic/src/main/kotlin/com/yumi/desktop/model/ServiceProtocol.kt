@@ -84,6 +84,10 @@ import kotlinx.serialization.json.*
     val sysNote: String = "",
     /** Answered only for the "adapters" command; the status poll leaves it empty. */
     val adapters: List<NetworkAdapter> = emptyList(),
+    /** Portable runtime mode ("tun", "proxy", or "portable") and loopback proxy addresses when in proxy mode. */
+    val mode: String = "",
+    val proxyAddress: String = "",
+    val socksAddress: String = "",
 ) {
     fun probe() = if (state == "connected" && probePort > 0) ProbeEndpoint(probePort, probeUser, probePassword) else null
 }

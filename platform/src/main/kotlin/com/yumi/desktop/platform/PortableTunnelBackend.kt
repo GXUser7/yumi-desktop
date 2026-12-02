@@ -1,0 +1,469 @@
+package com.yumi.desktop.platform
+
+import com.sun.jna.platform.win32.Kernel32
+import com.sun.jna.platform.win32.Shell32
+import com.sun.jna.platform.win32.ShellAPI
+import com.sun.jna.platform.win32.WinUser
+import com.yumi.desktop.model.ServiceRequest
+import com.yumi.desktop.model.ServiceStatus
+import java.io.File
+import java.net.StandardProtocolFamily
+import java.net.UnixDomainSocketAddress
+import java.nio.channels.ServerSocketChannel
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermissions
+import java.security.SecureRandom
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+enum class PortableHelperStartOutcome {
+    AlreadyRunning,
+    StartedTun,
+    StartedProxyFallback,
+    MissingService,
+    Failed,
+}
+
+/**
+ * Ephemeral portable service controller and [TunnelBackend].
+ *
+ * Keeps portable instances isolated from any installed OS service:
+ * - Never registers a Windows SCM service, Linux systemd unit, or macOS launchd plist.
+ * - Uses per-session pipe / socket endpoints and stores service state under `<portableData>/service`.
+ * - Launches elevated TUN on demand on first Connect; falls back cleanly to unprivileged
+ *   `yumi-service --portable --proxy` (System Proxy mode) when elevation is declined or unavailable.
+ */
+class PortableTunnelBackend(
+    val portable: PortableEnvironment,
+    private val os: PlatformOs = PortableDetector.currentOs(),
+    private val serviceExeProvider: () -> File? = { DesktopPlatform.serviceExecutable() },
+    private val ownerProvider: (File) -> String? = { DesktopPlatform.currentUserOwner(it) },
+    private val elevatedCheck: () -> Boolean = { DesktopPlatform.isProcessElevated() },
+) : TunnelBackend {
+    private val lifecycleLock = Mutex()
+    private val random = SecureRandom()
+
+    @Volatile private var activeBackend: TunnelBackend? = null
+    @Volatile private var helperProcess: Process? = null
+    @Volatile private var tempSocketDir: File? = null
+    @Volatile private var currentSocketPath: Path? = null
+    @Volatile var activeMode: String = ""
+        private set
+    @Volatile var elevationDeclinedThisSession: Boolean = false
+        private set
+
+    fun serviceStateDirectory(): File = File(requireNotNull(portable.dataDirectory), "service")
+
+    override suspend fun request(request: ServiceRequest): ServiceStatus {
+        val exe = serviceExeProvider()
+        if (exe == null) {
+            return ServiceStatus(state = "unavailable", error = "service_missing", mode = "portable")
+        }
+        val current = activeBackend
+        if (current == null) {
+            return when (request.command) {
+                "status" -> idleStatus()
+                "disconnect", "shutdown", "adapters", "geo_update" -> idleStatus()
+                "connect" -> {
+                    val outcome = ensureStarted()
+                    val started = activeBackend
+                    if (started == null || outcome == PortableHelperStartOutcome.Failed || outcome == PortableHelperStartOutcome.MissingService) {
+                        ServiceStatus(state = "unavailable", error = "service_unavailable", mode = "portable")
+                    } else {
+                        started.request(request)
+                    }
+                }
+                else -> idleStatus()
+            }
+        }
+        val reply = current.request(request)
+        if (reply.state == "unavailable" && helperProcess?.isAlive == false) {
+            lifecycleLock.withLock {
+                if (activeBackend === current) {
+                    activeBackend = null
+                    helperProcess = null
+                    activeMode = ""
+                }
+            }
+            if (request.command == "status") return idleStatus()
+        }
+        return reply
+    }
+
+    /** Starts the ephemeral portable helper if not yet running; returns how it started so UI can explain proxy fallback. */
+    suspend fun ensureStarted(): PortableHelperStartOutcome = lifecycleLock.withLock {
+        val existing = activeBackend
+        if (existing != null) {
+            val ping = existing.request(ServiceRequest(command = "status"))
+            if (ping.state != "unavailable") return@withLock PortableHelperStartOutcome.AlreadyRunning
+            cleanupLocked()
+        }
+        val exe = serviceExeProvider() ?: return@withLock PortableHelperStartOutcome.MissingService
+        val owner = withContext(Dispatchers.IO) { ownerProvider(exe) }
+            ?: return@withLock PortableHelperStartOutcome.Failed
+        val stateDir = serviceStateDirectory().apply { mkdirs() }
+        val parentPid = ProcessHandle.current().pid()
+
+        // 1. Try elevated TUN unless the user already declined elevation in this session.
+        if (!elevationDeclinedThisSession) {
+            val tunStarted = startElevatedTunLocked(exe, owner, stateDir, parentPid)
+            if (tunStarted) {
+                activeMode = "tun"
+                return@withLock PortableHelperStartOutcome.StartedTun
+            }
+            elevationDeclinedThisSession = true
+        }
+
+        // 2. Graceful non-admin fallback: unprivileged System Proxy mode (--portable --proxy).
+        val proxyStarted = startUnprivilegedProxyLocked(exe, owner, stateDir, parentPid)
+        if (proxyStarted) {
+            activeMode = "proxy"
+            return@withLock PortableHelperStartOutcome.StartedProxyFallback
+        }
+        PortableHelperStartOutcome.Failed
+    }
+
+    suspend fun shutdown() = lifecycleLock.withLock {
+        val current = activeBackend
+        if (current != null) {
+            runCatching { current.request(ServiceRequest(command = "shutdown")) }
+        }
+        cleanupLocked()
+    }
+
+    private fun idleStatus(): ServiceStatus {
+        val geoDir = File(serviceStateDirectory(), "geo")
+        val geoip = File(geoDir, "geoip.dat")
+        val geosite = File(geoDir, "geosite.dat")
+        val geoReady = geoip.isFile && geoip.length() >= 100_000L && geosite.isFile && geosite.length() >= 100_000L
+        val geoBytes = if (geoReady) geoip.length() + geosite.length() else 0L
+        val geoUpdated = if (geoReady) maxOf(geoip.lastModified(), geosite.lastModified()) else 0L
+        return ServiceStatus(
+            state = "disconnected",
+            mode = "portable",
+            geoReady = geoReady,
+            geoBytes = geoBytes,
+            geoUpdatedAt = geoUpdated,
+        )
+    }
+
+    private suspend fun startElevatedTunLocked(exe: File, owner: String, stateDir: File, parentPid: Long): Boolean {
+        val sessionId = randomHex(16)
+        return when (os) {
+            PlatformOs.Windows -> {
+                val pipeName = "\\\\.\\pipe\\YumiPortable-$sessionId"
+                val backend = WindowsTunnelBackend(
+                    pipeName = pipeName,
+                    timeoutMillis = 15_000L,
+                    expectedOwnerSids = setOf(DesktopPlatform.LOCAL_SYSTEM_SID, DesktopPlatform.BUILTIN_ADMINISTRATORS_SID),
+                )
+                val alreadyAdmin = withContext(Dispatchers.IO) { elevatedCheck() }
+                if (alreadyAdmin) {
+                    val proc = runCatching {
+                        ProcessBuilder(
+                            exe.absolutePath,
+                            "--portable",
+                            "--owner", owner,
+                            "--state-dir", stateDir.absolutePath,
+                            "--pipe", pipeName,
+                            "--parent-pid", parentPid.toString(),
+                        ).start()
+                    }.getOrNull() ?: return false
+                    helperProcess = proc
+                    activeBackend = backend
+                    if (awaitHelperReady(backend, proc)) return true
+                    cleanupLocked()
+                    false
+                } else {
+                    val params = buildWindowsPortableArgs(owner, stateDir, pipeName, parentPid, proxy = false)
+                    val launched = withContext(Dispatchers.IO) { launchWindowsElevated(exe, params) }
+                    if (!launched) return false
+                    activeBackend = backend
+                    if (awaitHelperReady(backend, null)) return true
+                    cleanupLocked()
+                    false
+                }
+            }
+            PlatformOs.Linux -> {
+                val (socketPath, tempDir) = allocateUnixSocketPath(sessionId)
+                tempSocketDir = tempDir
+                currentSocketPath = socketPath
+                val backend = UnixTunnelBackend(socketPath)
+                val args = listOf(
+                    exe.absolutePath,
+                    "--portable",
+                    "--owner", owner,
+                    "--state-dir", stateDir.absolutePath,
+                    "--socket", socketPath.toString(),
+                    "--parent-pid", parentPid.toString(),
+                )
+                val alreadyRoot = withContext(Dispatchers.IO) { elevatedCheck() }
+                val cmd = if (alreadyRoot) args else listOf("pkexec") + args
+                val proc = runCatching { ProcessBuilder(cmd).redirectErrorStream(true).start() }.getOrNull()
+                if (proc == null) {
+                    cleanupLocked()
+                    return false
+                }
+                helperProcess = proc
+                activeBackend = backend
+                if (awaitHelperReady(backend, proc, maxAttempts = 60)) return true
+                cleanupLocked()
+                false
+            }
+            PlatformOs.Mac -> {
+                val (socketPath, tempDir) = allocateUnixSocketPath(sessionId)
+                tempSocketDir = tempDir
+                currentSocketPath = socketPath
+                val backend = UnixTunnelBackend(socketPath)
+                val alreadyRoot = withContext(Dispatchers.IO) { elevatedCheck() }
+                if (alreadyRoot) {
+                    val proc = runCatching {
+                        ProcessBuilder(
+                            exe.absolutePath,
+                            "--portable",
+                            "--owner", owner,
+                            "--state-dir", stateDir.absolutePath,
+                            "--socket", socketPath.toString(),
+                            "--parent-pid", parentPid.toString(),
+                        ).start()
+                    }.getOrNull()
+                    if (proc == null) {
+                        cleanupLocked()
+                        return false
+                    }
+                    helperProcess = proc
+                    activeBackend = backend
+                    if (awaitHelperReady(backend, proc)) return true
+                    cleanupLocked()
+                    false
+                } else {
+                    val shellCmd = buildMacPortableElevateShellCommand(exe, owner, stateDir, socketPath, parentPid)
+                    val repair = withContext(Dispatchers.IO) { DesktopPlatform.elevatedRunMac(shellCmd) }
+                    if (repair != ServiceRepair.Done) {
+                        cleanupLocked()
+                        return false
+                    }
+                    activeBackend = backend
+                    if (awaitHelperReady(backend, null)) return true
+                    cleanupLocked()
+                    false
+                }
+            }
+        }
+    }
+
+    private suspend fun startUnprivilegedProxyLocked(exe: File, owner: String, stateDir: File, parentPid: Long): Boolean {
+        val sessionId = randomHex(16)
+        return when (os) {
+            PlatformOs.Windows -> {
+                val pipeName = "\\\\.\\pipe\\YumiPortable-$sessionId"
+                val backend = WindowsTunnelBackend(
+                    pipeName = pipeName,
+                    timeoutMillis = 15_000L,
+                    expectedOwnerSids = setOf(owner),
+                )
+                val proc = runCatching {
+                    ProcessBuilder(
+                        exe.absolutePath,
+                        "--portable",
+                        "--proxy",
+                        "--owner", owner,
+                        "--state-dir", stateDir.absolutePath,
+                        "--pipe", pipeName,
+                        "--parent-pid", parentPid.toString(),
+                    ).start()
+                }.getOrNull() ?: return false
+                helperProcess = proc
+                activeBackend = backend
+                if (awaitHelperReady(backend, proc)) return true
+                cleanupLocked()
+                false
+            }
+            PlatformOs.Linux, PlatformOs.Mac -> {
+                val (socketPath, tempDir) = allocateUnixSocketPath(sessionId)
+                tempSocketDir = tempDir
+                currentSocketPath = socketPath
+                val backend = UnixTunnelBackend(socketPath)
+                val proc = runCatching {
+                    ProcessBuilder(
+                        exe.absolutePath,
+                        "--portable",
+                        "--proxy",
+                        "--owner", owner,
+                        "--state-dir", stateDir.absolutePath,
+                        "--socket", socketPath.toString(),
+                        "--parent-pid", parentPid.toString(),
+                    ).start()
+                }.getOrNull()
+                if (proc == null) {
+                    cleanupLocked()
+                    return false
+                }
+                helperProcess = proc
+                activeBackend = backend
+                if (awaitHelperReady(backend, proc)) return true
+                cleanupLocked()
+                false
+            }
+        }
+    }
+
+    private suspend fun awaitHelperReady(backend: TunnelBackend, proc: Process?, maxAttempts: Int = 40): Boolean {
+        repeat(maxAttempts) {
+            if (proc != null && !proc.isAlive) return false
+            val reply = backend.request(ServiceRequest(command = "status"))
+            if (reply.state != "unavailable") return true
+            delay(250)
+        }
+        return false
+    }
+
+    internal fun allocateUnixSocketPath(sessionId: String): Pair<Path, File?> {
+        val runDir = File(requireNotNull(portable.dataDirectory), "run")
+        val candidate = File(runDir, "t-$sessionId.sock").toPath()
+        if (candidate.toString().toByteArray(Charsets.UTF_8).size <= 96 && supportsUnixSockets(runDir)) {
+            runCatching { Files.setPosixFilePermissions(runDir.toPath(), PosixFilePermissions.fromString("rwx------")) }
+            return candidate to null
+        }
+        // Fallback for deep paths (>96B SUN_LEN) or non-socket USB drives (FAT32/exFAT):
+        // always inside a private 0700 directory, never a bare /tmp/*.sock file.
+        val privateDir = Files.createTempDirectory("yumi-p-").toFile()
+        runCatching { Files.setPosixFilePermissions(privateDir.toPath(), PosixFilePermissions.fromString("rwx------")) }
+        return File(privateDir, "t.sock").toPath() to privateDir
+    }
+
+    private fun supportsUnixSockets(dir: File): Boolean = runCatching {
+        if (!dir.exists() && !dir.mkdirs()) return@runCatching false
+        val fsType = Files.getFileStore(dir.toPath()).type().lowercase()
+        if (fsType in setOf("vfat", "msdos", "fat", "fat32", "exfat", "ntfs", "fuseblk", "cifs", "smb", "smbfs")) {
+            return@runCatching false
+        }
+        val probe = File(dir, ".sock-probe-${randomHex(4)}").toPath()
+        try {
+            ServerSocketChannel.open(StandardProtocolFamily.UNIX).use { channel ->
+                channel.bind(UnixDomainSocketAddress.of(probe))
+            }
+            true
+        } finally {
+            Files.deleteIfExists(probe)
+        }
+    }.getOrDefault(false)
+
+    private fun cleanupLocked() {
+        val proc = helperProcess
+        helperProcess = null
+        activeBackend = null
+        activeMode = ""
+        if (proc != null) {
+            runCatching {
+                if (!proc.waitFor(2, TimeUnit.SECONDS)) {
+                    proc.destroy()
+                    if (!proc.waitFor(1, TimeUnit.SECONDS)) proc.destroyForcibly()
+                }
+            }
+        }
+        currentSocketPath?.let { runCatching { Files.deleteIfExists(it) } }
+        currentSocketPath = null
+        tempSocketDir?.let { runCatching { it.deleteRecursively() } }
+        tempSocketDir = null
+    }
+
+    private fun randomHex(bytes: Int): String {
+        val data = ByteArray(bytes)
+        random.nextBytes(data)
+        return data.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun launchWindowsElevated(exe: File, params: String): Boolean = runCatching {
+        val request = ShellAPI.SHELLEXECUTEINFO()
+        request.lpVerb = "runas"
+        request.lpFile = exe.absolutePath
+        request.lpParameters = params
+        request.nShow = WinUser.SW_HIDE
+        request.fMask = 0x00000040 // SEE_MASK_NOCLOSEPROCESS
+        if (!Shell32.INSTANCE.ShellExecuteEx(request)) return false
+        request.hProcess?.let { Kernel32.INSTANCE.CloseHandle(it) }
+        true
+    }.getOrDefault(false)
+
+    companion object {
+        internal fun windowsQuoteArg(value: String): String {
+            if (value.isEmpty()) return "\"\""
+            if (value.none { it == ' ' || it == '\t' || it == '"' }) return value
+            val sb = StringBuilder("\"")
+            var backslashes = 0
+            for (ch in value) {
+                when (ch) {
+                    '\\' -> backslashes++
+                    '"' -> {
+                        repeat(backslashes * 2 + 1) { sb.append('\\') }
+                        sb.append('"')
+                        backslashes = 0
+                    }
+                    else -> {
+                        repeat(backslashes) { sb.append('\\') }
+                        backslashes = 0
+                        sb.append(ch)
+                    }
+                }
+            }
+            repeat(backslashes * 2) { sb.append('\\') }
+            sb.append('"')
+            return sb.toString()
+        }
+
+        internal fun buildWindowsPortableArgs(
+            owner: String,
+            stateDir: File,
+            pipeName: String,
+            parentPid: Long,
+            proxy: Boolean,
+        ): String = buildList {
+            add("--portable")
+            if (proxy) add("--proxy")
+            add("--owner"); add(windowsQuoteArg(owner))
+            add("--state-dir"); add(windowsQuoteArg(stateDir.absolutePath))
+            add("--pipe"); add(windowsQuoteArg(pipeName))
+            add("--parent-pid"); add(parentPid.toString())
+        }.joinToString(" ")
+
+        internal fun buildMacPortableElevateShellCommand(
+            exe: File,
+            owner: String,
+            stateDir: File,
+            socketPath: Path,
+            parentPid: Long,
+        ): String = buildMacPortableElevateShellCommand(
+            exePath = exe.absolutePath,
+            owner = owner,
+            stateDirPath = stateDir.absolutePath,
+            socketPath = socketPath.toString(),
+            parentPid = parentPid,
+        )
+
+        internal fun buildMacPortableElevateShellCommand(
+            exePath: String,
+            owner: String,
+            stateDirPath: String,
+            socketPath: String,
+            parentPid: Long,
+        ): String {
+            val q = DesktopPlatform::shellQuote
+            val cmd = listOf(
+                q(exePath),
+                "--portable",
+                "--owner", q(owner),
+                "--state-dir", q(stateDirPath),
+                "--socket", q(socketPath),
+                "--parent-pid", parentPid.toString(),
+            ).joinToString(" ")
+            return "nohup $cmd >/dev/null 2>&1 </dev/null & exit 0"
+        }
+    }
+}

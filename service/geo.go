@@ -112,6 +112,10 @@ func downloadGeoAsset(ctx context.Context, client *http.Client, dir string, asse
 	digest := sha256.New()
 	written, copyErr := io.Copy(io.MultiWriter(file, digest), io.LimitReader(body, geoMaximumBytes+1))
 	chmodErr := file.Chmod(0o644)
+	if portableMode && chmodErr != nil {
+		// FAT32/exFAT removable drives may not support POSIX chmod; keep portable downloads working.
+		chmodErr = nil
+	}
 	syncErr := file.Sync()
 	closeErr := file.Close()
 	switch {

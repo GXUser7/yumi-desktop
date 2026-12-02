@@ -154,6 +154,45 @@ class CoreProbeRunnerTest {
         assertNull(parseProbeCliOutput("2026/12/02 [Warning] only logs"))
     }
 
+    @Test fun classifyProbeCliFailureBisectsOnlyPerTargetValidationErrors() {
+        assertEquals(ProbeCliOutcome.ValidationError, classifyProbeCliFailure("forbidden_field\n"))
+        assertEquals(ProbeCliOutcome.ValidationError, classifyProbeCliFailure("  invalid_outbound\r\nextra"))
+        assertEquals(ProbeCliOutcome.ValidationError, classifyProbeCliFailure("unsupported_protocol"))
+        assertEquals(ProbeCliOutcome.ValidationError, classifyProbeCliFailure("invalid_fragment"))
+
+        // Global errors (probe URL / DoH / adapter / timeout / empty stderr) must NOT trigger bisection storms.
+        assertEquals(ProbeCliOutcome.UnavailableOrTimedOut, classifyProbeCliFailure("invalid_probe_url\n"))
+        assertEquals(ProbeCliOutcome.UnavailableOrTimedOut, classifyProbeCliFailure("invalid_dns\n"))
+        assertEquals(ProbeCliOutcome.UnavailableOrTimedOut, classifyProbeCliFailure("invalid_adapter\n"))
+        assertEquals(ProbeCliOutcome.UnavailableOrTimedOut, classifyProbeCliFailure("context deadline exceeded\n"))
+        assertEquals(ProbeCliOutcome.UnavailableOrTimedOut, classifyProbeCliFailure(""))
+    }
+
+    @Test fun buildProbeSpecSanitizesInvalidResolveDohUrl() {
+        val node = ProxyNode(
+            id = "srv-doh",
+            name = "Server",
+            server = "198.51.100.10",
+            port = 443,
+            settings = ProxySettings.Vless(uuid = "11111111-2222-3333-4444-000000000001"),
+        )
+        val badSpec = ConnectRequestFactory.buildProbeSpec(
+            nodes = listOf(node),
+            settings = AppSettings(pingMode = PingMode.UrlTest, resolveDohUrl = "  http://127.0.0.1/dns-query  "),
+            desktop = DesktopSettings(),
+            timeoutMillis = 5_000,
+        )
+        assertEquals("", badSpec.resolveDohUrl, "invalid/loopback DoH URL must fall back to service default")
+
+        val goodSpec = ConnectRequestFactory.buildProbeSpec(
+            nodes = listOf(node),
+            settings = AppSettings(pingMode = PingMode.UrlTest, resolveDohUrl = "  https://8.8.8.8/dns-query  "),
+            desktop = DesktopSettings(),
+            timeoutMillis = 5_000,
+        )
+        assertEquals("https://8.8.8.8/dns-query", goodSpec.resolveDohUrl)
+    }
+
     @Test fun desktopModelUrlTestPings601ServersViaBatchedServiceIpc() = runBlocking {
         val directory = Files.createTempDirectory("yumi-urltest-601-").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

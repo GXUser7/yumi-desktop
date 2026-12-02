@@ -4,6 +4,7 @@ package com.yumi.desktop.model
 
 import com.mydrop.vpn.core.model.*
 import com.mydrop.vpn.core.xray.XrayConfigFactory
+import com.mydrop.vpn.data.ServerAddressResolver
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
@@ -278,6 +279,9 @@ object ConnectRequestFactory {
         }
         val probeUrl = settings.probeUrl.trim().takeIf { ProbeTargets.isValidProbeUrl(it) }
             ?: ProbeTargets.DEFAULT_URL
+        val resolveDohUrl = settings.resolveDohUrl.trim()
+            .takeIf { ServerAddressResolver.isValidDohUrl(it) }
+            .orEmpty()
         return ProbeSpec(
             targets = targets,
             probeUrl = probeUrl,
@@ -285,7 +289,7 @@ object ConnectRequestFactory {
             concurrency = concurrency.coerceIn(1, 16),
             outboundAdapter = desktop.outboundAdapter,
             resolveServerAddress = settings.resolveServerAddress,
-            resolveDohUrl = settings.resolveDohUrl,
+            resolveDohUrl = resolveDohUrl,
         )
     }
 

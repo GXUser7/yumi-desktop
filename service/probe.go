@@ -137,6 +137,7 @@ func runProbeCLI() error {
 		return err
 	}
 	if err := validateProbeSpec(&spec); err != nil {
+		_, _ = os.Stderr.WriteString(err.Error() + "\n")
 		return err
 	}
 	outboundIface := ""

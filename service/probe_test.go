@@ -265,3 +265,81 @@ func TestRunProbesConcurrentCallsWithFragmentSerializeSafely(t *testing.T) {
 		t.Fatalf("concurrent runProbes failed: %v", err)
 	}
 }
+
+func TestRunProbeCLIWritesValidationErrorCodeToStderr(t *testing.T) {
+	cases := []struct {
+		name     string
+		spec     ProbeSpec
+		wantCode string
+	}{
+		{
+			name: "target forbidden field",
+			spec: ProbeSpec{
+				Targets: []ProbeTargetSpec{{
+					ID: "bad",
+					Outbound: obj{
+						"protocol":      "http",
+						"notAllowedKey": true,
+					},
+				}},
+				ProbeUrl: "http://cp.cloudflare.com/generate_204",
+			},
+			wantCode: "forbidden_field",
+		},
+		{
+			name: "global invalid probe url",
+			spec: ProbeSpec{
+				Targets:  []ProbeTargetSpec{httpTarget("ok", 8080)},
+				ProbeUrl: "ftp://invalid.example/probe",
+			},
+			wantCode: "invalid_probe_url",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := json.Marshal(tc.spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origIn, origErr := os.Stdin, os.Stderr
+			inR, inW, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			errR, errW, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.Stdin, os.Stderr = inR, errW
+			defer func() {
+				os.Stdin, os.Stderr = origIn, origErr
+			}()
+
+			go func() {
+				_, _ = inW.Write(payload)
+				_ = inW.Close()
+			}()
+			var captured bytes.Buffer
+			readDone := make(chan struct{})
+			go func() {
+				_, _ = io.Copy(&captured, errR)
+				close(readDone)
+			}()
+
+			cliErr := runProbeCLI()
+			_ = errW.Close()
+			_ = inR.Close()
+			<-readDone
+			_ = errR.Close()
+
+			if cliErr == nil {
+				t.Fatalf("expected error %q, got nil", tc.wantCode)
+			}
+			firstLine := strings.TrimSpace(strings.Split(strings.TrimSpace(captured.String()), "\n")[0])
+			if firstLine != tc.wantCode {
+				t.Fatalf("expected stderr first line %q, got %q (raw=%q)", tc.wantCode, firstLine, captured.String())
+			}
+		})
+	}
+}

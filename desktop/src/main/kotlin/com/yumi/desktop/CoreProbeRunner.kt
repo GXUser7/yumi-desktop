@@ -108,6 +108,17 @@ internal fun probeChunkTimeoutMillis(spec: ProbeSpec): Long {
     return (perNode * waves + 20_000L).coerceIn(30_000L, 120_000L)
 }
 
+internal fun classifyProbeCliFailure(stderrText: String): ProbeCliOutcome {
+    val firstLine = stderrText.lineSequence()
+        .map(String::trim)
+        .firstOrNull(String::isNotEmpty)
+    return if (firstLine in PROBE_TARGET_VALIDATION_ERRORS) {
+        ProbeCliOutcome.ValidationError
+    } else {
+        ProbeCliOutcome.UnavailableOrTimedOut
+    }
+}
+
 internal suspend fun runProbeCliProcess(
     exe: File,
     spec: ProbeSpec,
@@ -117,9 +128,7 @@ internal suspend fun runProbeCliProcess(
     val timeoutMillis = probeChunkTimeoutMillis(spec)
     val result = withTimeoutOrNull(timeoutMillis) {
         val process = try {
-            ProcessBuilder(exe.absolutePath, "--probe")
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
-                .start()
+            ProcessBuilder(exe.absolutePath, "--probe").start()
         } catch (_: Exception) {
             return@withTimeoutOrNull ProbeCliOutcome.UnavailableOrTimedOut
         }
@@ -132,7 +141,7 @@ internal suspend fun runProbeCliProcess(
                 }
             }
             try {
-                // Write stdin concurrently with reading stdout so large payloads cannot deadlock OS pipe buffers.
+                // Write stdin concurrently with draining stdout & stderr so OS pipe buffers cannot deadlock.
                 val writer = launch {
                     runCatching {
                         process.outputStream.use { out ->
@@ -144,15 +153,29 @@ internal suspend fun runProbeCliProcess(
                 val stdout = async {
                     process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 }
+                val stderr = async {
+                    process.errorStream.use { stream ->
+                        val cap = 4096
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(1024)
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n < 0) break
+                            val keep = (cap - out.size()).coerceAtLeast(0).coerceAtMost(n)
+                            if (keep > 0) out.write(buf, 0, keep)
+                        }
+                        out.toString(Charsets.UTF_8)
+                    }
+                }
                 writer.join()
                 val text = stdout.await()
+                val errText = stderr.await()
                 val exitCode = process.waitFor()
                 when {
                     exitCode == 0 -> parseProbeCliOutput(text, json)
                         ?.let { ProbeCliOutcome.Results(it) }
                         ?: ProbeCliOutcome.UnavailableOrTimedOut
-                    exitCode == 1 -> ProbeCliOutcome.ValidationError
-                    else -> ProbeCliOutcome.UnavailableOrTimedOut
+                    else -> classifyProbeCliFailure(errText)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled

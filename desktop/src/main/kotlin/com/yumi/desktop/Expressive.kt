@@ -7,6 +7,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.TooltipArea
+import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,9 +31,12 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mydrop.vpn.ui.components.rememberEmojiText
@@ -474,4 +480,156 @@ fun Plate(text: String, modifier: Modifier = Modifier, loud: Boolean = false) {
 fun StateDot(color: Color, size: Dp = 9.dp) {
     val animated by animateColorAsState(color, colorTween(), label = "dot")
     Box(Modifier.size(size).clip(CircleShape).background(animated))
+}
+
+/**
+ * Explicit tooltip placement outside the hovered component.
+ *
+ * Compose Desktop's [TooltipPlacement.ComponentRect] centers a 2×popup rect on [anchor] and
+ * aligns the popup inside it: `Top*` places the popup ABOVE [anchor], `Bottom*` places it BELOW
+ * [anchor], `Start` places it LEFT of [anchor], and `End` places it RIGHT of [anchor].
+ */
+internal enum class TooltipPosition {
+    AboveCenter,
+    AboveStartAligned,
+    AboveEndAligned,
+    BelowCenter,
+    BelowStartAligned,
+    BelowEndAligned,
+    LeftCenter,
+    RightCenter,
+}
+
+internal const val DefaultTooltipDelayMillis = 500
+
+@OptIn(ExperimentalFoundationApi::class)
+internal fun tooltipPlacementFor(
+    position: TooltipPosition,
+    gap: Dp = 8.dp,
+): TooltipPlacement.ComponentRect = when (position) {
+    TooltipPosition.AboveCenter -> TooltipPlacement.ComponentRect(
+        anchor = Alignment.TopCenter,
+        alignment = Alignment.TopCenter,
+        offset = DpOffset(0.dp, -gap),
+    )
+    TooltipPosition.AboveStartAligned -> TooltipPlacement.ComponentRect(
+        anchor = Alignment.TopStart,
+        alignment = Alignment.TopEnd,
+        offset = DpOffset(0.dp, -gap),
+    )
+    TooltipPosition.AboveEndAligned -> TooltipPlacement.ComponentRect(
+        anchor = Alignment.TopEnd,
+        alignment = Alignment.TopStart,
+        offset = DpOffset(0.dp, -gap),
+    )
+    TooltipPosition.BelowCenter -> TooltipPlacement.ComponentRect(
+        anchor = Alignment.BottomCenter,
+        alignment = Alignment.BottomCenter,
+        offset = DpOffset(0.dp, gap),
+    )
+    TooltipPosition.BelowStartAligned -> TooltipPlacement.ComponentRect(
+        anchor = Alignment.BottomStart,
+        alignment = Alignment.BottomEnd,
+        offset = DpOffset(0.dp, gap),
+    )
+    TooltipPosition.BelowEndAligned -> TooltipPlacement.ComponentRect(
+        anchor = Alignment.BottomEnd,
+        alignment = Alignment.BottomStart,
+        offset = DpOffset(0.dp, gap),
+    )
+    TooltipPosition.LeftCenter -> TooltipPlacement.ComponentRect(
+        anchor = Alignment.CenterStart,
+        alignment = Alignment.CenterStart,
+        offset = DpOffset(-gap, 0.dp),
+    )
+    TooltipPosition.RightCenter -> TooltipPlacement.ComponentRect(
+        anchor = Alignment.CenterEnd,
+        alignment = Alignment.CenterEnd,
+        offset = DpOffset(gap, 0.dp),
+    )
+}
+
+private val TooltipShape = RoundedCornerShape(8.dp)
+private val MultilineTooltipShape = RoundedCornerShape(10.dp)
+
+/**
+ * Compact, quiet desktop tooltip surface — clearly reads as a lightweight hint rather than a CTA pill.
+ *
+ * Uses a deep tinted charcoal surface in dark themes (avoiding bright white `inverseSurface` pills)
+ * and a crisp dark-tinted surface in light themes, with subtle drop shadow and zero decorative borders.
+ */
+@Composable
+internal fun TooltipBubble(
+    text: String,
+    modifier: Modifier = Modifier,
+    maxWidth: Dp = 320.dp,
+    multiline: Boolean = false,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val light = isLightTheme()
+    val container = if (light) {
+        scheme.inverseSurface.copy(alpha = 0.93f)
+    } else {
+        lerp(scheme.surfaceContainerLowest, scheme.surfaceContainerLow, 0.72f).copy(alpha = 0.95f)
+    }
+    val contentColor = if (light) {
+        scheme.inverseOnSurface
+    } else {
+        scheme.onSurface.copy(alpha = 0.94f)
+    }
+    Surface(
+        modifier = modifier,
+        shape = if (multiline) MultilineTooltipShape else TooltipShape,
+        color = container,
+        shadowElevation = if (light) 6.dp else 10.dp,
+    ) {
+        Text(
+            text,
+            Modifier
+                .widthIn(max = maxWidth)
+                .padding(
+                    horizontal = if (multiline) 12.dp else 10.dp,
+                    vertical = if (multiline) 8.dp else 5.dp,
+                ),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = contentColor,
+        )
+    }
+}
+
+/**
+ * Shared desktop tooltip wrapper that keeps every popup cleanly outside its anchor component
+ * with a quiet, compact desktop tooltip bubble and non-twitchy hover delay.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun YumiTooltipArea(
+    text: String,
+    position: TooltipPosition,
+    modifier: Modifier = Modifier,
+    gap: Dp = 8.dp,
+    delayMillis: Int = DefaultTooltipDelayMillis,
+    maxWidth: Dp = 320.dp,
+    multiline: Boolean = false,
+    tooltipTag: String? = null,
+    content: @Composable () -> Unit,
+) {
+    TooltipArea(
+        tooltip = {
+            TooltipBubble(
+                text = text,
+                modifier = if (tooltipTag != null) Modifier.testTag(tooltipTag) else Modifier,
+                maxWidth = maxWidth,
+                multiline = multiline,
+            )
+        },
+        modifier = modifier,
+        delayMillis = delayMillis,
+        tooltipPlacement = tooltipPlacementFor(position, gap),
+        content = content,
+    )
 }

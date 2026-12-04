@@ -7,9 +7,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.TooltipArea
-import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -53,7 +50,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -360,7 +356,6 @@ internal fun RoutingPage(m: DesktopModel) {
 
 /* ── Top Header Island with active summary & mode switcher ────────────────────────────────── */
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RoutingHeaderIsland(
     m: DesktopModel,
@@ -480,28 +475,16 @@ private fun ActiveSummaryPill(text: String, hasActiveRules: Boolean) {
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PriorityTooltipButton(m: DesktopModel) {
     val label = m.strings.get(R.string.routing_priority_button)
     val tooltipText = m.strings.get(R.string.routing_priority_tooltip)
-    TooltipArea(
-        tooltip = {
-            Surface(shape = RowShape, color = MaterialTheme.colorScheme.inverseSurface, shadowElevation = 6.dp) {
-                Text(
-                    tooltipText,
-                    Modifier.widthIn(max = 360.dp).padding(horizontal = 14.dp, vertical = 10.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.inverseOnSurface,
-                )
-            }
-        },
-        delayMillis = 200,
-        tooltipPlacement = TooltipPlacement.ComponentRect(
-            anchor = Alignment.BottomEnd,
-            alignment = Alignment.BottomStart,
-            offset = DpOffset(0.dp, 8.dp),
-        ),
+    YumiTooltipArea(
+        text = tooltipText,
+        position = TooltipPosition.BelowEndAligned,
+        maxWidth = 360.dp,
+        multiline = true,
+        tooltipTag = "routing-priority-tooltip",
     ) {
         Box(
             Modifier
@@ -689,6 +672,7 @@ private fun AutoBypassBar(
                             checked = settings.providerRouting,
                             switchTag = "routing-provider-switch",
                             compactRow = true,
+                            tooltipPosition = TooltipPosition.BelowStartAligned,
                             modifier = Modifier.weight(1.26f),
                             onToggle = { enabled -> m.changeSettings({ it.copy(providerRouting = enabled) }, true) },
                         )
@@ -700,6 +684,7 @@ private fun AutoBypassBar(
                             checked = settings.blockQuic,
                             switchTag = "routing-quic-switch",
                             compactRow = true,
+                            tooltipPosition = TooltipPosition.BelowCenter,
                             modifier = Modifier.weight(0.88f),
                             onToggle = { enabled -> m.changeSettings({ it.copy(blockQuic = enabled) }, true) },
                         )
@@ -711,6 +696,7 @@ private fun AutoBypassBar(
                             checked = settings.blockAds,
                             switchTag = "routing-ads-switch",
                             compactRow = true,
+                            tooltipPosition = TooltipPosition.BelowEndAligned,
                             modifier = Modifier.weight(0.96f),
                             onToggle = { enabled -> m.changeSettings({ it.copy(blockAds = enabled) }, true) },
                         )
@@ -754,7 +740,6 @@ private fun AutoBypassBar(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RoutingFilterSwitchRow(
     label: String,
@@ -764,24 +749,17 @@ private fun RoutingFilterSwitchRow(
     switchTag: String,
     compactRow: Boolean,
     modifier: Modifier = Modifier,
+    tooltipPosition: TooltipPosition = TooltipPosition.BelowStartAligned,
     onToggle: (Boolean) -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val scheme = MaterialTheme.colorScheme
-    TooltipArea(
-        tooltip = {
-            Surface(shape = RowShape, color = scheme.inverseSurface, shadowElevation = 6.dp) {
-                Text(
-                    subtitle,
-                    Modifier.widthIn(max = 320.dp).padding(horizontal = 12.dp, vertical = 8.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = scheme.inverseOnSurface,
-                )
-            }
-        },
+    YumiTooltipArea(
+        text = subtitle,
+        position = tooltipPosition,
         modifier = modifier,
-        delayMillis = 280,
-        tooltipPlacement = TooltipPlacement.ComponentRect(Alignment.BottomStart, Alignment.BottomStart, DpOffset(0.dp, 8.dp)),
+        maxWidth = 320.dp,
+        multiline = true,
     ) {
         Row(
             Modifier.fillMaxWidth().clickable(interaction, indication = null) { onToggle(!checked) },
@@ -861,7 +839,6 @@ private fun LanBypassRow(m: DesktopModel, settings: AppSettings, modifier: Modif
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RussiaBypassRow(
     m: DesktopModel,
@@ -905,19 +882,9 @@ private fun RussiaBypassRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        TooltipArea(
-            tooltip = {
-                Surface(shape = PillShape, color = MaterialTheme.colorScheme.inverseSurface, shadowElevation = 6.dp) {
-                    Text(
-                        actionLabel,
-                        Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.inverseOnSurface,
-                    )
-                }
-            },
-            delayMillis = 300,
-            tooltipPlacement = TooltipPlacement.ComponentRect(Alignment.TopCenter, Alignment.BottomCenter, DpOffset(0.dp, (-8).dp)),
+        YumiTooltipArea(
+            text = actionLabel,
+            position = TooltipPosition.AboveEndAligned,
         ) {
             PanelIconButton(
                 icon = if (status.geoReady) Icons.Rounded.Refresh else Icons.Rounded.Download,
@@ -1249,7 +1216,6 @@ private fun AppRuleRow(
 
 /* ── Unified Sites & Custom Rules Panel ───────────────────────────────────────────────────── */
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SitesAndRulesPanel(
     m: DesktopModel,
@@ -1382,19 +1348,9 @@ private fun SitesAndRulesPanel(
             onToggleEnabled = { enabled -> m.changeDesktop({ d -> d.updateActiveRules { r -> r.copy(sitesEnabled = enabled) } }) },
             extraActions = {
                 if (activeTab == SitesPanelTab.ModeSites) {
-                    TooltipArea(
-                        tooltip = {
-                            Surface(shape = PillShape, color = MaterialTheme.colorScheme.inverseSurface, shadowElevation = 6.dp) {
-                                Text(
-                                    m.strings.get(R.string.routing_sites_bulk_action),
-                                    Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.inverseOnSurface,
-                                )
-                            }
-                        },
-                        delayMillis = 300,
-                        tooltipPlacement = TooltipPlacement.ComponentRect(Alignment.TopCenter, Alignment.BottomCenter, DpOffset(0.dp, (-8).dp)),
+                    YumiTooltipArea(
+                        text = m.strings.get(R.string.routing_sites_bulk_action),
+                        position = TooltipPosition.AboveEndAligned,
                     ) {
                         PanelIconButton(
                             icon = Icons.Rounded.EditNote,

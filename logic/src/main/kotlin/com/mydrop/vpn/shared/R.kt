@@ -781,6 +781,36 @@ const val servers_missing_active_title = 775
 const val servers_missing_active_hint = 776
 const val servers_open_subscriptions = 777
 const val servers_no_verify_badge = 778
+
+const val servers_badge_switching = 900
+const val subscriptions_subtitle = 901
+const val subscriptions_kicker_empty = 902
+const val subscriptions_kicker_active = 903
+const val subscriptions_refresh_all = 904
+const val subscriptions_refreshing = 905
+const val subscriptions_refresh_progress = 906
+const val subscriptions_from_phone = 907
+const val subscriptions_from_phone_tooltip = 908
+const val subscriptions_add_link = 909
+const val subscriptions_copy_link = 910
+const val subscriptions_link_copied = 911
+const val subscriptions_refresh_one = 912
+const val subscriptions_status_active = 913
+const val subscriptions_status_paused = 914
+const val subscriptions_status_error = 915
+const val subscriptions_updated_at = 916
+const val subscriptions_unlimited_traffic = 917
+const val subscriptions_provider_routing_badge = 918
+const val subscriptions_delete_confirm_title = 919
+const val subscriptions_delete_confirm_body = 920
+const val subscriptions_refresh_failed_fallback = 921
+const val subscriptions_errors_count = 922
+const val subscriptions_manual_count = 923
+const val subscriptions_quota_percent = 924
+const val subscriptions_transfer_kicker = 925
+const val subscriptions_transfer_title = 926
+const val subscriptions_transfer_body = 927
+const val subscriptions_transfer_from_phone = 928
 }
 object plurals {
 const val servers = 10000

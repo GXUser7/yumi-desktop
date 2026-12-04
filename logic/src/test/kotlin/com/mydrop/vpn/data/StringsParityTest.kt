@@ -54,6 +54,17 @@ class StringsParityTest {
             assertTrue(s.get(R.string.servers_ping_progress, 12, 601).contains("601"))
             assertTrue(s.get(R.string.servers_filtered_count, 7, 601).contains("7"))
             assertTrue(s.get(R.string.servers_reachable_count, 42).contains("42"))
+
+            // Exercise redesigned Speedtest screen strings in both languages.
+            assertFalse(s.get(R.string.speedtest_title).startsWith("#"))
+            assertFalse(s.get(R.string.speedtest_kicker_vpn).startsWith("#"))
+            assertFalse(s.get(R.string.speedtest_kicker_direct).startsWith("#"))
+            assertFalse(s.get(R.string.speedtest_path_direct).startsWith("#"))
+            assertFalse(s.get(R.string.speedtest_copy_result).startsWith("#"))
+            assertFalse(s.get(R.string.speedtest_error_title).startsWith("#"))
+            assertTrue(s.get(R.string.speedtest_peak_value, "312 Mbps").contains("312"))
+            assertTrue(s.get(R.string.speedtest_context_streams_value, 6).contains("6"))
+            assertTrue(s.get(R.string.speedtest_summary_format, "Direct", "120 Mbps", "80 Mbps", 24, 3).contains("120"))
         }
     }
 }

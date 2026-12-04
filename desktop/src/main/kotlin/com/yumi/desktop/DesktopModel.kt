@@ -953,26 +953,35 @@ class DesktopModel(
             }
         } finally { switching.value = false }
     }
-    fun selectNode(id: String) = action {
-        val target: ProxyNode
-        val gen: Long
-        synchronized(settingsLock) {
-            target = profiles.nodes.firstOrNull { it.id == id } ?: return@action
-            profiles.selectNode(id)
-            gen = selectNodeGen.incrementAndGet()
-        }
-        failoverSwitchJob?.cancel()
-        failoverSwitchJob = null
-        forgetFailoverHome()
-        if (status.value.state !in listOf("connected", "connecting") && !serviceInstalling.value) return@action
-        commands.withLock {
-            if (selectNodeGen.get() != gen) return@withLock
-            if (status.value.state !in listOf("connected", "connecting")) return@withLock
+    private data class QueuedSettingsApply(
+        val immediate: Boolean,
+        val gen: Long,
+        val wake: CompletableDeferred<Unit>?,
+        val prevWake: CompletableDeferred<Unit>?,
+    )
+
+    fun selectNode(id: String): Job {
+        val gen = selectNodeGen.incrementAndGet()
+        return action {
+            val target = synchronized(settingsLock) {
+                if (selectNodeGen.get() != gen) return@action
+                val node = profiles.nodes.firstOrNull { it.id == id } ?: return@action
+                profiles.selectNode(id)
+                node
+            }
             failoverSwitchJob?.cancel()
             failoverSwitchJob = null
             forgetFailoverHome()
-            cancelSpeed()
-            connectNode(target)
+            if (status.value.state !in listOf("connected", "connecting") && !serviceInstalling.value) return@action
+            commands.withLock {
+                if (selectNodeGen.get() != gen) return@withLock
+                if (status.value.state !in listOf("connected", "connecting")) return@withLock
+                failoverSwitchJob?.cancel()
+                failoverSwitchJob = null
+                forgetFailoverHome()
+                cancelSpeed()
+                connectNode(target)
+            }
         }
     }
     private fun currentReconnectKey(
@@ -986,29 +995,25 @@ class DesktopModel(
     )
 
     fun changeSettings(transform: (AppSettings) -> AppSettings, reconnect: Boolean = false) = action {
-        val previous: ConnectReconnectKey
-        val changed: Boolean
-        synchronized(settingsLock) {
-            previous = currentReconnectKey()
+        val queued = synchronized(settingsLock) {
+            val previous = currentReconnectKey()
             settings.update(transform)
             val updated = settings.value
             if (!updated.autoFailover || !updated.returnHome) {
                 forgetFailoverHome()
             }
-            changed = previous != currentReconnectKey()
+            if (previous != currentReconnectKey()) prepareSettingsApplyLocked(previous) else null
         }
         // UI/client-only settings (theme, palette, language, ping mode, autoSelect/failover, etc.)
         // and no-op clicks never acquire the tunnel command lock or trigger a reconnect, even if reconnect=true.
-        if (changed) enqueueSettingsApply(previous)
+        if (queued != null) finishSettingsApply(queued)
     }
     fun changeDesktop(next: DesktopSettings, reconnect: Boolean = false) = changeDesktop({ next }, reconnect)
     fun changeDesktop(transform: (DesktopSettings) -> DesktopSettings, reconnect: Boolean = false) = action {
-        val previous: ConnectReconnectKey
-        val changed: Boolean
-        val loweringShield: Boolean
-        synchronized(settingsLock) {
+        var loweringShield = false
+        val queued = synchronized(settingsLock) {
             val before = desktop.value
-            previous = currentReconnectKey(desktopSettings = before)
+            val previous = currentReconnectKey(desktopSettings = before)
             var next = transform(before).syncActiveRules()
             if (next.launchAtLogin != before.launchAtLogin) {
                 if (portable.enabled && next.launchAtLogin) {
@@ -1024,10 +1029,10 @@ class DesktopModel(
             loweringShield = before.killSwitch && !next.killSwitch
             desktop.update { next }
             if (!next.connectOnLaunch) startupConnectPending = false
-            changed = previous != currentReconnectKey(desktopSettings = desktop.value)
+            if (previous != currentReconnectKey(desktopSettings = desktop.value)) prepareSettingsApplyLocked(previous) else null
         }
-        if (changed && (status.value.state in listOf("connected", "connecting") || serviceInstalling.value)) {
-            enqueueSettingsApply(previous)
+        if (queued != null) {
+            finishSettingsApply(queued)
         } else if (loweringShield) {
             // Switching the kill switch off while it holds a dead tunnel means "give me my
             // internet back", not "next time": the block comes down now.
@@ -1039,35 +1044,34 @@ class DesktopModel(
         }
     }
 
-    private suspend fun enqueueSettingsApply(previous: ConnectReconnectKey) {
+    private fun prepareSettingsApplyLocked(previous: ConnectReconnectKey): QueuedSettingsApply? {
         val initialState = status.value.state
-        if (initialState !in listOf("connected", "connecting") && !serviceInstalling.value) return
+        if (initialState !in listOf("connected", "connecting") && !serviceInstalling.value) return null
+        if (settingsBurstBaseKey == null) settingsBurstBaseKey = previous
+        val gen = settingsApplyGen.incrementAndGet()
+        val prevWake = pendingSettingsWake
         if (initialState == "connecting") {
-            synchronized(settingsLock) {
-                if (settingsBurstBaseKey == null) settingsBurstBaseKey = previous
-                settingsApplyGen.incrementAndGet()
-                pendingSettingsWake?.complete(Unit)
-                pendingSettingsWake = null
-            }
+            pendingSettingsWake = null
+            return QueuedSettingsApply(immediate = true, gen = gen, wake = null, prevWake = prevWake)
+        }
+        val wake = CompletableDeferred<Unit>()
+        pendingSettingsWake = wake
+        return QueuedSettingsApply(immediate = false, gen = gen, wake = wake, prevWake = prevWake)
+    }
+
+    private suspend fun finishSettingsApply(queued: QueuedSettingsApply) {
+        queued.prevWake?.complete(Unit)
+        if (queued.immediate) {
             commands.withLock { applyConnectionSettings() }
             return
         }
-        val wake = CompletableDeferred<Unit>()
-        val gen: Long
-        val prevWake: CompletableDeferred<Unit>?
-        synchronized(settingsLock) {
-            if (settingsBurstBaseKey == null) settingsBurstBaseKey = previous
-            gen = settingsApplyGen.incrementAndGet()
-            prevWake = pendingSettingsWake
-            pendingSettingsWake = wake
-        }
-        prevWake?.complete(Unit)
+        val wake = queued.wake!!
         if (settingsApplyDebounceMillis > 0L) {
             withTimeoutOrNull(settingsApplyDebounceMillis) { wake.await() }
         }
-        if (settingsApplyGen.get() != gen) return
+        if (settingsApplyGen.get() != queued.gen) return
         commands.withLock {
-            if (settingsApplyGen.get() != gen) return@withLock
+            if (settingsApplyGen.get() != queued.gen) return@withLock
             val base = synchronized(settingsLock) {
                 val captured = settingsBurstBaseKey
                 settingsBurstBaseKey = null
@@ -1109,16 +1113,14 @@ class DesktopModel(
 
     private suspend fun importDns(dnsProfiles: List<DnsProfile>) {
         val first = dnsProfiles.firstOrNull() ?: error("No DNS profile")
-        val previous: ConnectReconnectKey
-        val changed: Boolean
-        synchronized(settingsLock) {
-            previous = currentReconnectKey()
+        val queued = synchronized(settingsLock) {
+            val previous = currentReconnectKey()
             profiles.addDnsProfiles(dnsProfiles)
             profiles.selectDnsProfile(first.id)
             settings.update { it.copy(remoteDns = first.url) }
-            changed = previous != currentReconnectKey()
+            if (previous != currentReconnectKey()) prepareSettingsApplyLocked(previous) else null
         }
-        if (changed) enqueueSettingsApply(previous)
+        if (queued != null) finishSettingsApply(queued)
     }
 
     fun addDnsProfile(raw: String): Boolean {
@@ -1128,25 +1130,21 @@ class DesktopModel(
     }
 
     fun selectDnsProfile(id: String?) = action {
-        val previous: ConnectReconnectKey
-        val changed: Boolean
-        synchronized(settingsLock) {
-            previous = currentReconnectKey()
+        val queued = synchronized(settingsLock) {
+            val previous = currentReconnectKey()
             profiles.selectDnsProfile(id)
-            changed = previous != currentReconnectKey()
+            if (previous != currentReconnectKey()) prepareSettingsApplyLocked(previous) else null
         }
-        if (changed) enqueueSettingsApply(previous)
+        if (queued != null) finishSettingsApply(queued)
     }
 
     fun removeDnsProfile(id: String) = action {
-        val previous: ConnectReconnectKey
-        val changed: Boolean
-        synchronized(settingsLock) {
-            previous = currentReconnectKey()
+        val queued = synchronized(settingsLock) {
+            val previous = currentReconnectKey()
             profiles.removeDnsProfile(id)
-            changed = previous != currentReconnectKey()
+            if (previous != currentReconnectKey()) prepareSettingsApplyLocked(previous) else null
         }
-        if (changed) enqueueSettingsApply(previous)
+        if (queued != null) finishSettingsApply(queued)
     }
 
     fun addCustomRule(ruleAction: CustomRules.Action, raw: String): Boolean {

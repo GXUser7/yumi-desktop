@@ -132,7 +132,7 @@ class ConnectionSpeedTest {
             scope = backgroundScope,
             measureLatency = { n, _ -> LatencyResult(n.id, 15, 1) },
             checkTunnel = { true },
-            settingsApplyDebounceMillis = 120L,
+            settingsApplyDebounceMillis = 300L,
         )
         try {
             model.profiles.addNodes(listOf(testNode(1)))

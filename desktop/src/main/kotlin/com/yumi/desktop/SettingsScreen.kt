@@ -8,8 +8,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.TooltipArea
-import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -45,7 +43,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -2187,20 +2184,11 @@ private fun SettingsInfoIcon(tooltip: String) {
 }
 
 @OptIn(ExperimentalFoundationApi::class)
-internal val SettingsTooltipPlacement = TooltipPlacement.ComponentRect(
-    anchor = Alignment.BottomCenter,
-    alignment = Alignment.BottomCenter,
-    offset = DpOffset(0.dp, 6.dp),
-)
+internal val SettingsTooltipPlacement = tooltipPlacementFor(TooltipPosition.BelowCenter, gap = 6.dp)
 
 @OptIn(ExperimentalFoundationApi::class)
-internal val SettingsTooltipAbovePlacement = TooltipPlacement.ComponentRect(
-    anchor = Alignment.TopCenter,
-    alignment = Alignment.TopCenter,
-    offset = DpOffset(0.dp, (-6).dp),
-)
+internal val SettingsTooltipAbovePlacement = tooltipPlacementFor(TooltipPosition.AboveCenter, gap = 6.dp)
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SettingsTooltip(
     text: String,
@@ -2208,28 +2196,12 @@ private fun SettingsTooltip(
     above: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    TooltipArea(
-        tooltip = {
-            val light = isLightTheme()
-            val scheme = MaterialTheme.colorScheme
-            val container = if (light) scheme.inverseSurface.copy(alpha = 0.94f) else scheme.surfaceContainerHighest.copy(alpha = 0.94f)
-            val ink = if (light) scheme.inverseOnSurface else scheme.onSurface
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = container,
-                shadowElevation = 6.dp,
-            ) {
-                Text(
-                    text,
-                    Modifier.widthIn(max = 300.dp).padding(horizontal = 10.dp, vertical = 6.dp),
-                    style = MaterialTheme.typography.labelSmall.copy(lineHeight = 15.sp),
-                    color = ink,
-                )
-            }
-        },
+    YumiTooltipArea(
+        text = text,
+        position = if (above) TooltipPosition.AboveCenter else TooltipPosition.BelowCenter,
         modifier = modifier,
-        delayMillis = 500,
-        tooltipPlacement = if (above) SettingsTooltipAbovePlacement else SettingsTooltipPlacement,
+        gap = 6.dp,
+        maxWidth = 300.dp,
         content = content,
     )
 }

@@ -16,8 +16,6 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.TooltipArea
-import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -63,7 +61,6 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mydrop.vpn.core.format.ValueAndUnit
@@ -207,18 +204,10 @@ internal object SpeedtestHelpers {
 }
 
 @OptIn(ExperimentalFoundationApi::class)
-internal val SpeedTooltipBelow = TooltipPlacement.ComponentRect(
-    anchor = Alignment.BottomCenter,
-    alignment = Alignment.BottomCenter,
-    offset = DpOffset(0.dp, 8.dp),
-)
+internal val SpeedTooltipBelow = tooltipPlacementFor(TooltipPosition.BelowCenter, gap = 8.dp)
 
 @OptIn(ExperimentalFoundationApi::class)
-internal val SpeedTooltipAbove = TooltipPlacement.ComponentRect(
-    anchor = Alignment.TopCenter,
-    alignment = Alignment.TopCenter,
-    offset = DpOffset(0.dp, (-8).dp),
-)
+internal val SpeedTooltipAbove = tooltipPlacementFor(TooltipPosition.AboveCenter, gap = 8.dp)
 
 private fun copyToClipboard(text: String): Boolean = runCatching {
     Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(text), null)
@@ -711,7 +700,6 @@ private fun SpeedtestHeaderIsland(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SpeedPathPill(
     m: DesktopModel,
@@ -757,19 +745,10 @@ private fun SpeedPathPill(
         else -> AnnotatedString(s.get(R.string.speedtest_path_direct))
     }
 
-    TooltipArea(
-        tooltip = {
-            Surface(shape = PillShape, color = scheme.inverseSurface, shadowElevation = 6.dp) {
-                Text(
-                    tooltipText,
-                    Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = scheme.inverseOnSurface,
-                )
-            }
-        },
-        delayMillis = 500,
-        tooltipPlacement = SpeedTooltipBelow,
+    YumiTooltipArea(
+        text = tooltipText,
+        position = TooltipPosition.BelowCenter,
+        gap = 8.dp,
     ) {
         Row(
             modifier
@@ -2494,7 +2473,6 @@ private fun SpeedTonalPillButton(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CopyAndResetControls(
     m: DesktopModel,
@@ -2509,19 +2487,10 @@ private fun CopyAndResetControls(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TooltipArea(
-            tooltip = {
-                Surface(shape = PillShape, color = scheme.inverseSurface, shadowElevation = 6.dp) {
-                    Text(
-                        s.get(R.string.speedtest_copy_tooltip),
-                        Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = scheme.inverseOnSurface,
-                    )
-                }
-            },
-            delayMillis = 500,
-            tooltipPlacement = SpeedTooltipAbove,
+        YumiTooltipArea(
+            text = s.get(R.string.speedtest_copy_tooltip),
+            position = TooltipPosition.AboveCenter,
+            gap = 8.dp,
         ) {
             AnimatedContent(
                 targetState = copied,
@@ -2537,19 +2506,10 @@ private fun CopyAndResetControls(
                 )
             }
         }
-        TooltipArea(
-            tooltip = {
-                Surface(shape = PillShape, color = scheme.inverseSurface, shadowElevation = 6.dp) {
-                    Text(
-                        s.get(R.string.speedtest_reset),
-                        Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = scheme.inverseOnSurface,
-                    )
-                }
-            },
-            delayMillis = 500,
-            tooltipPlacement = SpeedTooltipAbove,
+        YumiTooltipArea(
+            text = s.get(R.string.speedtest_reset),
+            position = TooltipPosition.AboveCenter,
+            gap = 8.dp,
         ) {
             PanelIconButton(
                 icon = Icons.Rounded.RestartAlt,

@@ -80,10 +80,29 @@ class ConnectionSpeedTest {
             val swapJob = model.selectNode(n2.id)
             started.await()
 
-            model.changeSettings({ it.copy(themeMode = ThemeMode.Light, pingMode = PingMode.Tcp) }, reconnect = true).join()
-            model.changeDesktop({ it.copy(liveBackdrop = false, connectOnLaunch = true) }, reconnect = true).join()
+            model.changeSettings({
+                it.copy(
+                    themeMode = ThemeMode.Light,
+                    pingMode = PingMode.Tcp,
+                    settingsMode = SettingsMode.Advanced,
+                    autoSelectFastest = true,
+                    autoFailover = true,
+                    returnHome = true,
+                    failoverNodeIds = setOf(n1.id, n2.id),
+                )
+            }, reconnect = true).join()
+            model.changeDesktop({
+                it.copy(
+                    liveBackdrop = false,
+                    connectOnLaunch = true,
+                    minimizeToTrayOnClose = false,
+                )
+            }, reconnect = true).join()
             assertEquals(ThemeMode.Light, model.settings.value.themeMode)
+            assertTrue(model.settings.value.autoSelectFastest)
+            assertTrue(model.settings.value.autoFailover)
             assertFalse(model.desktop.value.liveBackdrop)
+            assertFalse(model.desktop.value.minimizeToTrayOnClose)
 
             gate.complete(Unit)
             swapJob.join()

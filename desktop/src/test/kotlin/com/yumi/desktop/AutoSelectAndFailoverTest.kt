@@ -130,6 +130,7 @@ class AutoSelectAndFailoverTest {
             profiles.addNodes(nodes)
             if (latencies.isNotEmpty()) {
                 profiles.recordLatencies(latencies.values.toList())
+                profiles.flush()
             }
             val backend = MockBackend()
             val model = DesktopModel(

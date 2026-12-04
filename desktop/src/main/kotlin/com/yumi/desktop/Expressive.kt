@@ -494,6 +494,7 @@ internal enum class TooltipPosition {
     BelowCenter,
     BelowStartAligned,
     BelowEndAligned,
+    LeftCenter,
     RightCenter,
 }
 
@@ -533,6 +534,11 @@ internal fun tooltipPlacementFor(
         anchor = Alignment.BottomEnd,
         alignment = Alignment.BottomStart,
         offset = DpOffset(0.dp, gap),
+    )
+    TooltipPosition.LeftCenter -> TooltipPlacement.ComponentRect(
+        anchor = Alignment.CenterStart,
+        alignment = Alignment.CenterStart,
+        offset = DpOffset(-gap, 0.dp),
     )
     TooltipPosition.RightCenter -> TooltipPlacement.ComponentRect(
         anchor = Alignment.CenterEnd,

@@ -547,6 +547,8 @@ class ServersScreenTest {
                         TooltipPosition.BelowStartAligned,
                         TooltipPosition.BelowEndAligned,
                         -> assertTrue(popupRect.top >= anchorBounds.bottom + 8, "$pos must sit strictly below anchor")
+                        TooltipPosition.LeftCenter ->
+                            assertTrue(popupRect.right <= anchorBounds.left - 8, "$pos must sit strictly left of anchor")
                         TooltipPosition.RightCenter ->
                             assertTrue(popupRect.left >= anchorBounds.right + 8, "$pos must sit strictly right of anchor")
                     }
@@ -585,11 +587,14 @@ class ServersScreenTest {
                 }
                 val pillNode = onNodeWithTag("servers-selected-pill").assertIsDisplayed()
                 val pillBounds = pillNode.fetchSemanticsNode().boundsInRoot
+                val fastestBounds = onNodeWithTag("fastest-server").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                val pingBounds = onNodeWithTag("ping-servers").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
                 pillNode.performMouseInput { moveTo(center) }
                 // Brief hover must not flash tooltip before delayMillis (500ms).
                 mainClock.advanceTimeBy(200)
                 onNodeWithTag("servers-selected-tooltip").assertDoesNotExist()
-                // After hover delay, tooltip appears cleanly BELOW the pill with zero overlap.
+                // After hover delay, tooltip opens cleanly to the LEFT of the pill with zero overlap
+                // against the pill, Fastest button, or Ping button.
                 mainClock.advanceTimeBy(450)
                 waitUntil(timeoutMillis = 2_000) {
                     onAllNodesWithTag("servers-selected-tooltip").fetchSemanticsNodes().isNotEmpty()
@@ -597,9 +602,23 @@ class ServersScreenTest {
                 val tooltipBounds = onNodeWithTag("servers-selected-tooltip").assertIsDisplayed()
                     .fetchSemanticsNode().boundsInRoot
                 assertTrue(
-                    tooltipBounds.top >= pillBounds.bottom + 4f,
-                    "Selected-server tooltip must sit strictly below the pill (tooltip=$tooltipBounds, pill=$pillBounds)",
+                    tooltipBounds.right <= pillBounds.left - 4f,
+                    "Selected-server tooltip must sit strictly left of the pill (tooltip=$tooltipBounds, pill=$pillBounds)",
                 )
+                for ((name, rect) in listOf(
+                    "servers-selected-pill" to pillBounds,
+                    "fastest-server" to fastestBounds,
+                    "ping-servers" to pingBounds,
+                )) {
+                    val intersects = tooltipBounds.left < rect.right &&
+                        tooltipBounds.right > rect.left &&
+                        tooltipBounds.top < rect.bottom &&
+                        tooltipBounds.bottom > rect.top
+                    assertFalse(
+                        intersects,
+                        "Selected-server tooltip must not overlap $name (tooltip=$tooltipBounds, $name=$rect)",
+                    )
+                }
             }
         } finally {
             runBlocking { model.close() }

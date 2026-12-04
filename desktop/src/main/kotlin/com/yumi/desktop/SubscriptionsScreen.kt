@@ -54,6 +54,7 @@ import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.net.URI
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /* ── Pure helpers (unit-tested) ───────────────────────────────────────────────────────────── */
@@ -154,6 +155,7 @@ internal fun SubscriptionsScreen(
 
     val refreshingIdsFlow = remember { MutableStateFlow<Set<String>>(emptySet()) }
     val refreshProgressFlow = remember { MutableStateFlow<Pair<Int, Int>?>(null) }
+    val refreshLock = remember { AtomicBoolean(false) }
     val refreshingIds by refreshingIdsFlow.collectAsState()
     val refreshProgress by refreshProgressFlow.collectAsState()
 
@@ -169,10 +171,10 @@ internal fun SubscriptionsScreen(
 
     fun refreshAllWithProgress() {
         val targets = profiles.subscriptions.filter { it.enabled }
-        if (targets.isEmpty() || anyRefreshing) return
-        m.action {
-            refreshProgressFlow.value = 0 to targets.size
-            try {
+        if (targets.isEmpty() || busy || !refreshLock.compareAndSet(false, true)) return
+        refreshProgressFlow.value = 0 to targets.size
+        try {
+            val job = m.action {
                 targets.forEachIndexed { index, sub ->
                     refreshingIdsFlow.update { it + sub.id }
                     try {
@@ -182,21 +184,35 @@ internal fun SubscriptionsScreen(
                         refreshProgressFlow.value = (index + 1) to targets.size
                     }
                 }
-            } finally {
-                refreshProgressFlow.value = null
             }
+            job.invokeOnCompletion {
+                refreshingIdsFlow.value = emptySet()
+                refreshProgressFlow.value = null
+                refreshLock.set(false)
+            }
+        } catch (t: Throwable) {
+            refreshingIdsFlow.value = emptySet()
+            refreshProgressFlow.value = null
+            refreshLock.set(false)
+            throw t
         }
     }
 
     fun refreshSingle(sub: Subscription) {
-        if (anyRefreshing) return
-        m.action {
-            refreshingIdsFlow.update { it + sub.id }
-            try {
+        if (busy || !refreshLock.compareAndSet(false, true)) return
+        refreshingIdsFlow.update { it + sub.id }
+        try {
+            val job = m.action {
                 m.refresh(sub)
-            } finally {
-                refreshingIdsFlow.update { it - sub.id }
             }
+            job.invokeOnCompletion {
+                refreshingIdsFlow.update { it - sub.id }
+                refreshLock.set(false)
+            }
+        } catch (t: Throwable) {
+            refreshingIdsFlow.update { it - sub.id }
+            refreshLock.set(false)
+            throw t
         }
     }
 

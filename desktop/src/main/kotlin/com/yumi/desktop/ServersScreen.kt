@@ -871,7 +871,8 @@ private fun SelectedServerJumpPill(
 
     YumiTooltipArea(
         text = m.strings.get(R.string.servers_jump_selected_tooltip),
-        position = TooltipPosition.BelowEndAligned,
+        position = TooltipPosition.LeftCenter,
+        gap = 10.dp,
         tooltipTag = "servers-selected-tooltip",
     ) {
         Row(

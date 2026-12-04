@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 /*
@@ -185,16 +186,95 @@ type geoCategories struct {
 	geosite map[string]struct{}
 }
 
+type geoFileStamp struct {
+	exists  bool
+	size    int64
+	modNano int64
+}
+
+type geoCategoriesCacheKey struct {
+	dir     string
+	geoip   geoFileStamp
+	geosite geoFileStamp
+}
+
+var (
+	geoCategoriesMu    sync.RWMutex
+	geoCategoriesCache = map[geoCategoriesCacheKey]geoCategories{}
+)
+
+func statGeoFile(path string) geoFileStamp {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return geoFileStamp{}
+	}
+	return geoFileStamp{
+		exists:  true,
+		size:    info.Size(),
+		modNano: info.ModTime().UnixNano(),
+	}
+}
+
+// optionsNeedGeoCategories reports whether building the Xray config needs category-existence
+// lookups against geoip.dat / geosite.dat. BypassRussia only checks inspectGeo().Ready, so
+// default connections without BlockAds, CustomRules, or ProviderProfile skip parsing both files.
+func optionsNeedGeoCategories(o *Options) bool {
+	if o == nil {
+		return false
+	}
+	if o.BlockAds || o.ProviderProfile != nil {
+		return true
+	}
+	if o.CustomRules != nil {
+		for _, list := range [][]string{o.CustomRules.Block, o.CustomRules.Proxy, o.CustomRules.Direct} {
+			for _, entry := range list {
+				lower := strings.ToLower(strings.TrimSpace(entry))
+				if strings.HasPrefix(lower, "geosite:") || strings.HasPrefix(lower, "geoip:") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func loadGeoCategories(dir string) geoCategories {
-	out := geoCategories{
-		geoip:   map[string]struct{}{},
-		geosite: map[string]struct{}{},
-	}
 	if dir == "" {
-		return out
+		return geoCategories{
+			geoip:   map[string]struct{}{},
+			geosite: map[string]struct{}{},
+		}
 	}
-	out.geoip = readGeoCodesFile(filepath.Join(dir, "geoip.dat"))
-	out.geosite = readGeoCodesFile(filepath.Join(dir, "geosite.dat"))
+	cleanDir := filepath.Clean(dir)
+	geoipPath := filepath.Join(cleanDir, "geoip.dat")
+	geositePath := filepath.Join(cleanDir, "geosite.dat")
+	key := geoCategoriesCacheKey{
+		dir:     cleanDir,
+		geoip:   statGeoFile(geoipPath),
+		geosite: statGeoFile(geositePath),
+	}
+
+	geoCategoriesMu.RLock()
+	if cached, ok := geoCategoriesCache[key]; ok {
+		geoCategoriesMu.RUnlock()
+		return cached
+	}
+	geoCategoriesMu.RUnlock()
+
+	out := geoCategories{
+		geoip:   readGeoCodesFile(geoipPath),
+		geosite: readGeoCodesFile(geositePath),
+	}
+
+	geoCategoriesMu.Lock()
+	// Bound cache size by evicting stale entries for the same directory (or when cache grows).
+	for k := range geoCategoriesCache {
+		if k.dir == cleanDir || len(geoCategoriesCache) > 8 {
+			delete(geoCategoriesCache, k)
+		}
+	}
+	geoCategoriesCache[key] = out
+	geoCategoriesMu.Unlock()
 	return out
 }
 

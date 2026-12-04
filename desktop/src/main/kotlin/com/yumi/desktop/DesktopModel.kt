@@ -12,6 +12,7 @@ import com.yumi.desktop.model.*
 import com.yumi.desktop.platform.*
 import com.yumi.desktop.update.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -19,6 +20,7 @@ import java.io.File
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 enum class ConnectionHealth { Unchecked, Checking, Reachable, Unreachable }
 
@@ -31,6 +33,7 @@ class DesktopModel(
     private val serviceInstaller: (suspend () -> ServiceRepair)? =
         if (backend is UnixTunnelBackend && DesktopPlatform.serviceExecutable() != null) ({ DesktopPlatform.repairService() }) else null,
     val portable: PortableEnvironment = DesktopPlatform.portableEnvironment(),
+    private val settingsApplyDebounceMillis: Long = DEFAULT_SETTINGS_DEBOUNCE_MILLIS,
 ) {
     val isPortable get() = portable.enabled
     val canInstallService get() = serviceInstaller != null
@@ -91,7 +94,13 @@ class DesktopModel(
     }
     private val commands = Mutex()
     private val subscriptions = Mutex()
+    private val settingsLock = Any()
     private val speedLock = Any()
+    private val settingsApplyGen = AtomicLong(0)
+    private val selectNodeGen = AtomicLong(0)
+    private var pendingSettingsWake: CompletableDeferred<Unit>? = null
+    private var settingsBurstBaseKey: ConnectReconnectKey? = null
+    private val statusPollWakeup = Channel<Unit>(Channel.CONFLATED)
     private data class PingRequest(val sequence: Long = 0, val nodes: List<ProxyNode> = emptyList())
     private val pingRequests = MutableStateFlow(PingRequest())
     private var connectionProbe: Job? = null
@@ -185,14 +194,22 @@ class DesktopModel(
             scope.launch { refreshDue(startup = true) }
         } else null
         statusJob = scope.launch {
+            var trafficAccumMs = STEADY_STATUS_POLL_MILLIS
             while (isActive) {
                 try {
                     commands.withLock {
                         updateStatus(backend.request(ServiceRequest(command = "status")))
                         if (settingsReconnectPending && status.value.state == "connected") {
                             settingsReconnectPending = false
-                            cancelSpeed()
-                            reconnectActive()
+                            val base = synchronized(settingsLock) {
+                                val captured = settingsBurstBaseKey
+                                settingsBurstBaseKey = null
+                                captured
+                            }
+                            if (base == null || currentReconnectKey() != base) {
+                                cancelSpeed()
+                                reconnectActive()
+                            }
                         } else if (status.value.state in listOf("disconnected", "failed")) {
                             settingsReconnectPending = false
                         }
@@ -203,14 +220,21 @@ class DesktopModel(
                     } else {
                         commands.withLock { connectOnStartup() }
                     }
-                    sampleTraffic()
+                    if (trafficAccumMs >= STEADY_STATUS_POLL_MILLIS ||
+                        status.value.state !in listOf("connected", "connecting")
+                    ) {
+                        sampleTraffic()
+                        trafficAccumMs = 0L
+                    }
                     afterStatus()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
                     // Keep polling even if a transient IPC/config error occurred during status or reconnect.
                 }
-                delay(1000)
+                val waitMs = statusPollIntervalMillis()
+                val woken = withTimeoutOrNull(waitMs) { statusPollWakeup.receive(); true } == true
+                if (!woken) trafficAccumMs += waitMs
             }
         }
         refreshJob = scope.launch {
@@ -311,6 +335,9 @@ class DesktopModel(
             if (next.connectedAt == old.connectedAt) (next.upload - old.upload).coerceAtLeast(0) else 0,
             if (next.connectedAt == old.connectedAt) (next.download - old.download).coerceAtLeast(0) else 0)
         status.value = next
+        if (next.state in listOf("connecting", "disconnecting") && old.state != next.state) {
+            statusPollWakeup.trySend(Unit)
+        }
         if (next.state == "connected" && next.nodeId != null &&
             (old.state != "connected" || old.nodeId != next.nodeId || old.connectedAt != next.connectedAt || old.probe() != next.probe())) {
             connectionProbe?.cancel()
@@ -319,10 +346,17 @@ class DesktopModel(
             if (next.groupLatency > 0) activeLatency.value = LatencyResult(node?.id ?: next.nodeId.orEmpty(),
                 next.groupLatency, System.currentTimeMillis())
             connectionHealth.value = ConnectionHealth.Checking
-            if (node != null) connectionProbe = scope.launch {
-                val result = try { probeSingle(node, settings.value.pingMode) }
+            // When the live service exposes its loopback HTTP CONNECT probe, tunnelMonitor already
+            // verifies real end-to-end tunnel reachability and RTT. Skip spinning up a second
+            // ephemeral Xray core via probeSingle on every connect/swap unless a test or DemoBackend
+            // requires it.
+            val runSeparateEndpointProbe = node != null &&
+                (next.probe() == null || measureLatency != null || backend is DemoBackend)
+            if (runSeparateEndpointProbe) connectionProbe = scope.launch {
+                val targetNode = node
+                val result = try { probeSingle(targetNode, settings.value.pingMode) }
                 catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { LatencyResult(node.id, 0, System.currentTimeMillis(), failed = true) }
+                catch (_: Exception) { LatencyResult(targetNode.id, 0, System.currentTimeMillis(), failed = true) }
                 ensureActive()
                 if (status.value.nodeId == next.nodeId && status.value.connectedAt == next.connectedAt && activeLatency.value == null) {
                     activeLatency.value = result
@@ -346,6 +380,18 @@ class DesktopModel(
                         catch (_: Exception) { null }
                         ensureActive()
                         publishHealth(next, rtt != null, rtt ?: 0)
+                        if (rtt != null && !runSeparateEndpointProbe && node != null &&
+                            profiles.allNodes.any { it.id == node.id }
+                        ) {
+                            profiles.recordLatency(
+                                LatencyResult(
+                                    nodeId = node.id,
+                                    millis = rtt.coerceAtLeast(1),
+                                    measuredAtEpochMillis = System.currentTimeMillis(),
+                                    failed = false,
+                                ),
+                            )
+                        }
                         delay(CONNECTION_CHECK_MILLIS)
                     }
                 }
@@ -356,6 +402,26 @@ class DesktopModel(
             connectionHealth.value = ConnectionHealth.Unchecked
             activeLatency.value = null
         }
+    }
+
+    private fun statusPollIntervalMillis(): Long = when {
+        status.value.state in listOf("connecting", "disconnecting") || switching.value || serviceInstalling.value ->
+            FAST_STATUS_POLL_MILLIS
+        status.value.geoUpdating -> GEO_STATUS_POLL_MILLIS
+        else -> STEADY_STATUS_POLL_MILLIS
+    }
+
+    private fun cancelPendingSwitchesAndApplies() {
+        val wake: CompletableDeferred<Unit>?
+        synchronized(settingsLock) {
+            settingsApplyGen.incrementAndGet()
+            selectNodeGen.incrementAndGet()
+            wake = pendingSettingsWake
+            pendingSettingsWake = null
+            settingsBurstBaseKey = null
+        }
+        settingsReconnectPending = false
+        wake?.complete(Unit)
     }
     private fun sampleTraffic() {
         val current = status.value
@@ -383,6 +449,7 @@ class DesktopModel(
             cancelSpeed()
             if (status.value.state == "unavailable" && canInstallService && !prepareService()) return@withLock
             if (status.value.state in listOf("connected", "connecting")) {
+                cancelPendingSwitchesAndApplies()
                 updateStatus(backend.request(ServiceRequest(command = "disconnect")))
             } else connectSelected()
         }
@@ -402,6 +469,7 @@ class DesktopModel(
     private suspend fun connectNode(node: ProxyNode?) {
         if (node == null) { message.value = text("Добавьте подписку и выберите сервер.", "Add a subscription and choose a server."); return }
         settingsReconnectPending = false
+        synchronized(settingsLock) { settingsBurstBaseKey = null }
         var startedProxyFallback = false
         if (backend is PortableTunnelBackend) {
             serviceInstalling.value = true
@@ -457,11 +525,17 @@ class DesktopModel(
         } finally { switching.value = false }
     }
     fun selectNode(id: String) = action {
-        commands.withLock {
-            if (profiles.nodes.none { it.id == id }) return@withLock
-            val reconnect = status.value.state in listOf("connected", "connecting")
+        val gen = synchronized(settingsLock) {
+            if (profiles.nodes.none { it.id == id }) return@action
             profiles.selectNode(id)
-            if (reconnect) { cancelSpeed(); connectSelected() }
+            selectNodeGen.incrementAndGet()
+        }
+        if (status.value.state !in listOf("connected", "connecting") && !serviceInstalling.value) return@action
+        commands.withLock {
+            if (selectNodeGen.get() != gen) return@withLock
+            if (status.value.state !in listOf("connected", "connecting")) return@withLock
+            cancelSpeed()
+            connectSelected()
         }
     }
     private fun currentReconnectKey(
@@ -475,17 +549,25 @@ class DesktopModel(
     )
 
     fun changeSettings(transform: (AppSettings) -> AppSettings, reconnect: Boolean = false) = action {
-        commands.withLock {
-            val previous = currentReconnectKey()
+        val previous: ConnectReconnectKey
+        val changed: Boolean
+        synchronized(settingsLock) {
+            previous = currentReconnectKey()
             settings.update(transform)
-            if (reconnect || previous != currentReconnectKey()) applyConnectionSettings()
+            changed = previous != currentReconnectKey()
         }
+        // UI/client-only settings (theme, palette, language, ping mode, etc.) and no-op clicks
+        // never acquire the tunnel command lock or trigger a reconnect, even if reconnect=true.
+        if (changed) enqueueSettingsApply(previous)
     }
     fun changeDesktop(next: DesktopSettings, reconnect: Boolean = false) = changeDesktop({ next }, reconnect)
     fun changeDesktop(transform: (DesktopSettings) -> DesktopSettings, reconnect: Boolean = false) = action {
-        commands.withLock {
+        val previous: ConnectReconnectKey
+        val changed: Boolean
+        val loweringShield: Boolean
+        synchronized(settingsLock) {
             val before = desktop.value
-            val previous = currentReconnectKey(desktopSettings = before)
+            previous = currentReconnectKey(desktopSettings = before)
             var next = transform(before).syncActiveRules()
             if (next.launchAtLogin != before.launchAtLogin) {
                 if (portable.enabled && next.launchAtLogin) {
@@ -498,18 +580,75 @@ class DesktopModel(
                     DesktopPlatform.setLaunchAtLogin(next.launchAtLogin)
                 }
             }
-            val loweringShield = before.killSwitch && !next.killSwitch
+            loweringShield = before.killSwitch && !next.killSwitch
             desktop.update { next }
             if (!next.connectOnLaunch) startupConnectPending = false
-            if ((reconnect || previous != currentReconnectKey(desktopSettings = desktop.value)) &&
-                status.value.state in listOf("connected", "connecting")) applyConnectionSettings()
+            changed = previous != currentReconnectKey(desktopSettings = desktop.value)
+        }
+        if (changed && (status.value.state in listOf("connected", "connecting") || serviceInstalling.value)) {
+            enqueueSettingsApply(previous)
+        } else if (loweringShield) {
             // Switching the kill switch off while it holds a dead tunnel means "give me my
             // internet back", not "next time": the block comes down now.
-            else if (loweringShield && status.value.killSwitch && status.value.state != "connecting") {
-                updateStatus(backend.request(ServiceRequest(command = "disconnect")))
+            commands.withLock {
+                if (status.value.killSwitch && status.value.state != "connecting") {
+                    updateStatus(backend.request(ServiceRequest(command = "disconnect")))
+                }
             }
         }
     }
+
+    private suspend fun enqueueSettingsApply(previous: ConnectReconnectKey) {
+        val initialState = status.value.state
+        if (initialState !in listOf("connected", "connecting") && !serviceInstalling.value) return
+        if (initialState == "connecting") {
+            synchronized(settingsLock) {
+                if (settingsBurstBaseKey == null) settingsBurstBaseKey = previous
+                settingsApplyGen.incrementAndGet()
+                pendingSettingsWake?.complete(Unit)
+                pendingSettingsWake = null
+            }
+            commands.withLock { applyConnectionSettings() }
+            return
+        }
+        val wake = CompletableDeferred<Unit>()
+        val gen: Long
+        val prevWake: CompletableDeferred<Unit>?
+        synchronized(settingsLock) {
+            if (settingsBurstBaseKey == null) settingsBurstBaseKey = previous
+            gen = settingsApplyGen.incrementAndGet()
+            prevWake = pendingSettingsWake
+            pendingSettingsWake = wake
+        }
+        prevWake?.complete(Unit)
+        if (settingsApplyDebounceMillis > 0L) {
+            withTimeoutOrNull(settingsApplyDebounceMillis) { wake.await() }
+        }
+        if (settingsApplyGen.get() != gen) return
+        commands.withLock {
+            if (settingsApplyGen.get() != gen) return@withLock
+            val base = synchronized(settingsLock) {
+                val captured = settingsBurstBaseKey
+                settingsBurstBaseKey = null
+                if (pendingSettingsWake === wake) pendingSettingsWake = null
+                captured
+            }
+            val currentState = status.value.state
+            if (currentState !in listOf("connected", "connecting")) {
+                if (!desktop.value.killSwitch && status.value.killSwitch) {
+                    updateStatus(backend.request(ServiceRequest(command = "disconnect")))
+                }
+                return@withLock
+            }
+            if (base != null && currentReconnectKey() == base) {
+                // Net tunnel-affecting change cancelled out within the debounce window (e.g. A -> B -> A).
+                settingsReconnectPending = false
+                return@withLock
+            }
+            applyConnectionSettings()
+        }
+    }
+
     private suspend fun applyConnectionSettings() {
         if (status.value.state == "connected") {
             settingsReconnectPending = false
@@ -529,17 +668,16 @@ class DesktopModel(
 
     private suspend fun importDns(dnsProfiles: List<DnsProfile>) {
         val first = dnsProfiles.firstOrNull() ?: error("No DNS profile")
-        commands.withLock {
-            val previous = currentReconnectKey()
+        val previous: ConnectReconnectKey
+        val changed: Boolean
+        synchronized(settingsLock) {
+            previous = currentReconnectKey()
             profiles.addDnsProfiles(dnsProfiles)
             profiles.selectDnsProfile(first.id)
             settings.update { it.copy(remoteDns = first.url) }
-            if (previous != currentReconnectKey() &&
-                status.value.state in listOf("connected", "connecting")
-            ) {
-                applyConnectionSettings()
-            }
+            changed = previous != currentReconnectKey()
         }
+        if (changed) enqueueSettingsApply(previous)
     }
 
     fun addDnsProfile(raw: String): Boolean {
@@ -549,27 +687,25 @@ class DesktopModel(
     }
 
     fun selectDnsProfile(id: String?) = action {
-        commands.withLock {
-            val previous = currentReconnectKey()
+        val previous: ConnectReconnectKey
+        val changed: Boolean
+        synchronized(settingsLock) {
+            previous = currentReconnectKey()
             profiles.selectDnsProfile(id)
-            if (previous != currentReconnectKey() &&
-                status.value.state in listOf("connected", "connecting")
-            ) {
-                applyConnectionSettings()
-            }
+            changed = previous != currentReconnectKey()
         }
+        if (changed) enqueueSettingsApply(previous)
     }
 
     fun removeDnsProfile(id: String) = action {
-        commands.withLock {
-            val previous = currentReconnectKey()
+        val previous: ConnectReconnectKey
+        val changed: Boolean
+        synchronized(settingsLock) {
+            previous = currentReconnectKey()
             profiles.removeDnsProfile(id)
-            if (previous != currentReconnectKey() &&
-                status.value.state in listOf("connected", "connecting")
-            ) {
-                applyConnectionSettings()
-            }
+            changed = previous != currentReconnectKey()
         }
+        if (changed) enqueueSettingsApply(previous)
     }
 
     fun addCustomRule(ruleAction: CustomRules.Action, raw: String): Boolean {
@@ -795,10 +931,10 @@ class DesktopModel(
         try {
             when (serviceInstaller?.invoke() ?: DesktopPlatform.repairService()) {
                 ServiceRepair.Done -> {
-                    repeat(60) {
+                    repeat(155) { attempt ->
                         updateStatus(backend.request(ServiceRequest(command = "status")))
                         if (status.value.state != "unavailable") return true
-                        delay(250)
+                        delay(if (attempt < 10) 50L else 100L)
                     }
                     message.value = text("Служба установлена, но не ответила. Повторите подключение.", "The service was installed but did not respond. Retry the connection.")
                 }
@@ -1101,6 +1237,7 @@ class DesktopModel(
             writer.cancelAndJoin()
             ensureActive()
             flush()
+            profiles.flush()
         } finally {
             writer.cancel()
             // Cancelled sweeps deliberately discard their unfinished batch.
@@ -1176,6 +1313,7 @@ class DesktopModel(
         }
     }
     suspend fun close() {
+        cancelPendingSwitchesAndApplies()
         pairingStartJob?.cancel()
         runCatching { pairing.stop() }
         cancelSpeed()
@@ -1199,6 +1337,7 @@ class DesktopModel(
                 }
             }
         } finally {
+            runCatching { profiles.flush() }
             runCatching { connection.update { ActiveConnection() } }
             activeNode.value = null
             requestedNode = null
@@ -1207,6 +1346,10 @@ class DesktopModel(
     }
 
     private companion object {
+        const val DEFAULT_SETTINGS_DEBOUNCE_MILLIS = 120L
+        const val FAST_STATUS_POLL_MILLIS = 60L
+        const val GEO_STATUS_POLL_MILLIS = 250L
+        const val STEADY_STATUS_POLL_MILLIS = 1_000L
         const val CONNECTION_CHECK_MILLIS = 15_000L
         /** How stale a list has to be for opening the window to be a reason to refresh it. */
         const val STARTUP_FLOOR_MILLIS = 2 * 60_000L

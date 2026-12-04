@@ -1001,7 +1001,7 @@ internal fun effectiveRequestTimeout(request: ServiceRequest, defaultMillis: Lon
         val probe = request.probe
         val perNode = probe?.timeoutMillis?.toLong()?.coerceAtLeast(500L) ?: 5_000L
         val targets = probe?.targets?.size?.coerceAtLeast(1) ?: 1
-        val concurrency = probe?.concurrency?.coerceIn(1, 16) ?: 8
+        val concurrency = probe?.concurrency?.coerceIn(1, 64) ?: 8
         val waves = (targets + concurrency - 1) / concurrency
         maxOf(defaultMillis, perNode * waves + 20_000L).coerceIn(30_000L, 120_000L)
     } else {

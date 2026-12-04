@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,8 +48,14 @@ type supervisor struct {
 	generation             uint64
 	options                *Options
 	lastRequest            *Request
+	dnsHosts               map[string]string
 	geoEnabled             bool
+	geoUpdatedAt           int64
 	outboundName           string
+	swapSeq                uint64
+	ackSeq                 uint64
+	ackNotify              chan struct{}
+	swapAckTimeout         time.Duration
 	routeMonitorInterval   time.Duration
 	resolveDefaultOutbound func(string) (string, error)
 	onRouteRoam            func(Request) error
@@ -87,16 +92,17 @@ type supervisor struct {
 	geoError    string
 
 	// Portable mode runtime state.
-	portable     bool
-	proxyMode    bool
-	shutdownCh   chan struct{}
-	shutdownOnce sync.Once
-	proxyMu      sync.Mutex
-	proxyActive  bool
-	proxyAddr    string
-	socksAddr    string
-	httpPort     int
-	socksPort    int
+	portable       bool
+	proxyMode      bool
+	shutdownCh     chan struct{}
+	shutdownOnce   sync.Once
+	proxyMu        sync.Mutex
+	proxyActive    bool
+	proxyBypassLAN bool
+	proxyAddr      string
+	socksAddr      string
+	httpPort       int
+	socksPort      int
 }
 
 func newSupervisor() *supervisor {
@@ -106,6 +112,94 @@ func newSupervisor() *supervisor {
 		portable:   portableMode,
 		proxyMode:  proxyMode,
 		shutdownCh: make(chan struct{}),
+		ackNotify:  make(chan struct{}),
+	}
+}
+
+func (s *supervisor) broadcastAckLocked() {
+	if s.ackNotify != nil {
+		close(s.ackNotify)
+	}
+	s.ackNotify = make(chan struct{})
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *supervisor) effectiveSwapAckTimeout() time.Duration {
+	if s.swapAckTimeout > 0 {
+		return s.swapAckTimeout
+	}
+	return 2500 * time.Millisecond
+}
+
+func (s *supervisor) nextSwapSeq() uint64 {
+	s.mu.Lock()
+	s.swapSeq++
+	seq := s.swapSeq
+	s.mu.Unlock()
+	return seq
+}
+
+func (s *supervisor) waitForSwapAck(generation, seq uint64, done <-chan struct{}, timeout time.Duration) (Status, bool) {
+	if seq == 0 {
+		return s.snapshot(), true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		s.mu.Lock()
+		if s.generation != generation {
+			st := s.status
+			s.mu.Unlock()
+			return st, false
+		}
+		if s.ackSeq >= seq {
+			st := s.status
+			s.mu.Unlock()
+			return st, true
+		}
+		if s.ackNotify == nil {
+			s.ackNotify = make(chan struct{})
+		}
+		ch := s.ackNotify
+		s.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-done:
+			s.mu.Lock()
+			st := s.status
+			acked := s.generation == generation && s.ackSeq >= seq
+			s.mu.Unlock()
+			return st, acked
+		case <-timer.C:
+			s.mu.Lock()
+			st := s.status
+			acked := s.generation == generation && s.ackSeq >= seq
+			s.mu.Unlock()
+			return st, acked
+		}
 	}
 }
 
@@ -151,6 +245,7 @@ func (s *supervisor) snapshot() Status {
 	status.KillSwitch = s.shieldUp.Load()
 	status.TunLUID = 0
 	status.TunName = ""
+	status.AckSeq = 0
 	status.Adapters = nil
 	return status
 }
@@ -164,15 +259,21 @@ func (s *supervisor) recordWorkerStatus(generation uint64, status Status) firewa
 		return firewall.TunRef{}
 	}
 	ref := firewall.TunRef{LUID: status.TunLUID, Name: status.TunName}
+	ack := status.AckSeq
 	status.TunLUID = 0
 	status.TunName = ""
+	status.AckSeq = 0
 	s.status = status
+	if ack > s.ackSeq {
+		s.ackSeq = ack
+	}
 	if ref.LUID != 0 {
 		s.adapterLUID = ref.LUID
 	}
 	if ref.Name != "" {
 		s.adapterName = ref.Name
 	}
+	s.broadcastAckLocked()
 	return ref
 }
 
@@ -295,9 +396,13 @@ func (s *supervisor) stop() {
 	s.done = nil
 	s.options = nil
 	s.lastRequest = nil
+	s.dnsHosts = nil
+	s.geoUpdatedAt = 0
+	s.ackSeq = 0
 	s.adapterLUID = 0
 	s.adapterName = ""
 	s.status = Status{Version: 1, State: "disconnecting"}
+	s.broadcastAckLocked()
 	s.mu.Unlock()
 	if input != nil {
 		_ = input.Close()
@@ -415,12 +520,9 @@ func (s *supervisor) connect(r Request) error {
 	s.mu.Lock()
 	dir := s.geoDir
 	s.mu.Unlock()
-	geoReady := inspectGeo(dir).Ready
+	gInfo := inspectGeo(dir)
+	geoReady := gInfo.Ready
 	geo := r.Options.BypassRussia && geoReady
-	var geoCats geoCategories
-	if geoReady {
-		geoCats = loadGeoCategories(dir)
-	}
 	outbound, outboundErr := s.resolveOutbound(r.Options.OutboundAdapter)
 	if outboundErr != nil {
 		if r.Options.OutboundAdapter != "" {
@@ -430,11 +532,24 @@ func (s *supervisor) connect(r Request) error {
 	}
 	reqCopy := cloneRequestForConnect(r)
 	s.mu.Lock()
-	hot := s.child != nil && reflect.DeepEqual(s.options, r.Options) && s.geoEnabled == geo && s.outboundName == outbound &&
-		(s.status.State == "connected" || s.status.State == "disconnected")
-	previous, currentInput, workerRef := s.status, s.stdin, firewall.TunRef{LUID: s.adapterLUID, Name: s.adapterName}
+	hasChild := s.child != nil
+	var prevReq *Request
+	if s.lastRequest != nil {
+		cp := cloneRequestForConnect(*s.lastRequest)
+		prevReq = &cp
+	}
+	prevGeo, prevGeoUpdatedAt, prevOutbound := s.geoEnabled, s.geoUpdatedAt, s.outboundName
+	prevDnsHosts := cloneStringMap(s.dnsHosts)
+	previous, currentInput, workerDone, workerGen := s.status, s.stdin, s.done, s.generation
+	workerRef := firewall.TunRef{LUID: s.adapterLUID, Name: s.adapterName}
 	s.mu.Unlock()
-	if hot {
+
+	plan := liveReloadPlan{fullRestart: true}
+	if hasChild {
+		plan = classifyLiveReload(prevReq, r, prevGeo, geo, prevGeoUpdatedAt, gInfo.UpdatedAt, prevOutbound, outbound, previous.State, false)
+	}
+
+	if hasChild && plan.supervisorOnly {
 		if r.Options.KillSwitch {
 			if err := s.raiseShield(workerRef, r.Options.BypassLAN); err != nil {
 				return errorWithDetail{"kill_switch_failed", err}
@@ -442,31 +557,104 @@ func (s *supervisor) connect(r Request) error {
 		} else {
 			s.releaseShield()
 		}
-		bootstrapCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		bootstrapped := bootstrapRequest(bootstrapCtx, r, outbound, s.shieldUp.Load() || s.child != nil)
-		cancel()
+		s.mu.Lock()
+		if s.generation == workerGen {
+			s.options = reqCopy.Options
+			s.lastRequest = &reqCopy
+			s.geoEnabled = geo
+			s.geoUpdatedAt = gInfo.UpdatedAt
+			s.status.ServerCountry = r.ServerCountry
+			s.status.Error = ""
+			s.status.Detail = ""
+		}
+		s.mu.Unlock()
+		if r.Options.MatchLocation {
+			s.applyLocationMode()
+		} else {
+			s.releaseLocationMode()
+		}
+		return nil
+	}
+
+	if hasChild && !plan.fullRestart {
+		if r.Options.KillSwitch {
+			if err := s.raiseShield(workerRef, r.Options.BypassLAN); err != nil {
+				return errorWithDetail{"kill_switch_failed", err}
+			}
+		} else {
+			s.releaseShield()
+		}
+		bootstrapped := r
+		ranBootstrap := plan.updateOutbound || plan.updateDNS
+		if ranBootstrap {
+			bootstrapCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+			bootstrapped = bootstrapRequest(bootstrapCtx, r, outbound, s.shieldUp.Load() || hasChild)
+			cancel()
+			if !stringMapsEqual(prevDnsHosts, bootstrapped.dnsHosts) {
+				plan.updateDNS = true
+				plan.flushDNS = true
+			}
+		}
 		initial := switchingStatus(previous, r.NodeID)
 		initial.ServerCountry = r.ServerCountry
-		config := buildConfigWithGeo(bootstrapped, initial.ProbePort, initial.ProbeUser, initial.ProbePassword, geo, geoReady, geoCats, outbound)
-		// A live switch stays connected with the old server until the worker atomically
-		// publishes the new one. Do not reset counters, the timer or the UI's rate history.
+		var config obj
+		if plan.updateOutbound && !plan.updateRouter && !plan.updateDNS {
+			// Pure server/fragment hot-swap: send only outbounds so the worker skips re-parsing
+			// routing rules, DNS, TUN, and geo databases.
+			config = buildHotSwapOutboundConfig(bootstrapped)
+		} else {
+			var geoCats geoCategories
+			if geoReady && optionsNeedGeoCategories(r.Options) {
+				geoCats = loadGeoCategories(dir)
+			}
+			config = buildConfigWithGeo(bootstrapped, initial.ProbePort, initial.ProbeUser, initial.ProbePassword, geo, geoReady, geoCats, outbound)
+		}
+		seq := s.nextSwapSeq()
 		s.mu.Lock()
-		s.lastRequest = &reqCopy
-		if previous.State != "connected" {
+		if previous.State != "connected" && s.generation == workerGen {
 			s.status = initial
 		}
 		s.mu.Unlock()
 		if err := json.NewEncoder(currentInput).Encode(obj{
-			"config":    config,
-			"status":    initial,
-			"group":     bootstrapped.Group,
-			"blockIpv6": !r.Options.IPv6,
-			"bypassLan": r.Options.BypassLAN,
+			"seq":            seq,
+			"config":         config,
+			"status":         initial,
+			"group":          bootstrapped.Group,
+			"blockIpv6":      !r.Options.IPv6,
+			"bypassLan":      r.Options.BypassLAN,
+			"updateOutbound": plan.updateOutbound,
+			"updateRouter":   plan.updateRouter,
+			"updateDns":      plan.updateDNS,
+			"flushDns":       plan.flushDNS,
 		}); err != nil {
 			return errors.New("worker_unavailable")
 		}
+		ackStatus, acked := s.waitForSwapAck(workerGen, seq, workerDone, s.effectiveSwapAckTimeout())
+		if !acked {
+			return errors.New("hot_swap_timeout")
+		}
+		if ackStatus.Error != "" {
+			return nil
+		}
+		s.mu.Lock()
+		if s.generation == workerGen {
+			s.options = reqCopy.Options
+			s.lastRequest = &reqCopy
+			s.geoEnabled = geo
+			s.geoUpdatedAt = gInfo.UpdatedAt
+			if ranBootstrap {
+				s.dnsHosts = cloneStringMap(bootstrapped.dnsHosts)
+			}
+		}
+		s.mu.Unlock()
+		if r.Options.MatchLocation {
+			s.applyLocationMode()
+		} else {
+			s.releaseLocationMode()
+		}
 		return nil
 	}
+
 	s.stop()
 	port, err := freePort()
 	if err != nil {
@@ -484,14 +672,24 @@ func (s *supervisor) connect(r Request) error {
 	} else {
 		s.releaseShield()
 	}
-	bootstrapCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	bootstrapped := bootstrapRequest(bootstrapCtx, r, outbound, s.shieldUp.Load())
-	cancel()
-	initial := Status{Version: 1, State: "connecting", NodeID: r.NodeID, ServerCountry: r.ServerCountry, ProbePort: port, ProbeUser: randomSecret(), ProbePassword: randomSecret()}
-	config := buildConfigWithGeo(bootstrapped, port, initial.ProbeUser, initial.ProbePassword, geo, geoReady, geoCats, outbound)
 	exe, err := os.Executable()
 	if err != nil {
 		return errors.New("worker_unavailable")
+	}
+	// Overlap DoH server-host resolution and geo category loading with spawning the worker
+	// subprocess so Go runtime + Xray distro init runs concurrently with network/disk prep.
+	bootstrapCtx, cancelBootstrap := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancelBootstrap()
+	bootstrapCh := make(chan Request, 1)
+	go func() {
+		bootstrapCh <- bootstrapRequest(bootstrapCtx, r, outbound, s.shieldUp.Load())
+	}()
+	var geoCh chan geoCategories
+	if geoReady && optionsNeedGeoCategories(r.Options) {
+		geoCh = make(chan geoCategories, 1)
+		go func() {
+			geoCh <- loadGeoCategories(dir)
+		}()
 	}
 	workerArgs := []string{"--worker"}
 	if s.portable {
@@ -547,6 +745,14 @@ func (s *supervisor) connect(r Request) error {
 		return errors.New("worker_unavailable")
 	}
 	closeJournal()
+	bootstrapped := <-bootstrapCh
+	cancelBootstrap()
+	var geoCats geoCategories
+	if geoCh != nil {
+		geoCats = <-geoCh
+	}
+	initial := Status{Version: 1, State: "connecting", NodeID: r.NodeID, ServerCountry: r.ServerCountry, ProbePort: port, ProbeUser: randomSecret(), ProbePassword: randomSecret()}
+	config := buildConfigWithGeo(bootstrapped, port, initial.ProbeUser, initial.ProbePassword, geo, geoReady, geoCats, outbound)
 	done := make(chan struct{})
 	s.mu.Lock()
 	s.child = child
@@ -555,8 +761,11 @@ func (s *supervisor) connect(r Request) error {
 	s.status = initial
 	s.options = reqCopy.Options
 	s.lastRequest = &reqCopy
+	s.dnsHosts = cloneStringMap(bootstrapped.dnsHosts)
 	s.geoEnabled = geo
+	s.geoUpdatedAt = gInfo.UpdatedAt
 	s.outboundName = outbound
+	s.ackSeq = 0
 	generation := s.generation
 	s.mu.Unlock()
 	go func() {
@@ -594,6 +803,7 @@ func (s *supervisor) connect(r Request) error {
 			s.done = nil
 			s.options = nil
 			s.lastRequest = nil
+			s.dnsHosts = nil
 			s.adapterLUID = 0
 			s.adapterName = ""
 			if s.status.State != "failed" {
@@ -632,46 +842,112 @@ func (s *supervisor) connectProxy(r Request) error {
 	s.mu.Lock()
 	dir := s.geoDir
 	s.mu.Unlock()
-	geoReady := inspectGeo(dir).Ready
+	gInfo := inspectGeo(dir)
+	geoReady := gInfo.Ready
 	geo := r.Options.BypassRussia && geoReady
-	var geoCats geoCategories
-	if geoReady {
-		geoCats = loadGeoCategories(dir)
-	}
 	reqCopy := cloneRequestForConnect(r)
 	s.mu.Lock()
-	hot := s.child != nil && reflect.DeepEqual(s.options, r.Options) && s.geoEnabled == geo &&
-		s.httpPort > 0 && s.socksPort > 0 &&
-		(s.status.State == "connected" || s.status.State == "disconnected")
-	previous, currentInput := s.status, s.stdin
+	hasChild := s.child != nil && s.httpPort > 0 && s.socksPort > 0
+	var prevReq *Request
+	if s.lastRequest != nil {
+		cp := cloneRequestForConnect(*s.lastRequest)
+		prevReq = &cp
+	}
+	prevGeo, prevGeoUpdatedAt := s.geoEnabled, s.geoUpdatedAt
+	prevDnsHosts := cloneStringMap(s.dnsHosts)
+	previous, currentInput, workerDone, workerGen := s.status, s.stdin, s.done, s.generation
 	httpPort, socksPort := s.httpPort, s.socksPort
 	proxyAddr, socksAddr := s.proxyAddr, s.socksAddr
 	s.mu.Unlock()
-	if hot {
-		bootstrapCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		bootstrapped := bootstrapRequest(bootstrapCtx, r, "", false)
-		cancel()
+
+	plan := liveReloadPlan{fullRestart: true}
+	if hasChild {
+		plan = classifyLiveReload(prevReq, r, prevGeo, geo, prevGeoUpdatedAt, gInfo.UpdatedAt, "", "", previous.State, true)
+	}
+
+	if hasChild && plan.supervisorOnly {
+		s.mu.Lock()
+		if s.generation == workerGen {
+			s.options = reqCopy.Options
+			s.lastRequest = &reqCopy
+			s.geoEnabled = geo
+			s.geoUpdatedAt = gInfo.UpdatedAt
+			s.status.ServerCountry = r.ServerCountry
+			s.status.Error = ""
+			s.status.Detail = ""
+		}
+		s.mu.Unlock()
+		s.applyProxyMode(proxyAddr, socksAddr, r.Options.BypassLAN)
+		return nil
+	}
+
+	if hasChild && !plan.fullRestart {
+		bootstrapped := r
+		ranBootstrap := plan.updateOutbound || plan.updateDNS
+		if ranBootstrap {
+			bootstrapCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+			bootstrapped = bootstrapRequest(bootstrapCtx, r, "", false)
+			cancel()
+			if !stringMapsEqual(prevDnsHosts, bootstrapped.dnsHosts) {
+				plan.updateDNS = true
+				plan.flushDNS = true
+			}
+		}
 		initial := switchingStatus(previous, r.NodeID)
 		initial.ServerCountry = r.ServerCountry
 		initial.Mode = "proxy"
 		initial.ProxyAddress = proxyAddr
 		initial.SocksAddress = socksAddr
-		config := buildProxyConfigWithGeo(bootstrapped, httpPort, socksPort, initial.ProbePort, initial.ProbeUser, initial.ProbePassword, geo, geoReady, geoCats)
+		var config obj
+		if plan.updateOutbound && !plan.updateRouter && !plan.updateDNS {
+			config = buildHotSwapOutboundConfig(bootstrapped)
+		} else {
+			var geoCats geoCategories
+			if geoReady && optionsNeedGeoCategories(r.Options) {
+				geoCats = loadGeoCategories(dir)
+			}
+			config = buildProxyConfigWithGeo(bootstrapped, httpPort, socksPort, initial.ProbePort, initial.ProbeUser, initial.ProbePassword, geo, geoReady, geoCats)
+		}
+		seq := s.nextSwapSeq()
 		s.mu.Lock()
-		s.lastRequest = &reqCopy
-		if previous.State != "connected" {
+		if previous.State != "connected" && s.generation == workerGen {
 			s.status = initial
 		}
 		s.mu.Unlock()
 		if err := json.NewEncoder(currentInput).Encode(obj{
-			"config": config,
-			"status": initial,
-			"group":  bootstrapped.Group,
+			"seq":            seq,
+			"config":         config,
+			"status":         initial,
+			"group":          bootstrapped.Group,
+			"updateOutbound": plan.updateOutbound,
+			"updateRouter":   plan.updateRouter,
+			"updateDns":      plan.updateDNS,
+			"flushDns":       plan.flushDNS,
 		}); err != nil {
 			return errors.New("worker_unavailable")
 		}
+		ackStatus, acked := s.waitForSwapAck(workerGen, seq, workerDone, s.effectiveSwapAckTimeout())
+		if !acked {
+			return errors.New("hot_swap_timeout")
+		}
+		if ackStatus.Error != "" {
+			return nil
+		}
+		s.mu.Lock()
+		if s.generation == workerGen {
+			s.options = reqCopy.Options
+			s.lastRequest = &reqCopy
+			s.geoEnabled = geo
+			s.geoUpdatedAt = gInfo.UpdatedAt
+			if ranBootstrap {
+				s.dnsHosts = cloneStringMap(bootstrapped.dnsHosts)
+			}
+		}
+		s.mu.Unlock()
+		s.applyProxyMode(proxyAddr, socksAddr, r.Options.BypassLAN)
 		return nil
 	}
+
 	s.stop()
 	probePort, err := freePort()
 	if err != nil {
@@ -685,27 +961,22 @@ func (s *supervisor) connectProxy(r Request) error {
 	if err != nil {
 		return errors.New("probe_port_unavailable")
 	}
-	bootstrapCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	bootstrapped := bootstrapRequest(bootstrapCtx, r, "", false)
-	cancel()
-	proxyAddr = fmt.Sprintf("127.0.0.1:%d", httpPort)
-	socksAddr = fmt.Sprintf("127.0.0.1:%d", socksPort)
-	initial := Status{
-		Version:       1,
-		State:         "connecting",
-		Mode:          "proxy",
-		ProxyAddress:  proxyAddr,
-		SocksAddress:  socksAddr,
-		NodeID:        r.NodeID,
-		ServerCountry: r.ServerCountry,
-		ProbePort:     probePort,
-		ProbeUser:     randomSecret(),
-		ProbePassword: randomSecret(),
-	}
-	config := buildProxyConfigWithGeo(bootstrapped, httpPort, socksPort, probePort, initial.ProbeUser, initial.ProbePassword, geo, geoReady, geoCats)
 	exe, err := os.Executable()
 	if err != nil {
 		return errors.New("worker_unavailable")
+	}
+	bootstrapCtx, cancelBootstrap := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancelBootstrap()
+	bootstrapCh := make(chan Request, 1)
+	go func() {
+		bootstrapCh <- bootstrapRequest(bootstrapCtx, r, "", false)
+	}()
+	var geoCh chan geoCategories
+	if geoReady && optionsNeedGeoCategories(r.Options) {
+		geoCh = make(chan geoCategories, 1)
+		go func() {
+			geoCh <- loadGeoCategories(dir)
+		}()
 	}
 	workerArgs := []string{"--worker", "--proxy"}
 	if s.portable {
@@ -754,6 +1025,27 @@ func (s *supervisor) connectProxy(r Request) error {
 		return errors.New("worker_unavailable")
 	}
 	closeJournal()
+	bootstrapped := <-bootstrapCh
+	cancelBootstrap()
+	var geoCats geoCategories
+	if geoCh != nil {
+		geoCats = <-geoCh
+	}
+	proxyAddr = fmt.Sprintf("127.0.0.1:%d", httpPort)
+	socksAddr = fmt.Sprintf("127.0.0.1:%d", socksPort)
+	initial := Status{
+		Version:       1,
+		State:         "connecting",
+		Mode:          "proxy",
+		ProxyAddress:  proxyAddr,
+		SocksAddress:  socksAddr,
+		NodeID:        r.NodeID,
+		ServerCountry: r.ServerCountry,
+		ProbePort:     probePort,
+		ProbeUser:     randomSecret(),
+		ProbePassword: randomSecret(),
+	}
+	config := buildProxyConfigWithGeo(bootstrapped, httpPort, socksPort, probePort, initial.ProbeUser, initial.ProbePassword, geo, geoReady, geoCats)
 	done := make(chan struct{})
 	s.mu.Lock()
 	s.child = child
@@ -762,12 +1054,15 @@ func (s *supervisor) connectProxy(r Request) error {
 	s.status = initial
 	s.options = reqCopy.Options
 	s.lastRequest = &reqCopy
+	s.dnsHosts = cloneStringMap(bootstrapped.dnsHosts)
 	s.geoEnabled = geo
+	s.geoUpdatedAt = gInfo.UpdatedAt
 	s.outboundName = ""
 	s.httpPort = httpPort
 	s.socksPort = socksPort
 	s.proxyAddr = proxyAddr
 	s.socksAddr = socksAddr
+	s.ackSeq = 0
 	generation := s.generation
 	s.mu.Unlock()
 	go func() {
@@ -808,6 +1103,7 @@ func (s *supervisor) connectProxy(r Request) error {
 			s.done = nil
 			s.options = nil
 			s.lastRequest = nil
+			s.dnsHosts = nil
 			s.httpPort = 0
 			s.socksPort = 0
 			s.proxyAddr = ""
@@ -837,7 +1133,7 @@ func (s *supervisor) connectProxy(r Request) error {
 func (s *supervisor) applyProxyMode(httpAddr, socksAddr string, bypassLAN bool) {
 	s.proxyMu.Lock()
 	defer s.proxyMu.Unlock()
-	if s.proxyActive {
+	if s.proxyActive && s.proxyBypassLAN == bypassLAN {
 		return
 	}
 	note, err := applySystemProxy(httpAddr, socksAddr, bypassLAN)
@@ -847,6 +1143,7 @@ func (s *supervisor) applyProxyMode(httpAddr, socksAddr string, bypassLAN bool) 
 	}
 	if note == "" {
 		s.proxyActive = true
+		s.proxyBypassLAN = bypassLAN
 	}
 }
 
@@ -857,6 +1154,7 @@ func (s *supervisor) releaseSystemProxy() {
 		journalLine("system proxy restore: " + detailOf(err))
 	}
 	s.proxyActive = false
+	s.proxyBypassLAN = false
 }
 
 func readTailFromFile(f *os.File, maxBytes int64) string {

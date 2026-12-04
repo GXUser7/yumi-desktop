@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,29 +14,37 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	applog "github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
+	xerrors "github.com/xtls/xray-core/common/errors"
 	xlog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
 	cserial "github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns/localdns"
 	xoutbound "github.com/xtls/xray-core/features/outbound"
-	confserial "github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/infra/conf"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/pipe"
 )
 
 const (
-	defaultProbeURL     = "https://cp.cloudflare.com/generate_204"
-	minProbeTimeout     = 500 * time.Millisecond
-	defaultProbeTimeout = 5 * time.Second
-	maxProbeTimeout     = 30 * time.Second
+	defaultProbeURL          = "https://cp.cloudflare.com/generate_204"
+	minProbeTimeout          = 500 * time.Millisecond
+	defaultProbeTimeout      = 5 * time.Second
+	maxProbeTimeout          = 30 * time.Second
+	defaultProbeConcurrency  = 32
+	maxProbeConcurrencyLimit = 64
 )
 
 // discardLogHandler keeps xray-core's default stdout logger from corrupting --probe JSON output.
@@ -43,9 +52,94 @@ type discardLogHandler struct{}
 
 func (discardLogHandler) Handle(xlog.Message) {}
 
-// probeHostMu serializes ephemeral core.New() hosts because xray-core registers each OutboundManager
-// globally via internet.InitSystemDialer; overlapping probe IPCs would otherwise clobber each other.
-var probeHostMu sync.Mutex
+// yumiCompositeObm routes dialerProxy lookups for concurrent probe runs safely without letting
+// ephemeral core.New() hosts clobber each other via xray-core's global internet.InitSystemDialer.
+type yumiCompositeObm struct {
+	mu    sync.RWMutex
+	probe map[string]xoutbound.Handler
+}
+
+var (
+	compositeProbeObm = &yumiCompositeObm{
+		probe: make(map[string]xoutbound.Handler),
+	}
+	probeHostMu  sync.Mutex
+	probeHostPtr atomic.Pointer[core.Instance]
+	probeRunSeq  atomic.Uint64
+)
+
+func (m *yumiCompositeObm) Type() interface{} { return xoutbound.ManagerType() }
+func (m *yumiCompositeObm) Start() error      { return nil }
+func (m *yumiCompositeObm) Close() error      { return nil }
+
+func (m *yumiCompositeObm) GetHandler(tag string) xoutbound.Handler {
+	m.mu.RLock()
+	h := m.probe[tag]
+	m.mu.RUnlock()
+	return h
+}
+
+func (m *yumiCompositeObm) GetDefaultHandler() xoutbound.Handler { return nil }
+
+func (m *yumiCompositeObm) AddHandler(_ context.Context, _ xoutbound.Handler) error { return nil }
+
+func (m *yumiCompositeObm) RemoveHandler(_ context.Context, _ string) error { return nil }
+
+func (m *yumiCompositeObm) ListHandlers(_ context.Context) []xoutbound.Handler {
+	m.mu.RLock()
+	out := make([]xoutbound.Handler, 0, len(m.probe))
+	for _, h := range m.probe {
+		out = append(out, h)
+	}
+	m.mu.RUnlock()
+	return out
+}
+
+func (m *yumiCompositeObm) addProbe(tag string, h xoutbound.Handler) {
+	m.mu.Lock()
+	m.probe[tag] = h
+	m.mu.Unlock()
+}
+
+func (m *yumiCompositeObm) removeProbe(tag string) {
+	m.mu.Lock()
+	delete(m.probe, tag)
+	m.mu.Unlock()
+}
+
+func ensureProbeHost() (*core.Instance, error) {
+	probeHostMu.Lock()
+	defer probeHostMu.Unlock()
+	if h := probeHostPtr.Load(); h != nil {
+		// Re-assert compositeProbeObm in case another core.New() in this process replaced
+		// xray-core's global internet.obm since probeHost was initialized.
+		internet.InitSystemDialer(localdns.New(), compositeProbeObm)
+		return h, nil
+	}
+	installDesktopSystemDialer()
+	cfg := &core.Config{
+		App: []*cserial.TypedMessage{
+			cserial.ToTypedMessage(&applog.Config{
+				ErrorLogType:  applog.LogType_None,
+				AccessLogType: applog.LogType_None,
+			}),
+			cserial.ToTypedMessage(&dispatcher.Config{}),
+			cserial.ToTypedMessage(&proxyman.InboundConfig{}),
+			cserial.ToTypedMessage(&proxyman.OutboundConfig{}),
+		},
+	}
+	h, err := core.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.Start(); err != nil {
+		_ = h.Close()
+		return nil, err
+	}
+	internet.InitSystemDialer(localdns.New(), compositeProbeObm)
+	probeHostPtr.Store(h)
+	return h, nil
+}
 
 func probeBatchBudget(spec ProbeSpec) time.Duration {
 	timeout := time.Duration(spec.TimeoutMillis) * time.Millisecond
@@ -58,9 +152,9 @@ func probeBatchBudget(spec ProbeSpec) time.Duration {
 	}
 	concurrency := spec.Concurrency
 	if concurrency <= 0 {
-		concurrency = 8
-	} else if concurrency > 16 {
-		concurrency = 16
+		concurrency = defaultProbeConcurrency
+	} else if concurrency > maxProbeConcurrencyLimit {
+		concurrency = maxProbeConcurrencyLimit
 	}
 	targets := len(spec.Targets)
 	if targets < 1 {
@@ -103,7 +197,7 @@ func validateProbeSpec(spec *ProbeSpec) error {
 			return err
 		}
 	}
-	if spec.TimeoutMillis < 0 || spec.TimeoutMillis > 60000 || spec.Concurrency < 0 || spec.Concurrency > 32 {
+	if spec.TimeoutMillis < 0 || spec.TimeoutMillis > 60000 || spec.Concurrency < 0 || spec.Concurrency > maxProbeConcurrencyLimit {
 		return errors.New("invalid_probe")
 	}
 	for _, target := range spec.Targets {
@@ -277,11 +371,11 @@ func probeResolveTargets(ctx context.Context, spec ProbeSpec, outboundIface stri
 	if len(hosts) == 0 {
 		return out
 	}
-	dnsCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	dnsCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	slots := make(chan struct{}, 8)
+	slots := make(chan struct{}, min(len(hosts), bootstrapMaxParallelHosts))
 	for _, h := range hosts {
 		wg.Add(1)
 		go func(host string) {
@@ -345,14 +439,204 @@ func substituteResolvedHosts(out map[string]any, resolved map[string]netip.Addr)
 	}
 }
 
+type supportProbeHandler struct {
+	tag     string
+	handler xoutbound.Handler
+}
+
+func decodeDetourConfig(ob obj) (*conf.OutboundDetourConfig, error) {
+	raw, err := json.Marshal(ob)
+	if err != nil {
+		return nil, err
+	}
+	var detour conf.OutboundDetourConfig
+	if err := json.Unmarshal(raw, &detour); err != nil {
+		return nil, err
+	}
+	return &detour, nil
+}
+
+func isProbeTransportName(p *conf.TransportProtocol, name string) bool {
+	return p != nil && strings.EqualFold(string(*p), name)
+}
+
+func needsProbeSenderRewrite(raw *conf.OutboundDetourConfig, supportTagMap map[string]string) bool {
+	if raw == nil {
+		return false
+	}
+	if strings.EqualFold(raw.Protocol, "hysteria") {
+		return true
+	}
+	if len(supportTagMap) > 0 && raw.ProxySettings != nil && raw.ProxySettings.Tag != "" {
+		return true
+	}
+	ss := raw.StreamSetting
+	if ss == nil {
+		return false
+	}
+	if ss.GRPCSettings != nil || ss.HysteriaSettings != nil {
+		return true
+	}
+	if isProbeTransportName(ss.Network, "grpc") || isProbeTransportName(ss.Method, "grpc") ||
+		isProbeTransportName(ss.Network, "hysteria") || isProbeTransportName(ss.Method, "hysteria") {
+		return true
+	}
+	if len(supportTagMap) > 0 && ss.SocketSettings != nil && ss.SocketSettings.DialerProxy != "" {
+		return true
+	}
+	return false
+}
+
+// prepareProbeOutboundConfig rewrites gRPC, Hysteria2, and dialerProxy references in a single
+// SenderSettings protobuf round-trip instead of separate passes.
+func prepareProbeOutboundConfig(ob *core.OutboundHandlerConfig, supportTagMap map[string]string) error {
+	if ob == nil || ob.SenderSettings == nil {
+		return nil
+	}
+	msg, err := ob.SenderSettings.GetInstance()
+	if err != nil {
+		return err
+	}
+	senderCfg, ok := msg.(*proxyman.SenderConfig)
+	if !ok || senderCfg == nil || senderCfg.StreamSettings == nil {
+		return nil
+	}
+	changed := false
+	switch senderCfg.StreamSettings.ProtocolName {
+	case "grpc":
+		senderCfg.StreamSettings.ProtocolName = yumiGrpcProtocolName
+		changed = true
+	case "hysteria":
+		senderCfg.StreamSettings.ProtocolName = yumiHysteriaProbeProtocolName
+		changed = true
+	}
+	for _, ts := range senderCfg.StreamSettings.TransportSettings {
+		if ts == nil {
+			continue
+		}
+		switch ts.ProtocolName {
+		case "grpc":
+			ts.ProtocolName = yumiGrpcProtocolName
+			changed = true
+		case "hysteria":
+			ts.ProtocolName = yumiHysteriaProbeProtocolName
+			changed = true
+		}
+	}
+	if len(supportTagMap) > 0 && senderCfg.StreamSettings.SocketSettings != nil {
+		dp := senderCfg.StreamSettings.SocketSettings.DialerProxy
+		if mapped, found := supportTagMap[dp]; found {
+			senderCfg.StreamSettings.SocketSettings.DialerProxy = mapped
+			changed = true
+		}
+	}
+	if changed {
+		ob.SenderSettings = cserial.ToTypedMessage(senderCfg)
+	}
+	return nil
+}
+
+// failFastProbeDialer aborts a probe after the first outbound dial failure instead of letting
+// Xray's uncancellable retry.ExponentialBackoff(5, 200) sleep 1-2s per unreachable server.
+type failFastProbeDialer struct {
+	internet.Dialer
+	ps     *probeCallState
+	failed atomic.Bool
+}
+
+func (d *failFastProbeDialer) Dial(ctx context.Context, dest xnet.Destination) (stat.Connection, error) {
+	if d.failed.Load() {
+		return nil, context.Canceled
+	}
+	if err := d.ps.err(); err != nil {
+		d.failed.Store(true)
+		return nil, err
+	}
+	conn, err := d.Dialer.Dial(ctx, dest)
+	if err != nil {
+		if d.failed.CompareAndSwap(false, true) {
+			d.ps.failFast()
+		}
+		return nil, err
+	}
+	return conn, nil
+}
+
+func dispatchProbeHandler(
+	ctx context.Context,
+	handler xoutbound.Handler,
+	link *transport.Link,
+	ps *probeCallState,
+	muxEnabled bool,
+) {
+	if !muxEnabled {
+		if getter, ok := handler.(proxy.GetOutbound); ok {
+			if dialer, ok := handler.(internet.Dialer); ok {
+				if out := getter.GetOutbound(); out != nil {
+					ff := &failFastProbeDialer{
+						Dialer: dialer,
+						ps:     ps,
+					}
+					err := out.Process(ctx, link, ff)
+					var errC error
+					if err != nil {
+						errC = xerrors.Cause(err)
+						if errors.Is(errC, io.EOF) || errors.Is(errC, io.ErrClosedPipe) || errors.Is(errC, context.Canceled) {
+							err = nil
+						}
+					}
+					if err != nil {
+						common.Interrupt(link.Writer)
+					} else if errC != nil && errors.Is(errC, io.ErrClosedPipe) {
+						common.Interrupt(link.Writer)
+					} else {
+						common.Close(link.Writer)
+					}
+					common.Interrupt(link.Reader)
+					return
+				}
+			}
+		}
+	}
+	handler.Dispatch(ctx, link)
+}
+
+func closeProbeHandler(h xoutbound.Handler, isWireGuard bool, cancelled bool) {
+	if h == nil {
+		return
+	}
+	// WireGuard's Handler.Close acquires h.mu, which h.init holds during an un-cancellable lookup.
+	// Close asynchronously on cancellation so canceled sweeps unwind promptly.
+	if cancelled && isWireGuard {
+		go func() { _ = h.Close() }()
+		return
+	}
+	_ = h.Close()
+}
+
 func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]ProbeResultItem, error) {
 	if err := validateProbeSpec(&spec); err != nil {
 		return nil, err
 	}
+	host, err := ensureProbeHost()
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	probeURL := strings.TrimSpace(spec.ProbeUrl)
 	if probeURL == "" {
 		probeURL = defaultProbeURL
 	}
+	reqTemplate, err := http.NewRequest(http.MethodGet, probeURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	reqTemplate.Header.Set("User-Agent", "Yumi")
+	reqTemplate.Header.Set("Connection", "close")
+
 	timeout := time.Duration(spec.TimeoutMillis) * time.Millisecond
 	if timeout <= 0 {
 		timeout = defaultProbeTimeout
@@ -363,16 +647,20 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 	}
 	concurrency := spec.Concurrency
 	if concurrency <= 0 {
-		concurrency = 8
-	} else if concurrency > 16 {
-		concurrency = 16
+		concurrency = defaultProbeConcurrency
+	} else if concurrency > maxProbeConcurrencyLimit {
+		concurrency = maxProbeConcurrencyLimit
 	}
 	if concurrency > len(spec.Targets) {
 		concurrency = len(spec.Targets)
 	}
 
 	resolvedHosts := probeResolveTargets(ctx, spec, outboundIface)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
+	runPrefix := fmt.Sprintf("probe-%d-", probeRunSeq.Add(1))
 	preparedTargets := make([]obj, len(spec.Targets))
 	fragMap := map[string]obj{}
 	for i, target := range spec.Targets {
@@ -380,7 +668,7 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 		if ob == nil {
 			ob = obj{}
 		}
-		ob["tag"] = "probe-t-" + target.ID
+		ob["tag"] = runPrefix + "t-" + target.ID
 		substituteResolvedHosts(ob, resolvedHosts)
 		if target.Fragment != nil {
 			fragTag := fragmentTag(*target.Fragment)
@@ -402,64 +690,67 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 	if outboundIface != "" {
 		attachOutboundInterface(directOb, outboundIface)
 	}
-	supportDocList := make([]obj, 0, len(fragMap)+1)
-	supportDocList = append(supportDocList, directOb)
+	supportDocs := make([]obj, 0, len(fragMap)+1)
+	supportDocs = append(supportDocs, directOb)
 	for _, fragOb := range fragMap {
-		supportDocList = append(supportDocList, fragOb)
+		supportDocs = append(supportDocs, fragOb)
 	}
 
-	supportRaw, err := json.Marshal(obj{"outbounds": supportDocList})
-	if err != nil {
-		return nil, err
-	}
-	supportCfg, err := confserial.LoadJSONConfig(bytes.NewReader(supportRaw))
-	if err != nil {
-		return nil, err
+	supportTagMap := make(map[string]string, len(supportDocs))
+	supportHandlers := make([]supportProbeHandler, 0, len(supportDocs))
+	for _, sDoc := range supportDocs {
+		origTag, _ := sDoc["tag"].(string)
+		detour, err := decodeDetourConfig(sDoc)
+		if err != nil {
+			continue
+		}
+		pbOb, err := detour.Build()
+		if err != nil {
+			continue
+		}
+		if err := prepareProbeOutboundConfig(pbOb, nil); err != nil {
+			continue
+		}
+		prefixedTag := runPrefix + origTag
+		pbOb.Tag = prefixedTag
+		rawObj, err := core.CreateObject(host, pbOb)
+		if err != nil {
+			continue
+		}
+		h, ok := rawObj.(xoutbound.Handler)
+		if !ok {
+			continue
+		}
+		if err := h.Start(); err != nil {
+			_ = h.Close()
+			continue
+		}
+		supportTagMap[origTag] = prefixedTag
+		compositeProbeObm.addProbe(prefixedTag, h)
+		supportHandlers = append(supportHandlers, supportProbeHandler{
+			tag:     prefixedTag,
+			handler: h,
+		})
 	}
 
-	probeHostMu.Lock()
-	defer probeHostMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	hostCfg := &core.Config{
-		App: []*cserial.TypedMessage{
-			cserial.ToTypedMessage(&applog.Config{
-				ErrorLogType:  applog.LogType_None,
-				AccessLogType: applog.LogType_None,
-			}),
-			cserial.ToTypedMessage(&dispatcher.Config{}),
-			cserial.ToTypedMessage(&proxyman.InboundConfig{}),
-			cserial.ToTypedMessage(&proxyman.OutboundConfig{}),
-		},
-		Outbound: supportCfg.Outbound,
-	}
-	host, err := core.New(hostCfg)
-	if err != nil {
-		return nil, err
-	}
-	defer host.Close()
-	if err := host.Start(); err != nil {
-		return nil, err
-	}
+	probeCtx, probeCancel := context.WithCancel(ctx)
+	defer func() {
+		probeCancel()
+		closeGrpcConnsForGenCtx(probeCtx)
+		for _, s := range supportHandlers {
+			compositeProbeObm.removeProbe(s.tag)
+			_ = s.handler.Close()
+		}
+	}()
 
 	results := make([]ProbeResultItem, len(spec.Targets))
 	for i, target := range spec.Targets {
 		results[i] = ProbeResultItem{ID: target.ID, Millis: -1}
 	}
 
-	type job struct {
-		index int
-		id    string
-		cfg   *core.OutboundHandlerConfig
-	}
-	jobs := make(chan job, len(spec.Targets))
-	for i, target := range spec.Targets {
-		// Load each target individually so one malformed node (e.g. bad UUID/key) fails only
-		// itself instead of aborting the entire probe batch.
-		obCfg := loadProbeOutboundConfig(preparedTargets[i])
-		jobs <- job{index: i, id: target.ID, cfg: obCfg}
+	jobs := make(chan int, len(spec.Targets))
+	for i := range spec.Targets {
+		jobs <- i
 	}
 	close(jobs)
 
@@ -468,14 +759,29 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for j := range jobs {
-				if ctx.Err() != nil {
+			for idx := range jobs {
+				if probeCtx.Err() != nil {
 					return
 				}
-				if j.cfg == nil {
+				// Decode and build each outbound lazily inside its worker so probing begins
+				// immediately on large batches and malformed nodes stay isolated.
+				rawCfg, err := decodeDetourConfig(preparedTargets[idx])
+				if err != nil {
 					continue
 				}
-				rawObj, err := core.CreateObject(host, j.cfg)
+				obCfg, err := rawCfg.Build()
+				if err != nil {
+					continue
+				}
+				if needsProbeSenderRewrite(rawCfg, supportTagMap) {
+					if err := prepareProbeOutboundConfig(obCfg, supportTagMap); err != nil {
+						continue
+					}
+				}
+				if probeCtx.Err() != nil {
+					return
+				}
+				rawObj, err := core.CreateObject(host, obCfg)
 				if err != nil {
 					continue
 				}
@@ -483,13 +789,19 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 				if !ok {
 					continue
 				}
+				isWireGuard := strings.EqualFold(rawCfg.Protocol, "wireguard")
 				if err := h.Start(); err != nil {
-					_ = h.Close()
+					closeProbeHandler(h, isWireGuard, probeCtx.Err() != nil)
 					continue
 				}
-				ms := measureProbeHandler(ctx, h, j.cfg.Tag, probeURL, timeout)
-				_ = h.Close()
-				results[j.index].Millis = ms
+				if probeCtx.Err() != nil {
+					closeProbeHandler(h, isWireGuard, true)
+					return
+				}
+				muxEnabled := rawCfg.MuxSettings != nil && rawCfg.MuxSettings.Enabled
+				ms := measureProbeHandler(probeCtx, h, obCfg.Tag, reqTemplate, timeout, muxEnabled)
+				closeProbeHandler(h, isWireGuard, probeCtx.Err() != nil)
+				results[idx].Millis = ms
 			}
 		}()
 	}
@@ -497,44 +809,41 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 	return results, nil
 }
 
-func loadProbeOutboundConfig(ob obj) *core.OutboundHandlerConfig {
-	raw, err := json.Marshal(obj{"outbounds": []obj{ob}})
-	if err != nil {
-		return nil
-	}
-	cfg, err := confserial.LoadJSONConfig(bytes.NewReader(raw))
-	if err != nil || len(cfg.Outbound) == 0 {
-		return nil
-	}
-	if err := rewriteHysteriaProbeOutbounds(cfg); err != nil {
-		return nil
-	}
-	return cfg.Outbound[0]
-}
-
 func measureProbeHandler(
-	parent context.Context,
+	probeCtx context.Context,
 	handler xoutbound.Handler,
 	tag string,
-	probeURL string,
+	reqTemplate *http.Request,
 	timeout time.Duration,
+	muxEnabled bool,
 ) int {
-	reqCtx, cancel := context.WithTimeout(parent, timeout)
-	defer cancel()
-
-	var connsMu sync.Mutex
-	var conns []net.Conn
+	if reqTemplate == nil || probeCtx.Err() != nil {
+		return -1
+	}
+	reqCtx, cancel := context.WithTimeout(probeCtx, timeout)
+	ps := newProbeCallState(reqCtx, cancel)
+	stopClose := context.AfterFunc(reqCtx, ps.closeAll)
+	defer func() {
+		stopClose()
+		ps.closeAll()
+	}()
 
 	client := &http.Client{
 		Transport: &http.Transport{
-			Proxy: nil,
+			Proxy: func(*http.Request) (*url.URL, error) { return nil, nil },
 			DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+				if err := ps.err(); err != nil {
+					return nil, err
+				}
 				dest, err := xnet.ParseDestination(network + ":" + addr)
 				if err != nil {
 					return nil, err
 				}
 				connCtx, connCancel := context.WithCancel(reqCtx)
 				dispatchCtx := session.ContextWithContent(connCtx, &session.Content{SkipDNSResolve: true})
+				dispatchCtx = withMeasureProbeCtx(dispatchCtx)
+				dispatchCtx = withProbeCallState(dispatchCtx, ps)
+				dispatchCtx = withGenCtxValue(dispatchCtx, probeCtx)
 				dispatchCtx = session.ContextWithOutbounds(dispatchCtx, []*session.Outbound{{
 					Target:         dest,
 					OriginalTarget: dest,
@@ -543,20 +852,11 @@ func measureProbeHandler(
 				opts := pipe.OptionsFromContext(dispatchCtx)
 				ur, uw := pipe.New(opts...)
 				dr, dw := pipe.New(opts...)
-				// cnc.Connection.SetDeadline is a no-op; interrupt all pipe ends when reqCtx expires
-				// so blackholed/stalled servers unblock immediately without leaking goroutines.
-				stopInterrupt := context.AfterFunc(connCtx, func() {
-					common.Interrupt(ur)
-					common.Interrupt(uw)
-					common.Interrupt(dr)
-					common.Interrupt(dw)
-				})
-				go handler.Dispatch(dispatchCtx, &transport.Link{Reader: ur, Writer: dw})
+				go dispatchProbeHandler(dispatchCtx, handler, &transport.Link{Reader: ur, Writer: dw}, ps, muxEnabled)
 				raw := cnc.NewConnection(
 					cnc.ConnectionInputMulti(uw),
 					cnc.ConnectionOutputMulti(dr),
 					cnc.ConnectionOnClose(closeFunc(func() error {
-						stopInterrupt()
 						connCancel()
 						common.Interrupt(ur)
 						common.Interrupt(uw)
@@ -565,44 +865,42 @@ func measureProbeHandler(
 						return nil
 					})),
 				)
-				connsMu.Lock()
-				conns = append(conns, raw)
-				connsMu.Unlock()
-				return raw, nil
+				dc := newDeadlineConn(raw, connCancel, timeout, timeout)
+				if !ps.trackCloser(dc) {
+					_ = dc.Close()
+					if err := ps.err(); err != nil {
+						return nil, err
+					}
+					return nil, context.Canceled
+				}
+				return dc, nil
 			},
 			TLSHandshakeTimeout:   timeout,
 			ResponseHeaderTimeout: timeout,
 			DisableKeepAlives:     true,
+			DisableCompression:    true,
+			MaxIdleConns:          -1,
+			ReadBufferSize:        2048,
+			WriteBufferSize:       1024,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Timeout:       timeout,
 	}
-	defer func() {
-		client.CloseIdleConnections()
-		connsMu.Lock()
-		for _, c := range conns {
-			_ = c.Close()
-		}
-		connsMu.Unlock()
-	}()
+	defer client.CloseIdleConnections()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, probeURL, nil)
-	if err != nil {
-		return -1
-	}
-	req.Header.Set("User-Agent", "Yumi")
-	req.Header.Set("Connection", "close")
-
+	req := reqTemplate.Clone(reqCtx)
 	started := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		return -1
 	}
+	elapsed := int(time.Since(started).Milliseconds())
 	if resp.Body != nil {
-		_, _ = io.CopyN(io.Discard, resp.Body, 8192)
+		if resp.StatusCode != http.StatusNoContent && resp.ContentLength != 0 {
+			_, _ = io.CopyN(io.Discard, resp.Body, 8192)
+		}
 		_ = resp.Body.Close()
 	}
-	elapsed := int(time.Since(started).Milliseconds())
 	if elapsed <= 0 {
 		elapsed = 1
 	}

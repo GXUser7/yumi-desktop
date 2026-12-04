@@ -104,13 +104,13 @@ class LatencyTesterCoreProbeTest {
         assertEquals(42, results[1].millis)
         assertFalse(results[1].failed)
         assertEquals(listOf("hy1", "grp"), streamedIds)
-        assertEquals(listOf(12), seenConcurrencies.toList())
+        assertEquals(listOf(48), seenConcurrencies.toList())
 
         tunnelUp = true
         val single = tester.measure(plain, PingMode.UrlTest)
         assertEquals(setOf("hy1"), seenBatches[1])
         assertEquals(42, single.millis)
-        assertEquals(listOf(12, 8), seenConcurrencies.toList())
+        assertEquals(listOf(48, 24), seenConcurrencies.toList())
     }
 
     @Test

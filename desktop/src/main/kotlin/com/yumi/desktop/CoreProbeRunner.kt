@@ -103,7 +103,7 @@ internal fun parseProbeCliOutput(raw: String, json: Json = DefaultProbeJson): Li
 internal fun probeChunkTimeoutMillis(spec: ProbeSpec): Long {
     val perNode = spec.timeoutMillis.toLong().coerceAtLeast(500L)
     val targets = spec.targets.size.coerceAtLeast(1)
-    val concurrency = spec.concurrency.coerceIn(1, 16)
+    val concurrency = spec.concurrency.coerceIn(1, 64)
     val waves = (targets + concurrency - 1) / concurrency
     return (perNode * waves + 20_000L).coerceIn(30_000L, 120_000L)
 }

@@ -94,6 +94,10 @@ func prepareGroupOutbound(instance *core.Instance, spec *OutboundGroup, first xo
 			group.Close()
 			return nil, err
 		}
+		if err := rewriteGrpcOutbounds(config); err != nil {
+			group.Close()
+			return nil, err
+		}
 		if err := ensureFragmentOutbounds(instance, config); err != nil {
 			group.Close()
 			return nil, err
@@ -127,17 +131,33 @@ func (g *groupOutbound) Start() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	g.cancel, g.done = cancel, make(chan struct{})
 	initialDone := make(chan struct{})
+	firstReady := make(chan struct{}, 1)
 	go func() {
 		defer close(initialDone)
-		g.refresh(ctx)
+		g.refreshWithSignal(ctx, firstReady)
 	}()
-	wait := 4 * time.Second
+	wait := 2 * time.Second
 	if g.initialWait > 0 {
 		wait = g.initialWait
 	}
 	timer := time.NewTimer(wait)
 	select {
 	case <-initialDone:
+		timer.Stop()
+	case <-firstReady:
+		// As soon as one healthy member answers, give peers a brief grace window to beat it
+		// instead of blocking tunnel startup for dead 5s-timeout members.
+		grace := 250 * time.Millisecond
+		if g.initialWait > 0 && g.initialWait < grace {
+			grace = g.initialWait
+		}
+		graceTimer := time.NewTimer(grace)
+		select {
+		case <-initialDone:
+		case <-graceTimer.C:
+		case <-timer.C:
+		}
+		graceTimer.Stop()
 		timer.Stop()
 	case <-timer.C:
 	}
@@ -184,11 +204,16 @@ func (g *groupOutbound) Close() error {
 	return err
 }
 func (g *groupOutbound) refresh(ctx context.Context) {
+	g.refreshWithSignal(ctx, nil)
+}
+
+func (g *groupOutbound) refreshWithSignal(ctx context.Context, firstReady chan<- struct{}) {
 	g.refreshMu.Lock()
 	defer g.refreshMu.Unlock()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	delays := map[int]int{}
+	signaled := false
 	slots := make(chan struct{}, 8)
 	for i, member := range g.members {
 		wg.Add(1)
@@ -203,6 +228,17 @@ func (g *groupOutbound) refresh(ctx context.Context) {
 			if delay := g.measure(ctx, handler); delay > 0 {
 				mu.Lock()
 				delays[index] = delay
+				if pick := pickGroupMember(g.spec, delays); pick >= 0 {
+					g.selected.Store(int32(pick))
+					g.latency.Store(int32(delays[pick]))
+					if firstReady != nil && !signaled {
+						signaled = true
+						select {
+						case firstReady <- struct{}{}:
+						default:
+						}
+					}
+				}
 				mu.Unlock()
 			}
 		}(i, member)
@@ -221,15 +257,33 @@ func (g *groupOutbound) refresh(ctx context.Context) {
 
 func (g *groupOutbound) measure(parent context.Context, handler xoutbound.Handler) int {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
-	defer cancel()
-	transport := &http.Transport{TLSHandshakeTimeout: 5 * time.Second, DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+	ps := newProbeCallState(ctx, cancel)
+	stopClose := context.AfterFunc(ctx, ps.closeAll)
+	defer func() {
+		stopClose()
+		ps.closeAll()
+	}()
+	transport := &http.Transport{
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+		DisableKeepAlives:     true,
+		DisableCompression:    true,
+		DialContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			if err := ps.err(); err != nil {
+				return nil, err
+			}
 			dest, err := xnet.ParseDestination(network + ":" + address)
 			if err != nil {
 				return nil, err
 			}
-			return dialHandler(ctx, handler, dest), nil
-		}}
+			c := dialHandlerWithProbe(ctx, handler, dest, ps)
+			if !ps.trackCloser(c) {
+				_ = c.Close()
+				return nil, context.Canceled
+			}
+			return c, nil
+		},
+	}
 	defer transport.CloseIdleConnections()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, g.probeURL, nil)
 	if err != nil {
@@ -248,8 +302,16 @@ func (g *groupOutbound) measure(parent context.Context, handler xoutbound.Handle
 }
 
 func dialHandler(parent context.Context, handler xoutbound.Handler, dest xnet.Destination) net.Conn {
+	return dialHandlerWithProbe(parent, handler, dest, nil)
+}
+
+func dialHandlerWithProbe(parent context.Context, handler xoutbound.Handler, dest xnet.Destination, ps *probeCallState) net.Conn {
 	ctx, cancel := context.WithCancel(parent)
 	ctx = session.ContextWithContent(ctx, &session.Content{})
+	ctx = withMeasureProbeCtx(ctx)
+	if ps != nil {
+		ctx = withProbeCallState(ctx, ps)
+	}
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dest, Tag: handler.Tag()}})
 	upReader, upWriter := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	downReader, downWriter := pipe.New(pipe.WithSizeLimit(64 * 1024))
@@ -259,10 +321,14 @@ func dialHandler(parent context.Context, handler xoutbound.Handler, dest xnet.De
 		common.Interrupt(upWriter)
 		common.Interrupt(downWriter)
 	})
-	conn := cnc.NewConnection(cnc.ConnectionInputMulti(upWriter), cnc.ConnectionOutputMulti(downReader),
+	raw := cnc.NewConnection(cnc.ConnectionInputMulti(upWriter), cnc.ConnectionOutputMulti(downReader),
 		cnc.ConnectionOnClose(closeFunc(func() error { stop(); cancel(); return nil })))
+	if ps != nil {
+		go dispatchProbeHandler(ctx, handler, &transport.Link{Reader: leaseReader{upReader}, Writer: downWriter}, ps, false)
+		return newDeadlineConn(raw, cancel, 5*time.Second, 5*time.Second)
+	}
 	go handler.Dispatch(ctx, &transport.Link{Reader: leaseReader{upReader}, Writer: downWriter})
-	return conn
+	return raw
 }
 
 type closeFunc func() error

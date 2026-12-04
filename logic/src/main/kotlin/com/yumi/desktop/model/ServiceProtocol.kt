@@ -254,15 +254,18 @@ object ConnectRequestFactory {
         desktop: DesktopSettings,
         dnsOverride: String? = null,
         providerProfile: ProviderProfile? = null,
-    ): ConnectReconnectKey = ConnectReconnectKey(
-        options = options(settings, desktop, providerProfile, dnsOverride),
-        tlsFingerprint = settings.tlsFingerprint,
-        fragmentMode = settings.fragmentMode,
-        fragmentScope = settings.fragmentScope,
-        fragmentLength = settings.fragmentLength,
-        fragmentInterval = settings.fragmentInterval,
-        fragmentMaxChunks = settings.fragmentMaxChunks,
-    )
+    ): ConnectReconnectKey {
+        val fragmentOn = settings.fragmentMode != FragmentMode.Off
+        return ConnectReconnectKey(
+            options = options(settings, desktop, providerProfile, dnsOverride),
+            tlsFingerprint = settings.tlsFingerprint,
+            fragmentMode = settings.fragmentMode,
+            fragmentScope = if (fragmentOn) settings.fragmentScope else FragmentScope.TlsOnly,
+            fragmentLength = if (fragmentOn) settings.fragmentLength else "",
+            fragmentInterval = if (fragmentOn) settings.fragmentInterval else "",
+            fragmentMaxChunks = if (fragmentOn) settings.fragmentMaxChunks else "",
+        )
+    }
 
     fun buildProbeSpec(
         nodes: List<ProxyNode>,
@@ -290,7 +293,7 @@ object ConnectRequestFactory {
             targets = targets,
             probeUrl = probeUrl,
             timeoutMillis = timeoutMillis.coerceIn(AppSettings.MIN_PROBE_TIMEOUT_MILLIS, AppSettings.MAX_PROBE_TIMEOUT_MILLIS),
-            concurrency = concurrency.coerceIn(1, 16),
+            concurrency = concurrency.coerceIn(1, 64),
             outboundAdapter = desktop.outboundAdapter,
             resolveServerAddress = settings.resolveServerAddress,
             resolveDohUrl = resolveDohUrl,

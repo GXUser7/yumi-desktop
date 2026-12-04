@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 
 	"github.com/xtls/xray-core/core"
 	xoutbound "github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/infra/conf/serial"
 )
 
 const fragmentTagPrefix = "frag-"
@@ -105,4 +108,129 @@ func liveConnectedStatus(previous, requested Status, now int64) Status {
 		next.Upload, next.Download = previous.Upload, previous.Download
 	}
 	return next
+}
+
+type workerControl struct {
+	Seq            uint64          `json:"seq,omitempty"`
+	Config         json.RawMessage `json:"config"`
+	Group          *OutboundGroup  `json:"group"`
+	Status         Status          `json:"status"`
+	Disconnect     bool            `json:"disconnect"`
+	BlockIPv6      bool            `json:"blockIpv6"`
+	BypassLAN      bool            `json:"bypassLan"`
+	UpdateOutbound bool            `json:"updateOutbound,omitempty"`
+	UpdateRouter   bool            `json:"updateRouter,omitempty"`
+	UpdateDNS      bool            `json:"updateDns,omitempty"`
+	FlushDNS       bool            `json:"flushDns,omitempty"`
+}
+
+func applyWorkerControl(
+	instance *core.Instance,
+	live *liveOutbound,
+	lr *liveRouter,
+	ld *liveDNS,
+	next workerControl,
+) error {
+	doOutbound := next.UpdateOutbound || next.Disconnect || (!next.UpdateRouter && !next.UpdateDNS)
+	doRouter := !next.Disconnect && next.UpdateRouter
+	doDNS := !next.Disconnect && next.UpdateDNS
+
+	document := next.Config
+	if next.Disconnect {
+		// Keep the forwarding stack and its direct flows intact while VPN is off.
+		// DNS still uses the same resolver, now reached directly through this handler.
+		document = json.RawMessage(`{"outbounds":[{"tag":"direct-forward","protocol":"freedom","settings":{"domainStrategy":"UseIP"}}]}`)
+	}
+
+	parsed, err := serial.LoadJSONConfig(bytes.NewReader(document))
+	if err != nil {
+		return err
+	}
+	if doOutbound && !next.Disconnect {
+		if err := rewriteGrpcOutbounds(parsed); err != nil {
+			return err
+		}
+		if err := ensureFragmentOutbounds(instance, parsed); err != nil {
+			return err
+		}
+	}
+
+	// Two-phase transactional reload: construct and start every requested component before
+	// publishing any of them so a failure in router, DNS, or outbound rolls back cleanly with
+	// zero partial mutation of the running worker.
+	var (
+		commitDNS, abortDNS           func()
+		commitRouter, abortRouter     func()
+		commitOutbound, abortOutbound func()
+		committed                     bool
+	)
+	defer func() {
+		if committed {
+			return
+		}
+		if abortOutbound != nil {
+			abortOutbound()
+		}
+		if abortRouter != nil {
+			abortRouter()
+		}
+		if abortDNS != nil {
+			abortDNS()
+		}
+	}()
+
+	if doOutbound {
+		handler, err := prepareLiveOutbound(instance, parsed)
+		if err != nil {
+			return err
+		}
+		if next.Group != nil {
+			handler, err = prepareGroupOutbound(instance, next.Group, handler)
+			if err != nil {
+				return err
+			}
+		}
+		commitOutbound, abortOutbound, err = live.prepareReplace(handler, next.Disconnect)
+		if err != nil {
+			return err
+		}
+	}
+
+	routerCfg, dnsCfg, err := extractRouterAndDNSConfigs(parsed)
+	if err != nil {
+		return err
+	}
+	if doDNS {
+		if ld == nil || dnsCfg == nil {
+			return errors.New("live dns reload unavailable")
+		}
+		commitDNS, abortDNS, err = ld.Prepare(dnsCfg)
+		if err != nil {
+			return err
+		}
+	}
+	if doRouter {
+		if lr == nil || routerCfg == nil {
+			return errors.New("live router reload unavailable")
+		}
+		commitRouter, abortRouter, err = lr.Prepare(routerCfg)
+		if err != nil {
+			return err
+		}
+	}
+
+	// All requested components prepared & started cleanly; publish atomically.
+	committed = true
+	if commitDNS != nil {
+		commitDNS()
+	}
+	if commitRouter != nil {
+		commitRouter()
+	}
+	if commitOutbound != nil {
+		commitOutbound()
+	} else if doRouter {
+		live.resetProxySessions()
+	}
+	return nil
 }

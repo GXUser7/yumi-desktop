@@ -54,6 +54,18 @@ class StringsParityTest {
             assertTrue(s.get(R.string.servers_ping_progress, 12, 601).contains("601"))
             assertTrue(s.get(R.string.servers_filtered_count, 7, 601).contains("7"))
             assertTrue(s.get(R.string.servers_reachable_count, 42).contains("42"))
+
+            // Exercise Subscriptions redesign & switching strings in both languages.
+            assertFalse(s.get(R.string.servers_badge_switching).startsWith("#"))
+            assertFalse(s.get(R.string.subscriptions_subtitle).startsWith("#"))
+            assertFalse(s.get(R.string.subscriptions_refresh_all).startsWith("#"))
+            assertFalse(s.get(R.string.subscriptions_from_phone).startsWith("#"))
+            assertFalse(s.get(R.string.subscriptions_copy_link).startsWith("#"))
+            assertFalse(s.get(R.string.subscriptions_link_copied).startsWith("#"))
+            assertTrue(s.get(R.string.subscriptions_kicker_active, 2, 3, s.plural(R.plurals.servers, 48)).contains("48"))
+            assertTrue(s.get(R.string.subscriptions_refresh_progress, 1, 3).contains("3"))
+            assertTrue(s.get(R.string.subscriptions_delete_confirm_body, "Quattro", s.plural(R.plurals.servers, 12)).contains("Quattro"))
+            assertTrue(s.get(R.string.subscriptions_quota_percent, 75).contains("75%"))
         }
     }
 }

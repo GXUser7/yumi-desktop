@@ -132,7 +132,7 @@ enum class Page(val ru: String, val en: String, val icon: ImageVector) {
                                         when (shown) {
                                             Page.Connect -> ConnectPage(model, onServers = { page = Page.Servers }, onPair = openPairing)
                                             Page.Servers -> ServersPage(model, onOpenSubscriptions = { page = Page.Subscriptions })
-                                            Page.Subscriptions -> SubscriptionsPage(model, onAdd = { add = true }, onPair = openPairing)
+                                            Page.Subscriptions -> SubscriptionsScreen(model, onAdd = { add = true }, onPair = openPairing)
                                             Page.Routing -> RoutingPage(model)
                                             Page.Speed -> SpeedPage(model)
                                             Page.Settings -> SettingsPage(
@@ -211,12 +211,8 @@ enum class Page(val ru: String, val en: String, val icon: ImageVector) {
 @Composable private fun DockButton(label: String, icon: ImageVector, selected: Boolean, modifier: Modifier = Modifier, size: Dp = 56.dp, onClick: () -> Unit) {
     TooltipArea(
         tooltip = { HoverLabel(label) },
-        delayMillis = 350,
-        tooltipPlacement = TooltipPlacement.ComponentRect(
-            anchor = Alignment.CenterEnd,
-            alignment = Alignment.CenterEnd,
-            offset = DpOffset(14.dp, 0.dp),
-        ),
+        delayMillis = DefaultTooltipDelayMillis,
+        tooltipPlacement = tooltipPlacementFor(TooltipPosition.RightCenter, gap = 14.dp),
     ) {
         // The page you are on is a filled circle — the dock is a column of circles, and a square
         // among them read as a different kind of thing rather than as the chosen one.
@@ -290,8 +286,8 @@ enum class Page(val ru: String, val en: String, val icon: ImageVector) {
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.inverseOnSurface)
             }
         },
-        delayMillis = 250,
-        tooltipPlacement = TooltipPlacement.ComponentRect(Alignment.CenterEnd, Alignment.CenterEnd, DpOffset(14.dp, 0.dp)),
+        delayMillis = DefaultTooltipDelayMillis,
+        tooltipPlacement = tooltipPlacementFor(TooltipPosition.RightCenter, gap = 14.dp),
     ) {
         Box(
             Modifier
@@ -867,154 +863,9 @@ private val ReadingWidth = 860.dp
     }
 }
 
-@Composable private fun TransferCard(m: DesktopModel, onPair: () -> Unit) {
-    GlassPanel(Modifier.fillMaxWidth(), shape = TileShape, padding = PaddingValues(20.dp)) {
-        Kicker(m.text("Первый запуск", "First run"))
-        Text(m.text("Уже пользуешься Yumi?", "Already using Yumi?"), style = MaterialTheme.typography.titleLarge)
-        Text(
-            m.text("Передай подписку с телефона по QR-коду.", "Transfer a subscription from your phone using a QR code."),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        AccentButton(m.text("С телефона", "From phone"), icon = Icons.Rounded.QrCodeScanner, onClick = onPair)
-    }
-}
-
 /* ── Servers lives in ServersScreen.kt and ServerFilters.kt ─────────────────────────────────── */
 
-/* ── Subscriptions ────────────────────────────────────────────────────────────────────────── */
-
-@Composable private fun SubscriptionsPage(m: DesktopModel, onAdd: () -> Unit, onPair: () -> Unit) {
-    val profiles by m.profiles.state.collectAsState()
-    val busy by m.busy.collectAsState()
-    var remove by remember { mutableStateOf<Subscription?>(null) }
-    val grid = rememberLazyGridState()
-
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        PageTitle(m.strings.get(R.string.subscriptions_title), m.strings.plural(R.plurals.sources, profiles.subscriptions.size),
-            description = m.text("Обновляй серверы и проверяй остаток трафика по подпискам.", "Refresh servers and check the remaining subscription traffic.")) {
-            PanelIconButton(Icons.Rounded.Refresh, m.strings.get(R.string.action_refresh), Modifier.glass(CircleShape, glassTint()), enabled = !busy) { m.refreshAll() }
-            QuietButton(m.text("С телефона", "From phone"), icon = Icons.Rounded.QrCodeScanner, onClick = onPair)
-            AccentButton(m.strings.get(R.string.action_add), icon = Icons.Rounded.Add, onClick = onAdd)
-        }
-        if (busy) LinearWavyProgressIndicator(Modifier.fillMaxWidth())
-        if (profiles.subscriptions.isEmpty()) EmptyState(
-            Icons.Rounded.Cloud,
-            m.strings.get(R.string.subscriptions_empty),
-            m.text("Перенеси её из Yumi на телефоне или вставь ссылку.", "Transfer it from Yumi on your phone or paste a link."),
-        )
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(440.dp),
-                state = grid,
-                modifier = Modifier.fillMaxSize().padding(end = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                items(profiles.subscriptions, key = { it.id }) { sub -> SubscriptionCard(m, sub, busy) { remove = sub } }
-            }
-            VerticalScrollbar(rememberScrollbarAdapter(grid), Modifier.align(Alignment.CenterEnd).fillMaxHeight())
-        }
-    }
-
-    remove?.let { sub ->
-        AlertDialog(
-            onDismissRequest = { remove = null },
-            shape = DialogShape,
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            title = { Text(m.text("Удалить подписку?", "Delete subscription?"), style = MaterialTheme.typography.headlineSmall) },
-            text = { Text(sub.remoteTitle ?: sub.name, style = MaterialTheme.typography.bodyLarge) },
-            confirmButton = { AccentButton(m.strings.get(R.string.action_delete)) { m.removeSubscription(sub.id); remove = null } },
-            dismissButton = { TextButton(onClick = { remove = null }) { Text(m.strings.get(R.string.action_cancel)) } },
-        )
-    }
-}
-
-@Composable private fun SubscriptionCard(m: DesktopModel, sub: Subscription, busy: Boolean, onRemove: () -> Unit) {
-    val cardAlpha by animateFloatAsState(if (sub.enabled) 1f else 0.62f, colorTween(), label = "sub-alpha")
-    GlassPanel(Modifier.fillMaxWidth().graphicsLayer { alpha = cardAlpha }) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Kicker(
-                    if (sub.enabled) m.strings.get(R.string.subscriptions_enabled)
-                    else m.strings.get(R.string.subscriptions_disabled),
-                )
-                Text(sub.remoteTitle ?: sub.name, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-            Switch(sub.enabled, { m.setSubscriptionEnabled(sub.id, it) })
-            PanelIconButton(Icons.Rounded.Refresh, m.strings.get(R.string.action_refresh), size = 44.dp, enabled = !busy) { m.action { m.refresh(sub) } }
-            PanelIconButton(Icons.Rounded.DeleteOutline, m.strings.get(R.string.action_delete), size = 44.dp, onClick = onRemove)
-        }
-        val info = sub.userInfo
-        val fraction = info?.usedFraction
-        if (fraction != null) {
-            LinearWavyProgressIndicator(
-                progress = { fraction },
-                modifier = Modifier.fillMaxWidth(),
-                color = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f),
-            )
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(
-                    m.strings.get(R.string.subscriptions_used_of, m.strings.bytes(info.usedBytes ?: 0L).toString(), m.strings.bytes(info.totalBytes ?: 0L).toString()),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                val days = daysUntil(info.expiresAtEpochSeconds)
-                if (days != null) Text(
-                    if (days > 0) m.strings.get(R.string.subscriptions_days_left, days) else m.strings.get(R.string.subscriptions_expired),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (days > 0) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.tertiary,
-                )
-            }
-        } else {
-            Text(m.strings.get(R.string.subscriptions_no_quota), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Text(
-            m.strings.get(R.string.subscriptions_updated, m.strings.plural(R.plurals.servers, sub.nodeIds.size), m.strings.relativeTime(sub.lastUpdatedEpochMillis)),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        if (sub.lastError != null) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(Icons.Rounded.CloudOff, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.tertiary)
-            Text(
-                sub.lastError!!.takeIf { it.isNotBlank() }
-                    ?: m.text("Не удалось обновить. Подписка сохранена.", "Refresh failed. Your subscription is saved."),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.tertiary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (sub.hasAnyPortalAction || sub.supportUrl != null) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (sub.hasBillingAction) {
-                    val expired = sub.userInfo?.expiresAtEpochSeconds?.let { it * 1000L <= System.currentTimeMillis() } == true ||
-                        sub.lastError != null
-                    AccentButton(
-                        m.strings.get(if (expired) R.string.subscriptions_action_renew else R.string.subscriptions_action_plans),
-                        icon = Icons.AutoMirrored.Rounded.OpenInNew,
-                    ) { m.openSubscriptionBilling(sub.id) }
-                }
-                if (sub.webPageUrl != null) {
-                    QuietButton(
-                        m.strings.get(R.string.subscriptions_action_account),
-                        icon = Icons.AutoMirrored.Rounded.OpenInNew,
-                    ) { m.openSubscriptionPortal(sub.id) }
-                }
-                if (sub.supportUrl != null) {
-                    QuietButton(
-                        m.strings.get(R.string.subscriptions_action_support),
-                        icon = Icons.AutoMirrored.Rounded.OpenInNew,
-                    ) { m.openSubscriptionSupport(sub.id) }
-                }
-            }
-        }
-    }
-}
+/* ── Subscriptions lives in SubscriptionsScreen.kt ────────────────────────────────────────── */
 
 /* ── Split tunnelling lives in RoutingScreen.kt ───────────────────────────────────────────── */
 

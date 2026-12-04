@@ -1,14 +1,20 @@
 package com.yumi.desktop
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.PopupPositionProvider
 import com.mydrop.vpn.core.model.*
 import com.mydrop.vpn.data.ProfileRepository
 import com.mydrop.vpn.data.SettingsRepository
@@ -416,6 +422,184 @@ class ServersScreenTest {
                 val ping = onNodeWithTag("ping-servers").fetchSemanticsNode().boundsInRoot
                 assertEquals(search.height, ping.height, 0.5f)
                 assertEquals(search.top, ping.top, 0.5f)
+            }
+        } finally {
+            runBlocking { model.close() }
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun selectedMismatchWithConnectedShowsOnlyOneSelectedCardAndUnambiguousStates() {
+        val directory = Files.createTempDirectory("yumi-servers-single-select-").toFile()
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher())
+        val model = DesktopModel(DemoBackend(), directory, scope)
+        model.settings.update { it.copy(deviceId = "single-select", subscriptionAutoUpdate = false, language = AppLanguage.Russian) }
+        val sub = model.profiles.upsertSubscriptionSource("Quattro VPN", "https://example.com/sub", null, emptyMap())
+        val atlanta = sampleNode("🇺🇸 ⚡ ⭐ США, Атланта | Hysteria2", "198.51.100.41", Protocol.HYSTERIA2, subId = sub.id)
+        val denver = sampleNode("🇺🇸 ⚡ ⭐ США, Денвер", "198.51.100.42", Protocol.VLESS, subId = sub.id)
+        val finland = sampleNode("🇫🇮 🎮 ⚡ ⭐ Финляндия", "198.51.100.43", Protocol.VLESS, subId = sub.id)
+        model.profiles.applySubscriptionUpdate(sub.id, listOf(atlanta, denver, finland), null, "Quattro VPN", null)
+        model.profiles.selectNode(atlanta.id)
+        model.status.value = ServiceStatus(state = "connected", nodeId = atlanta.id, connectedAt = 100L, geoReady = true)
+        model.activeNode.value = atlanta
+        model.connectionHealth.value = ConnectionHealth.Reachable
+
+        val selectedIndicators = SemanticsMatcher("selected server indicator") {
+            it.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("server-selected-indicator-") == true
+        }
+        val switchingIndicators = SemanticsMatcher("switching server indicator") {
+            it.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("server-switching-indicator-") == true
+        }
+
+        try {
+            runComposeUiTest {
+                setContent {
+                    CompositionLocalProvider(
+                        LocalAnimationsActive provides false,
+                        LocalBackdropDispatcher provides Dispatchers.Unconfined,
+                    ) {
+                        Box(Modifier.requiredSize(1080.dp, 720.dp)) {
+                            YumiApp(model, Page.Servers)
+                        }
+                    }
+                }
+
+                // Initially Atlanta is both selected and connected.
+                onNodeWithTag("server-card-${atlanta.id}").assertIsSelected()
+                onNodeWithTag("server-card-${finland.id}").assertIsNotSelected()
+                onNodeWithTag("server-selected-indicator-${atlanta.id}", useUnmergedTree = true).assertIsDisplayed()
+                onNodeWithTag("server-connected-badge-${atlanta.id}", useUnmergedTree = true).assertIsDisplayed()
+                onNodeWithTag("server-unselected-indicator-${finland.id}", useUnmergedTree = true).assertIsDisplayed()
+                assertEquals(1, onAllNodes(selectedIndicators, useUnmergedTree = true).fetchSemanticsNodes().size)
+
+                // User selects Finland while Atlanta remains connected (e.g. pending/rejected hot-swap):
+                // ONLY Finland may show the selected checkmark & selected state; Atlanta keeps its
+                // connected pill with an unchecked radio ring and zero duplicate checkmark.
+                runOnIdle {
+                    model.profiles.selectNode(finland.id)
+                }
+                onNodeWithTag("server-card-${finland.id}").assertIsSelected()
+                onNodeWithTag("server-card-${atlanta.id}").assertIsNotSelected()
+                onNodeWithTag("server-card-${denver.id}").assertIsNotSelected()
+                onNodeWithTag("server-selected-indicator-${finland.id}", useUnmergedTree = true).assertIsDisplayed()
+                onNodeWithTag("server-selected-indicator-${atlanta.id}", useUnmergedTree = true).assertDoesNotExist()
+                onNodeWithTag("server-unselected-indicator-${atlanta.id}", useUnmergedTree = true).assertIsDisplayed()
+                onNodeWithTag("server-connected-badge-${atlanta.id}", useUnmergedTree = true).assertIsDisplayed()
+                assertEquals(
+                    1,
+                    onAllNodes(selectedIndicators, useUnmergedTree = true).fetchSemanticsNodes().size,
+                    "Exactly one server card may display the active selected indicator when selectedId != connectedId",
+                )
+
+                // While hot-swap to Finland is actively in flight: Finland shows switching spinner + badge,
+                // Atlanta stays unselected with unchecked ring + connected pill.
+                runOnIdle {
+                    model.switching.value = true
+                }
+                onNodeWithTag("server-card-${finland.id}").assertIsSelected()
+                onNodeWithTag("server-switching-indicator-${finland.id}", useUnmergedTree = true).assertIsDisplayed()
+                onNodeWithTag("server-switching-badge-${finland.id}", useUnmergedTree = true).assertIsDisplayed()
+                onNodeWithTag("server-unselected-indicator-${atlanta.id}", useUnmergedTree = true).assertIsDisplayed()
+                onNodeWithTag("server-selected-indicator-${atlanta.id}", useUnmergedTree = true).assertDoesNotExist()
+                onNodeWithTag("server-connected-badge-${atlanta.id}", useUnmergedTree = true).assertIsDisplayed()
+                assertEquals(0, onAllNodes(selectedIndicators, useUnmergedTree = true).fetchSemanticsNodes().size)
+                assertEquals(1, onAllNodes(switchingIndicators, useUnmergedTree = true).fetchSemanticsNodes().size)
+            }
+        } finally {
+            runBlocking { model.close() }
+            directory.deleteRecursively()
+        }
+    }
+
+    @OptIn(ExperimentalFoundationApi::class)
+    @Test fun tooltipPlacementAndSelectedServerTooltipNeverOverlapAnchor() {
+        val anchorBounds = IntRect(left = 400, top = 120, right = 620, bottom = 156)
+        val windowSize = IntSize(1080, 720)
+        val popupSize = IntSize(220, 32)
+        val providers = linkedMapOf<TooltipPosition, PopupPositionProvider>()
+
+        runComposeUiTest {
+            setContent {
+                for (pos in TooltipPosition.entries) {
+                    providers[pos] = tooltipPlacementFor(pos, gap = 8.dp).positionProvider(Offset.Zero)
+                }
+            }
+            runOnIdle {
+                for ((pos, provider) in providers) {
+                    val topLeft = provider.calculatePosition(anchorBounds, windowSize, LayoutDirection.Ltr, popupSize)
+                    val popupRect = IntRect(
+                        left = topLeft.x,
+                        top = topLeft.y,
+                        right = topLeft.x + popupSize.width,
+                        bottom = topLeft.y + popupSize.height,
+                    )
+                    val overlaps = popupRect.left < anchorBounds.right &&
+                        popupRect.right > anchorBounds.left &&
+                        popupRect.top < anchorBounds.bottom &&
+                        popupRect.bottom > anchorBounds.top
+                    assertFalse(overlaps, "Tooltip placement $pos overlapped anchor: popup=$popupRect anchor=$anchorBounds")
+                    when (pos) {
+                        TooltipPosition.AboveCenter,
+                        TooltipPosition.AboveStartAligned,
+                        TooltipPosition.AboveEndAligned,
+                        -> assertTrue(popupRect.bottom <= anchorBounds.top - 8, "$pos must sit strictly above anchor")
+                        TooltipPosition.BelowCenter,
+                        TooltipPosition.BelowStartAligned,
+                        TooltipPosition.BelowEndAligned,
+                        -> assertTrue(popupRect.top >= anchorBounds.bottom + 8, "$pos must sit strictly below anchor")
+                        TooltipPosition.RightCenter ->
+                            assertTrue(popupRect.left >= anchorBounds.right + 8, "$pos must sit strictly right of anchor")
+                    }
+                    when (pos) {
+                        TooltipPosition.AboveEndAligned, TooltipPosition.BelowEndAligned ->
+                            assertEquals(anchorBounds.right, popupRect.right, "$pos must align flush with anchor right")
+                        TooltipPosition.AboveStartAligned, TooltipPosition.BelowStartAligned ->
+                            assertEquals(anchorBounds.left, popupRect.left, "$pos must align flush with anchor left")
+                        else -> Unit
+                    }
+                }
+            }
+        }
+
+        // End-to-end hover test on SelectedServerJumpPill: verify delay & non-overlapping rendered bounds.
+        val directory = Files.createTempDirectory("yumi-servers-tooltip-hover-").toFile()
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher())
+        val model = DesktopModel(DemoBackend(), directory, scope)
+        model.settings.update { it.copy(deviceId = "tooltip-hover", subscriptionAutoUpdate = false, language = AppLanguage.Russian) }
+        val node = sampleNode("🇺🇸 США, Атланта | Hysteria2", "198.51.100.51", Protocol.HYSTERIA2, subId = null)
+        model.profiles.addNodes(listOf(node))
+        model.profiles.selectNode(node.id)
+        model.status.value = ServiceStatus(state = "connected", nodeId = node.id, connectedAt = 100L, geoReady = true)
+        model.activeNode.value = node
+        try {
+            runComposeUiTest {
+                setContent {
+                    CompositionLocalProvider(
+                        LocalAnimationsActive provides false,
+                        LocalBackdropDispatcher provides Dispatchers.Unconfined,
+                    ) {
+                        Box(Modifier.requiredSize(1080.dp, 720.dp)) {
+                            YumiApp(model, Page.Servers)
+                        }
+                    }
+                }
+                val pillNode = onNodeWithTag("servers-selected-pill").assertIsDisplayed()
+                val pillBounds = pillNode.fetchSemanticsNode().boundsInRoot
+                pillNode.performMouseInput { moveTo(center) }
+                // Brief hover must not flash tooltip before delayMillis (500ms).
+                mainClock.advanceTimeBy(200)
+                onNodeWithTag("servers-selected-tooltip").assertDoesNotExist()
+                // After hover delay, tooltip appears cleanly BELOW the pill with zero overlap.
+                mainClock.advanceTimeBy(450)
+                waitUntil(timeoutMillis = 2_000) {
+                    onAllNodesWithTag("servers-selected-tooltip").fetchSemanticsNodes().isNotEmpty()
+                }
+                val tooltipBounds = onNodeWithTag("servers-selected-tooltip").assertIsDisplayed()
+                    .fetchSemanticsNode().boundsInRoot
+                assertTrue(
+                    tooltipBounds.top >= pillBounds.bottom + 4f,
+                    "Selected-server tooltip must sit strictly below the pill (tooltip=$tooltipBounds, pill=$pillBounds)",
+                )
             }
         } finally {
             runBlocking { model.close() }

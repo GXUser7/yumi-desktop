@@ -7,9 +7,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.TooltipArea
-import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -43,7 +40,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mydrop.vpn.core.model.AppSettings
@@ -258,6 +254,7 @@ internal fun ServersPage(
     val pingProgress by m.pingProgress.collectAsState()
     val pingingNodeIds by m.pingingNodeIds.collectAsState()
     val status by m.collectUiStatus()
+    val switching by m.switching.collectAsState()
     val activeNode by m.activeNode.collectAsState()
     val activeLatency by m.activeLatency.collectAsState()
 
@@ -603,6 +600,7 @@ internal fun ServersPage(
                                                 node = node,
                                                 selected = node.id == profiles.selectedNodeId,
                                                 connected = node.id == connectedNodeId,
+                                                switching = switching,
                                                 latency = profiles.latencies[node.id],
                                                 isPingingNode = node.id in pingingNodeIds,
                                                 source = node.subscriptionId?.let { sources[it] },
@@ -628,6 +626,7 @@ internal fun ServersPage(
                                         node = node,
                                         selected = node.id == profiles.selectedNodeId,
                                         connected = node.id == connectedNodeId,
+                                        switching = switching,
                                         latency = profiles.latencies[node.id],
                                         isPingingNode = node.id in pingingNodeIds,
                                         source = node.subscriptionId?.let { sources[it] },
@@ -844,7 +843,6 @@ private fun ServersHeaderIsland(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SelectedServerJumpPill(
     m: DesktopModel,
@@ -871,19 +869,10 @@ private fun SelectedServerJumpPill(
     )
     val contentColor = if (connected) scheme.onPrimaryContainer else scheme.onSurface
 
-    TooltipArea(
-        tooltip = {
-            Surface(shape = PillShape, color = scheme.inverseSurface, shadowElevation = 6.dp) {
-                Text(
-                    m.strings.get(R.string.servers_jump_selected_tooltip),
-                    Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = scheme.inverseOnSurface,
-                )
-            }
-        },
-        delayMillis = 300,
-        tooltipPlacement = TooltipPlacement.ComponentRect(Alignment.BottomCenter, Alignment.TopCenter, DpOffset(0.dp, 8.dp)),
+    YumiTooltipArea(
+        text = m.strings.get(R.string.servers_jump_selected_tooltip),
+        position = TooltipPosition.BelowEndAligned,
+        tooltipTag = "servers-selected-tooltip",
     ) {
         Row(
             Modifier
@@ -925,7 +914,6 @@ private fun SelectedServerJumpPill(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FastestActionButton(
     m: DesktopModel,
@@ -952,19 +940,10 @@ private fun FastestActionButton(
     )
     val fg = if (enabled) scheme.onPrimaryContainer else scheme.onSurfaceVariant.copy(alpha = 0.45f)
 
-    TooltipArea(
-        tooltip = {
-            Surface(shape = PillShape, color = scheme.inverseSurface, shadowElevation = 6.dp) {
-                Text(
-                    tooltipText,
-                    Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = scheme.inverseOnSurface,
-                )
-            }
-        },
-        delayMillis = 300,
-        tooltipPlacement = TooltipPlacement.ComponentRect(Alignment.BottomCenter, Alignment.TopCenter, DpOffset(0.dp, 8.dp)),
+    YumiTooltipArea(
+        text = tooltipText,
+        position = TooltipPosition.BelowEndAligned,
+        tooltipTag = "servers-fastest-tooltip",
     ) {
         Row(
             Modifier
@@ -989,7 +968,6 @@ private fun FastestActionButton(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CancelPingButton(
     m: DesktopModel,
@@ -1011,19 +989,9 @@ private fun CancelPingButton(
         label = "cancel-ping-fg",
     )
 
-    TooltipArea(
-        tooltip = {
-            Surface(shape = PillShape, color = scheme.inverseSurface, shadowElevation = 6.dp) {
-                Text(
-                    label,
-                    Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = scheme.inverseOnSurface,
-                )
-            }
-        },
-        delayMillis = 250,
-        tooltipPlacement = TooltipPlacement.ComponentRect(Alignment.BottomCenter, Alignment.TopCenter, DpOffset(0.dp, 8.dp)),
+    YumiTooltipArea(
+        text = label,
+        position = TooltipPosition.BelowEndAligned,
     ) {
         Box(
             Modifier
@@ -1308,6 +1276,7 @@ private fun ServerRowItem(
     node: ProxyNode,
     selected: Boolean,
     connected: Boolean,
+    switching: Boolean,
     latency: LatencyResult?,
     isPingingNode: Boolean,
     source: String?,
@@ -1322,6 +1291,7 @@ private fun ServerRowItem(
     val semantic = LocalSemanticColors.current
     val light = isLightTheme()
     val rowShape = RoundedCornerShape(18.dp)
+    val isSwitchingToThis = switching && selected && !connected
 
     val parsed = remember(node) { ServerListHelpers.parseBadges(node) }
     val secondaryLine = remember(parsed.techTags, source) {
@@ -1333,17 +1303,20 @@ private fun ServerRowItem(
 
     val rowBg by animateColorAsState(
         when {
-            connected -> scheme.primaryContainer.copy(alpha = if (light) 0.56f else 0.42f)
+            selected && connected -> scheme.primaryContainer.copy(alpha = if (light) 0.56f else 0.42f)
             selected -> scheme.primary.copy(alpha = if (light) 0.12f else 0.15f)
             hovered -> scheme.onSurface.copy(alpha = if (light) 0.055f else 0.065f)
+            connected -> semantic.connected.copy(alpha = if (light) 0.05f else 0.06f)
             else -> Color.Transparent
         },
         colorTween(),
         label = "server-row-bg",
     )
+    // Only the single selected card wears an active border ring — never duplicate it on a
+    // connected-but-unselected card when selectedId != connectedId (e.g. during switch/retry).
     val activeRing = when {
-        connected -> scheme.primary.copy(alpha = if (light) 0.65f else 0.70f)
-        selected -> scheme.primary.copy(alpha = if (light) 0.45f else 0.48f)
+        selected && connected -> scheme.primary.copy(alpha = if (light) 0.65f else 0.70f)
+        selected -> scheme.primary.copy(alpha = if (light) 0.50f else 0.54f)
         else -> null
     }
     val radioOutlineColor = when {
@@ -1365,22 +1338,31 @@ private fun ServerRowItem(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 12.dp),
     ) {
-        // Left: Unmistakable selection & connected radio indicator
+        // Left: Strictly single-selection radio indicator (switching spinner while hot-swapping).
         Box(
             Modifier
                 .size(22.dp)
+                .testTag(
+                    when {
+                        isSwitchingToThis -> "server-switching-indicator-${node.id}"
+                        selected -> "server-selected-indicator-${node.id}"
+                        else -> "server-unselected-indicator-${node.id}"
+                    },
+                )
                 .clip(CircleShape)
                 .then(
                     when {
-                        connected -> Modifier.background(semantic.connected)
+                        isSwitchingToThis -> Modifier.background(scheme.primaryContainer)
+                        selected && connected -> Modifier.background(semantic.connected)
                         selected -> Modifier.background(scheme.primary)
                         else -> Modifier.border(1.75.dp, radioOutlineColor, CircleShape)
                     },
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            if (selected || connected) {
-                Icon(
+            when {
+                isSwitchingToThis -> LoadingIndicator(Modifier.size(14.dp), color = scheme.primary)
+                selected -> Icon(
                     Icons.Rounded.Check,
                     m.strings.get(if (connected) R.string.servers_badge_connected else R.string.servers_badge_selected),
                     Modifier.size(14.dp),
@@ -1389,7 +1371,7 @@ private fun ServerRowItem(
             }
         }
 
-        // Center: Name + Connected badge on Line 1, Structured Micro-Badges + Meta on Line 2
+        // Center: Name + Connected/Switching badge on Line 1, Structured Micro-Badges + Meta on Line 2
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -1402,18 +1384,45 @@ private fun ServerRowItem(
                     style = MaterialTheme.typography.titleSmall.copy(
                         fontSize = if (compact) 13.5.sp else 14.5.sp,
                         lineHeight = 19.sp,
-                        fontWeight = if (selected || connected) FontWeight.Bold else FontWeight.SemiBold,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
                     ),
                     color = scheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (isSwitchingToThis) {
+                    Row(
+                        Modifier
+                            .testTag("server-switching-badge-${node.id}")
+                            .clip(PillShape)
+                            .background(scheme.primaryContainer.copy(alpha = if (light) 0.85f else 0.65f))
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        StateDot(scheme.primary, 5.dp)
+                        Text(
+                            m.strings.get(R.string.servers_badge_switching),
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = scheme.onPrimaryContainer,
+                            maxLines = 1,
+                        )
+                    }
+                }
                 if (connected) {
                     Row(
                         Modifier
                             .testTag("server-connected-badge-${node.id}")
                             .clip(PillShape)
-                            .background(semantic.connected.copy(alpha = if (light) 0.16f else 0.22f))
+                            .background(
+                                semantic.connected.copy(
+                                    alpha = if (selected) {
+                                        if (light) 0.16f else 0.22f
+                                    } else {
+                                        if (light) 0.11f else 0.15f
+                                    },
+                                ),
+                            )
                             .padding(horizontal = 7.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1628,7 +1637,6 @@ private data class LatencyPillStyle(
     val dot: Color?,
 )
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RowActionCircleButton(
     icon: ImageVector,
@@ -1666,19 +1674,9 @@ private fun RowActionCircleButton(
         label = "node-action-fg",
     )
 
-    TooltipArea(
-        tooltip = {
-            Surface(shape = PillShape, color = scheme.inverseSurface, shadowElevation = 6.dp) {
-                Text(
-                    label,
-                    Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = scheme.inverseOnSurface,
-                )
-            }
-        },
-        delayMillis = 350,
-        tooltipPlacement = TooltipPlacement.ComponentRect(Alignment.TopCenter, Alignment.BottomCenter, DpOffset(0.dp, (-6).dp)),
+    YumiTooltipArea(
+        text = label,
+        position = TooltipPosition.AboveEndAligned,
     ) {
         Box(
             modifier

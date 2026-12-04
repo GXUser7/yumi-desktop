@@ -181,7 +181,7 @@ internal fun SettingsPage(
                                     AppearanceCard(m, settings, desktop, compact)
                                     ProtectionCard(m, settings, desktop, status, compact, onOpenRouting)
                                     BehaviorCard(m, settings, desktop, compact)
-                                    FailoverCard(m, settings, compact) { failoverPickerOpen = true }
+                                    FailoverCard(m, settings, profiles.visibleNodes, compact) { failoverPickerOpen = true }
                                     DiagnosticsCard(m, compact, onOpenLogs, onOpenGratitude)
                                 }
                                 // Right column: Tunnel & DPI, DNS, Latency, GeoDB, Updates
@@ -202,7 +202,7 @@ internal fun SettingsPage(
                             DnsCard(m, settings, profiles, compact)
                             LatencyCard(m, settings, compact)
                             BehaviorCard(m, settings, desktop, compact)
-                            FailoverCard(m, settings, compact) { failoverPickerOpen = true }
+                            FailoverCard(m, settings, profiles.visibleNodes, compact) { failoverPickerOpen = true }
                             GeoDatabasesCard(m, status, compact)
                             DiagnosticsCard(m, compact, onOpenLogs, onOpenGratitude)
                             UpdatePanel(m, desktop, onInstallUpdate)
@@ -792,10 +792,16 @@ private fun BehaviorCard(
 private fun FailoverCard(
     m: DesktopModel,
     settings: AppSettings,
+    visibleNodes: List<ProxyNode>,
     compact: Boolean,
     onOpenFailoverServers: () -> Unit,
 ) {
     val s = m.strings
+    val visibleIds = remember(visibleNodes) {
+        visibleNodes.asSequence().filter { it.settings != ProxySettings.Direct }.mapTo(HashSet()) { it.id }
+    }
+    val visibleSelected = settings.failoverNodeIds.count { it in visibleIds }
+    val hiddenSelected = settings.failoverNodeIds.size - visibleSelected
     SettingsCard(
         title = s.get(R.string.settings_failover_section),
         icon = Icons.Rounded.SwapHoriz,
@@ -819,10 +825,10 @@ private fun FailoverCard(
             SettingsDependentGroup(Modifier.testTag("settings-failover-group")) {
                 SettingsNavigationRow(
                     title = s.get(R.string.settings_failover_servers),
-                    subtitle = if (settings.failoverNodeIds.isEmpty()) {
-                        s.get(R.string.settings_failover_auto_filtered)
-                    } else {
-                        s.get(R.string.settings_failover_manual, settings.failoverNodeIds.size)
+                    subtitle = when {
+                        settings.failoverNodeIds.isEmpty() -> s.get(R.string.settings_failover_auto_filtered)
+                        hiddenSelected > 0 -> s.get(R.string.settings_failover_picker_summary_hidden, visibleSelected, hiddenSelected)
+                        else -> s.get(R.string.settings_failover_manual, visibleSelected)
                     },
                     icon = Icons.Rounded.Dns,
                     badge = if (settings.failoverNodeIds.isNotEmpty()) settings.failoverNodeIds.size.toString() else null,
@@ -878,7 +884,7 @@ private fun TunnelAndDpiCard(
         compact = compact,
         modifier = Modifier.testTag("settings-tls-fragment-panel"),
         trailing = {
-            SettingsTooltip(s.get(R.string.action_refresh)) {
+            SettingsTooltip(s.get(R.string.action_refresh), above = true) {
                 PanelIconButton(
                     icon = Icons.Rounded.Refresh,
                     contentDescription = s.get(R.string.action_refresh),
@@ -1708,9 +1714,12 @@ private fun FailoverServersDialog(
     val s = m.strings
     var draft by remember(selectedIds) { mutableStateOf(selectedIds) }
     var search by remember { mutableStateOf("") }
-    val filtered = remember(nodes, search) {
+    val eligible = remember(nodes) { nodes.filter { it.settings != ProxySettings.Direct } }
+    val visibleIds = remember(eligible) { eligible.mapTo(HashSet()) { it.id } }
+    val visibleSelectedCount = draft.count { it in visibleIds }
+    val hiddenSelectedCount = draft.size - visibleSelectedCount
+    val filtered = remember(eligible, search) {
         val q = search.trim().lowercase()
-        val eligible = nodes.filter { it.settings != ProxySettings.Direct }
         if (q.isEmpty()) eligible else eligible.filter {
             it.name.lowercase().contains(q) || it.server.lowercase().contains(q) || it.protocol.label.lowercase().contains(q)
         }
@@ -1743,8 +1752,16 @@ private fun FailoverServersDialog(
                 Column(Modifier.weight(1f)) {
                     Text(s.get(R.string.settings_failover_servers), style = MaterialTheme.typography.titleLarge)
                     Text(
-                        if (draft.isEmpty()) s.get(R.string.failover_automatic)
-                        else s.get(R.string.settings_failover_manual, draft.size),
+                        when {
+                            draft.isEmpty() -> s.get(R.string.failover_automatic)
+                            hiddenSelectedCount > 0 -> s.get(
+                                R.string.settings_failover_picker_summary_hidden,
+                                visibleSelectedCount,
+                                hiddenSelectedCount,
+                            )
+                            else -> s.get(R.string.settings_failover_manual, visibleSelectedCount)
+                        },
+                        modifier = Modifier.testTag("failover-servers-summary"),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1758,11 +1775,11 @@ private fun FailoverServersDialog(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
-            if (nodes.isNotEmpty()) {
+            if (eligible.isNotEmpty()) {
                 GlassField(
                     value = search,
                     onValueChange = { search = it },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("failover-servers-search"),
                     placeholder = s.get(R.string.settings_failover_picker_search),
                     leading = Icons.Rounded.Search,
                     singleLineHeight = 42.dp,
@@ -1774,12 +1791,40 @@ private fun FailoverServersDialog(
                 )
             }
 
-            if (nodes.isEmpty()) {
+            if (eligible.isEmpty()) {
                 Text(
                     s.get(R.string.failover_no_servers),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            } else if (filtered.isEmpty()) {
+                Column(
+                    Modifier
+                        .heightIn(min = 140.dp)
+                        .fillMaxWidth()
+                        .testTag("failover-servers-empty-search")
+                        .padding(vertical = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
+                ) {
+                    Icon(
+                        Icons.Rounded.SearchOff,
+                        contentDescription = null,
+                        modifier = Modifier.size(26.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        s.get(R.string.servers_empty_filtered),
+                        style = MaterialTheme.typography.titleSmall,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        s.get(R.string.servers_empty_filtered_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             } else {
                 Box(Modifier.weight(1f, fill = false).heightIn(min = 140.dp, max = 340.dp).fillMaxWidth()) {
                     LazyColumn(
@@ -2149,30 +2194,42 @@ internal val SettingsTooltipPlacement = TooltipPlacement.ComponentRect(
 )
 
 @OptIn(ExperimentalFoundationApi::class)
+internal val SettingsTooltipAbovePlacement = TooltipPlacement.ComponentRect(
+    anchor = Alignment.TopCenter,
+    alignment = Alignment.TopCenter,
+    offset = DpOffset(0.dp, (-6).dp),
+)
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SettingsTooltip(
     text: String,
     modifier: Modifier = Modifier,
+    above: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     TooltipArea(
         tooltip = {
+            val light = isLightTheme()
+            val scheme = MaterialTheme.colorScheme
+            val container = if (light) scheme.inverseSurface.copy(alpha = 0.94f) else scheme.surfaceContainerHighest.copy(alpha = 0.94f)
+            val ink = if (light) scheme.inverseOnSurface else scheme.onSurface
             Surface(
-                shape = RoundedCornerShape(Radii.small),
-                color = MaterialTheme.colorScheme.inverseSurface,
+                shape = RoundedCornerShape(8.dp),
+                color = container,
                 shadowElevation = 6.dp,
             ) {
                 Text(
                     text,
-                    Modifier.widthIn(max = 320.dp).padding(horizontal = 12.dp, vertical = 8.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                    Modifier.widthIn(max = 300.dp).padding(horizontal = 10.dp, vertical = 6.dp),
+                    style = MaterialTheme.typography.labelSmall.copy(lineHeight = 15.sp),
+                    color = ink,
                 )
             }
         },
         modifier = modifier,
         delayMillis = 500,
-        tooltipPlacement = SettingsTooltipPlacement,
+        tooltipPlacement = if (above) SettingsTooltipAbovePlacement else SettingsTooltipPlacement,
         content = content,
     )
 }

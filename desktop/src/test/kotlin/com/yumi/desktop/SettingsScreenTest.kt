@@ -14,7 +14,11 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupPositionProvider
 import com.mydrop.vpn.core.model.AppLanguage
+import com.mydrop.vpn.core.model.ProxyNode
+import com.mydrop.vpn.core.model.ProxySettings
 import com.mydrop.vpn.core.model.SettingsMode
+import com.mydrop.vpn.core.model.Subscription
+import com.mydrop.vpn.core.model.identified
 import com.mydrop.vpn.shared.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -131,22 +135,90 @@ class SettingsScreenTest {
         }
     }
 
+    @Test fun failoverPickerShowsEmptySearchAndHiddenDisabledSubscriptionCount() {
+        val dir = Files.createTempDirectory("yumi-settings-failover-picker-test-").toFile()
+        seedDemo(dir)
+        val model = DesktopModel(DemoBackend(), dir)
+        val hiddenSub = Subscription("sub-hidden", "Hidden Sub", "https://example.com/hidden", enabled = false)
+        val hiddenNode = ProxyNode(
+            id = "",
+            name = "Hidden Node",
+            server = "198.51.100.99",
+            port = 443,
+            settings = ProxySettings.Vless("11111111-2222-3333-4444-555555555599"),
+            subscriptionId = hiddenSub.id,
+        ).identified()
+        model.profiles.addSubscription(hiddenSub)
+        model.profiles.addNodes(listOf(hiddenNode))
+        model.settings.update {
+            it.copy(
+                language = AppLanguage.Russian,
+                autoFailover = true,
+                failoverNodeIds = setOf(hiddenNode.id),
+            )
+        }
+        try {
+            runComposeUiTest {
+                setContent {
+                    CompositionLocalProvider(
+                        LocalAnimationsActive provides false,
+                        LocalBackdropDispatcher provides Dispatchers.Unconfined,
+                    ) {
+                        Box(Modifier.requiredSize(1200.dp, 800.dp)) {
+                            YumiApp(model, Page.Settings)
+                        }
+                    }
+                }
+
+                onNodeWithTag("settings-failover-servers-row").performScrollTo().performClick()
+                onNodeWithTag("failover-servers-dialog").assertIsDisplayed()
+
+                val expectedHiddenSummary = model.strings.get(R.string.settings_failover_picker_summary_hidden, 0, 1)
+                onNodeWithTag("failover-servers-summary").assertTextEquals(expectedHiddenSummary)
+
+                // Typing a non-matching query shows the empty-search message instead of a blank box.
+                onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("failover-servers-search")))
+                    .performTextInput("zzzz-no-match")
+                onNodeWithTag("failover-servers-empty-search").assertIsDisplayed()
+                onNodeWithText(model.strings.get(R.string.servers_empty_filtered)).assertIsDisplayed()
+            }
+        } finally {
+            runBlocking { model.close() }
+            dir.deleteRecursively()
+        }
+    }
+
     @OptIn(ExperimentalFoundationApi::class)
     @Test fun settingsTooltipPlacementNeverOverlapsAnchor() {
-        var provider: PopupPositionProvider? = null
+        var belowProvider: PopupPositionProvider? = null
+        var aboveProvider: PopupPositionProvider? = null
         runComposeUiTest {
             setContent {
-                provider = SettingsTooltipPlacement.positionProvider(Offset.Zero)
+                belowProvider = SettingsTooltipPlacement.positionProvider(Offset.Zero)
+                aboveProvider = SettingsTooltipAbovePlacement.positionProvider(Offset.Zero)
             }
-            val pos = checkNotNull(provider).calculatePosition(
-                anchorBounds = IntRect(left = 200, top = 100, right = 360, bottom = 148),
+            val anchor = IntRect(left = 200, top = 100, right = 360, bottom = 148)
+            val popupSize = IntSize(260, 44)
+            val belowPos = checkNotNull(belowProvider).calculatePosition(
+                anchorBounds = anchor,
                 windowSize = IntSize(1200, 800),
                 layoutDirection = LayoutDirection.Ltr,
-                popupContentSize = IntSize(260, 44),
+                popupContentSize = popupSize,
             )
             assertTrue(
-                pos.y >= 148 + 6,
-                "Tooltip top (${pos.y}) must sit strictly below anchor bottom (148) + 6px gap, never overlapping",
+                belowPos.y >= anchor.bottom + 6,
+                "Below tooltip top (${belowPos.y}) must sit strictly below anchor bottom (${anchor.bottom}) + 6px gap",
+            )
+
+            val abovePos = checkNotNull(aboveProvider).calculatePosition(
+                anchorBounds = anchor,
+                windowSize = IntSize(1200, 800),
+                layoutDirection = LayoutDirection.Ltr,
+                popupContentSize = popupSize,
+            )
+            assertTrue(
+                abovePos.y + popupSize.height <= anchor.top - 6,
+                "Above tooltip bottom (${abovePos.y + popupSize.height}) must sit strictly above anchor top (${anchor.top}) - 6px gap",
             )
         }
     }

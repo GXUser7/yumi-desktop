@@ -834,6 +834,7 @@ const val settings_sys_note_error = 858
 const val settings_header_kicker = 859
 const val settings_header_kicker_portable = 860
 const val settings_tls_tooltip = 861
+const val settings_failover_picker_summary_hidden = 862
 }
 object plurals {
 const val servers = 10000

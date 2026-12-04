@@ -7,8 +7,11 @@ import com.mydrop.vpn.shared.R
 import com.yumi.desktop.model.ServiceRequest
 import com.yumi.desktop.model.ServiceStatus
 import com.yumi.desktop.platform.TunnelBackend
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -26,11 +29,25 @@ class AutoSelectAndFailoverTest {
         var connects = mutableListOf<String>()
         var downloadBytes = 0L
         var failNextConnect = false
+        var crashNextHotSwapToState: String? = null
 
         override suspend fun request(request: ServiceRequest): ServiceStatus {
             when (request.command) {
                 "connect" -> {
                     val requestedId = request.nodeId
+                    if (crashNextHotSwapToState != null && state == "connected") {
+                        state = crashNextHotSwapToState!!
+                        crashNextHotSwapToState = null
+                        nodeId = null
+                        return ServiceStatus(
+                            state = state,
+                            nodeId = null,
+                            connectedAt = 0L,
+                            download = 0L,
+                            error = if (state == "failed") "core_crashed" else null,
+                            geoReady = true,
+                        )
+                    }
                     if (failNextConnect && state == "connected") {
                         failNextConnect = false
                         return ServiceStatus(
@@ -103,11 +120,12 @@ class AutoSelectAndFailoverTest {
         test: suspend (DesktopModel, MockBackend) -> Unit,
     ) {
         val dir = Files.createTempDirectory("yumi-auto-failover-test-").toFile()
+        val modelScope = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]))
         try {
-            SettingsRepository(dir, backgroundScope).update {
+            SettingsRepository(dir, modelScope).update {
                 settingsInit(it.copy(deviceId = "test", subscriptionAutoUpdate = false))
             }
-            val profiles = ProfileRepository(dir, backgroundScope)
+            val profiles = ProfileRepository(dir, modelScope)
             subscriptions.forEach { profiles.addSubscription(it) }
             profiles.addNodes(nodes)
             if (latencies.isNotEmpty()) {
@@ -117,7 +135,7 @@ class AutoSelectAndFailoverTest {
             val model = DesktopModel(
                 backend = backend,
                 directory = dir,
-                scope = backgroundScope,
+                scope = modelScope,
                 measureLatency = measureLatency,
                 checkTunnel = checkTunnel,
                 clock = clock,
@@ -131,6 +149,7 @@ class AutoSelectAndFailoverTest {
                 model.close()
             }
         } finally {
+            modelScope.cancel()
             dir.deleteRecursively()
         }
     }
@@ -339,6 +358,160 @@ class AutoSelectAndFailoverTest {
             runCurrent()
 
             assertEquals(listOf(primary.id), backend.connects, "Arriving traffic must veto transient probe failure")
+        }
+    }
+
+    @Test fun failedFailoverHotSwapResetsFailoverSessionWhenTunnelCrashes() = runTest {
+        val primary = makeNode("DE", "Primary", "198.51.100.60", Protocol.VLESS)
+        val backup = makeNode("DE", "Backup", "198.51.100.61", Protocol.VLESS)
+
+        var tunnelAlive = false
+        var primaryRevived = false
+
+        withModel(
+            nodes = listOf(primary, backup),
+            settingsInit = { it.copy(autoFailover = true, returnHome = true) },
+            measureLatency = { node, _ ->
+                when (node.id) {
+                    primary.id -> LatencyResult(node.id, if (primaryRevived) 20 else 0, testScheduler.currentTime, failed = !primaryRevived)
+                    else -> LatencyResult(node.id, 30, testScheduler.currentTime)
+                }
+            },
+            checkTunnel = { tunnelAlive },
+        ) { model, backend ->
+            model.profiles.selectNode(primary.id)
+            model.toggleConnection().join()
+            runCurrent()
+            assertEquals(primary.id, model.status.value.nodeId)
+
+            // Failover hot-swap crashes the tunnel to "failed" (nodeId = null).
+            backend.crashNextHotSwapToState = "failed"
+            advanceTimeBy(FailoverPolicy.SUSPECT_PROBE_INTERVAL_MILLIS + 100)
+            runCurrent()
+            assertEquals("failed", model.status.value.state)
+            assertNull(model.status.value.nodeId)
+
+            // User connects manually to backup while primary is healthy again.
+            // If failoverHomeNode/failoverAutoChosenId leaked from the crashed swap,
+            // returnHome would spuriously switch the user back to primary.
+            tunnelAlive = true
+            primaryRevived = true
+            model.profiles.selectNode(backup.id)
+            model.toggleConnection().join()
+            runCurrent()
+            assertEquals("connected", model.status.value.state)
+            assertEquals(backup.id, model.status.value.nodeId)
+
+            advanceTimeBy(FailoverPolicy.SWITCH_COOLDOWN_MILLIS + 90_000L)
+            runCurrent()
+
+            assertEquals(backup.id, model.status.value.nodeId, "Crashed failover swap must not leak home tracking into next connection")
+            assertEquals(listOf(primary.id, backup.id), backend.connects)
+        }
+    }
+
+    @Test fun autoSelectFastestShowsConnectingDuringSweepAndRestoresDisconnectedWhenFilteredOutOrCancelled() = runTest {
+        val now = 10_000_000L
+        val slow = makeNode("DE", "Slow", "198.51.100.70", Protocol.VLESS)
+        val fast = makeNode("DE", "Fast", "198.51.100.71", Protocol.VLESS)
+
+        val gate = CompletableDeferred<Unit>()
+        val probeStarted = CompletableDeferred<Unit>()
+
+        withModel(
+            nodes = listOf(slow, fast),
+            settingsInit = { it.copy(autoSelectFastest = true) },
+            measureLatency = { node, _ ->
+                probeStarted.complete(Unit)
+                gate.await()
+                LatencyResult(node.id, if (node.id == fast.id) 18 else 140, now)
+            },
+            clock = { now },
+        ) { model, backend ->
+            model.profiles.selectNode(slow.id)
+
+            // Part 1: During the pre-connect sweep, status immediately transitions to "connecting"
+            // preserving geoReady metadata so the UI shows busy state.
+            val connectJob = model.toggleConnection()
+            probeStarted.await()
+            assertEquals("connecting", model.status.value.state)
+            assertTrue(model.status.value.geoReady, "Geo metadata must be preserved while connecting")
+            assertTrue(backend.connects.isEmpty(), "Backend connect must wait until sweep finishes")
+
+            gate.complete(Unit)
+            connectJob.join()
+            runCurrent()
+            assertEquals("connected", model.status.value.state)
+            assertEquals(listOf(fast.id), backend.connects)
+
+            // Disconnect and clear latencies to exercise the null-return recovery path.
+            model.toggleConnection().join()
+            runCurrent()
+            assertEquals("disconnected", model.status.value.state)
+        }
+
+        // Part 2: If filters become empty while sweeping, resolveNodeForConnect returns null
+        // and restores status from "connecting" back to "disconnected" (preserving geoReady).
+        val deVless = makeNode("DE", "Berlin", "198.51.100.72", Protocol.VLESS)
+        val nlTrojan = makeNode("NL", "Amsterdam", "198.51.100.73", Protocol.TROJAN)
+        val gate2 = CompletableDeferred<Unit>()
+        val started2 = CompletableDeferred<Unit>()
+        val secondModel = java.util.concurrent.atomic.AtomicReference<DesktopModel?>(null)
+        withModel(
+            nodes = listOf(deVless, nlTrojan),
+            settingsInit = { it.copy(autoSelectFastest = true) },
+            measureLatency = { node, _ ->
+                started2.complete(Unit)
+                gate2.await()
+                secondModel.get()?.settings?.update {
+                    it.copy(
+                        serverFilterCountries = setOf("DE"),
+                        serverFilterCountryMode = CountryFilterMode.Include,
+                        serverFilterProtocols = setOf(Protocol.TROJAN),
+                    )
+                }
+                LatencyResult(node.id, 25, now)
+            },
+            clock = { now },
+        ) { model, backend ->
+            secondModel.set(model)
+            val connectJob = model.toggleConnection()
+            started2.await()
+            assertEquals("connecting", model.status.value.state)
+            gate2.complete(Unit)
+            connectJob.join()
+            runCurrent()
+
+            assertEquals("disconnected", model.status.value.state)
+            assertNull(model.status.value.nodeId)
+            assertTrue(model.status.value.geoReady)
+            assertTrue(backend.connects.isEmpty())
+        }
+
+        // Part 3: If the connect job is cancelled mid-sweep, status restores to "disconnected".
+        val neverFinishes = CompletableDeferred<Unit>()
+        val started3 = CompletableDeferred<Unit>()
+        withModel(
+            nodes = listOf(slow, fast),
+            settingsInit = { it.copy(autoSelectFastest = true) },
+            measureLatency = { node, _ ->
+                started3.complete(Unit)
+                neverFinishes.await()
+                LatencyResult(node.id, 25, now)
+            },
+            clock = { now },
+        ) { model, backend ->
+            val connectJob = model.toggleConnection()
+            started3.await()
+            assertEquals("connecting", model.status.value.state)
+            connectJob.cancel()
+            connectJob.join()
+            runCurrent()
+
+            assertEquals("disconnected", model.status.value.state)
+            assertNull(model.status.value.nodeId)
+            assertTrue(model.status.value.geoReady)
+            assertTrue(backend.connects.isEmpty())
         }
     }
 

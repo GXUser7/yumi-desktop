@@ -556,27 +556,42 @@ class DesktopModel(
         val fastest = fastestFreshNode(activeCandidates) ?: run {
             val ordered = prioritizeAutoSelectSweepOrder(activeCandidates, activeChosen)
             logs.info(R.string.log_autoselect_measuring, ordered.size)
-            measureCandidateBatch(ordered, budgetMillis = sweepBudgetMillis)
+            val markedConnecting = status.value.state !in listOf("connected", "connecting", "disconnecting")
+            if (markedConnecting) {
+                // Transition to "connecting" before the quick ping sweep so the UI shows busy feedback
+                // immediately and avoids queuing a second connect/disconnect click behind commands.withLock.
+                updateStatus(status.value.copy(state = "connecting", nodeId = activeChosen.id, error = null, detail = null))
+            }
+            var keepConnecting = false
+            try {
+                measureCandidateBatch(ordered, budgetMillis = sweepBudgetMillis)
 
-            val refreshedNodes = profiles.nodes
-            if (refreshedNodes.isEmpty()) {
-                if (!silentWhenEmpty) {
-                    message.value = text("Добавьте подписку и выберите сервер.", "Add a subscription and choose a server.")
+                val refreshedNodes = profiles.nodes
+                if (refreshedNodes.isEmpty()) {
+                    if (!silentWhenEmpty) {
+                        message.value = text("Добавьте подписку и выберите сервер.", "Add a subscription and choose a server.")
+                    }
+                    return null
                 }
-                return null
-            }
-            val refreshedCandidates = ServerFilter.filterNodes(refreshedNodes, settings.value)
-                .filter { it.settings != ProxySettings.Direct }
-            if (refreshedCandidates.isEmpty()) {
-                logs.warn(R.string.log_autoselect_no_filtered)
-                if (!silentWhenEmpty) {
-                    message.value = strings.get(R.string.error_no_filtered_servers)
+                val refreshedCandidates = ServerFilter.filterNodes(refreshedNodes, settings.value)
+                    .filter { it.settings != ProxySettings.Direct }
+                if (refreshedCandidates.isEmpty()) {
+                    logs.warn(R.string.log_autoselect_no_filtered)
+                    if (!silentWhenEmpty) {
+                        message.value = strings.get(R.string.error_no_filtered_servers)
+                    }
+                    return null
                 }
-                return null
+                activeCandidates = refreshedCandidates
+                activeChosen = profiles.selectedNode() ?: refreshedNodes.first()
+                val found = fastestFreshNode(activeCandidates)
+                keepConnecting = true
+                found
+            } finally {
+                if (!keepConnecting && markedConnecting && status.value.state == "connecting") {
+                    updateStatus(status.value.copy(state = "disconnected", nodeId = null, error = null, detail = null))
+                }
             }
-            activeCandidates = refreshedCandidates
-            activeChosen = profiles.selectedNode() ?: refreshedNodes.first()
-            fastestFreshNode(activeCandidates)
         }
 
         val picked = fastest
@@ -766,9 +781,14 @@ class DesktopModel(
                 cancelSpeed()
                 profiles.selectNode(target.id)
                 connectNode(target)
-                // If hot-swap failed and the tunnel stayed on the previous server, restore failover tracking
-                // (while keeping failoverLastSwitchAtMillis stamped for cooldown protection).
-                if (status.value.nodeId != target.id) {
+                val after = status.value
+                if (after.state in listOf("disconnected", "failed", "unavailable")) {
+                    // connectNode called updateStatus(reply) while switching.value was still true,
+                    // which skipped resetFailoverSession(); clear failover tracking now that the tunnel is down.
+                    resetFailoverSession()
+                } else if (after.state == "connected" && after.nodeId != target.id) {
+                    // Hot-swap failed and the tunnel stayed on the previous server: restore failover tracking
+                    // (while keeping failoverLastSwitchAtMillis stamped for cooldown protection).
                     failoverHomeNode = prevHome
                     failoverAutoChosenId = prevAutoChosen
                     if (prevSelectedId != null && profiles.nodes.any { it.id == prevSelectedId }) {

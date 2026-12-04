@@ -134,7 +134,7 @@ enum class Page(val ru: String, val en: String, val icon: ImageVector) {
                                             Page.Servers -> ServersPage(model, onOpenSubscriptions = { page = Page.Subscriptions })
                                             Page.Subscriptions -> SubscriptionsScreen(model, onAdd = { add = true }, onPair = openPairing)
                                             Page.Routing -> RoutingPage(model)
-                                            Page.Speed -> SpeedPage(model)
+                                            Page.Speed -> SpeedtestScreen(model)
                                             Page.Settings -> SettingsPage(
                                                 model,
                                                 onInstallUpdate = onInstallUpdate,
@@ -852,140 +852,7 @@ private val ReadingWidth = 860.dp
 
 /* ── Split tunnelling lives in RoutingScreen.kt ───────────────────────────────────────────── */
 
-/* ── Speed ────────────────────────────────────────────────────────────────────────────────── */
-
-@Composable private fun SpeedPage(m: DesktopModel) {
-    val semantic = LocalSemanticColors.current
-    val speed by m.speed.collectAsState()
-    val status by m.collectUiStatus()
-    val running = speed.running
-    val accent = if (speed.phase == SpeedPhase.Upload) semantic.upload else semantic.download
-
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        PageTitle(
-            m.strings.get(R.string.speed_title),
-            when {
-                speed.phase == SpeedPhase.Failed -> speed.message ?: m.strings.get(R.string.speed_phase_failed)
-                speed.throughTunnel && speed.serverName != null -> m.strings.get(R.string.speed_through_server, speed.serverName!!)
-                speed.throughTunnel -> m.strings.get(R.string.speed_through_tunnel)
-                status.state == "connected" -> m.text("Через VPN", "Through the tunnel")
-                else -> m.text("Напрямую — туннель выключен, это канал самого ПК", "Direct — the tunnel is off, this is your PC's own link")
-            },
-            description = m.text("Измерь скорость загрузки и отдачи, задержку и стабильность канала. При включённом VPN тест проходит через выбранный сервер. Чем ниже задержка и джиттер, тем стабильнее соединение.", "Measure download, upload, latency and stability. With VPN enabled, the test uses your connected server. Lower latency and jitter mean a steadier connection."),
-        )
-        if (speed.hasResult && !running) {
-            SpeedResult(m.strings.get(R.string.connect_rate_download), Icons.Rounded.ArrowDownward, m.strings.megabits(speed.downloadBytesPerSecond), speed.downloadSeries, semantic.download, Modifier.weight(1f))
-            SpeedResult(m.strings.get(R.string.connect_rate_upload), Icons.Rounded.ArrowUpward, m.strings.megabits(speed.uploadBytesPerSecond), speed.uploadSeries, semantic.upload, Modifier.weight(1f))
-        } else {
-            GlassPanel(Modifier.weight(1f).fillMaxWidth()) {
-                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    val side = minOf(maxWidth, maxHeight)
-                    val roomy = side >= 320.dp
-                    SpeedGauge(
-                        bytesPerSecond = speed.liveBytesPerSecond,
-                        accent = accent,
-                        trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f),
-                        modifier = Modifier.size(side),
-                    )
-                    Column(Modifier.offset(y = side * 0.26f).widthIn(max = side * 0.86f), horizontalAlignment = Alignment.CenterHorizontally) {
-                        if (running) {
-                            val reading = m.strings.megabits(speed.liveBytesPerSecond)
-                            Text(reading.value, style = (if (roomy) MaterialTheme.typography.displayLarge else MaterialTheme.typography.headlineLarge).copy(fontFeatureSettings = "tnum"))
-                            Text(reading.unit, style = MaterialTheme.typography.labelLarge, color = accent)
-                            if (roomy) {
-                                Spacer(Modifier.height(10.dp))
-                                Text(m.strings.get(speed.phase.labelRes), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-                            }
-                        } else if (roomy) {
-                            Text(m.text("Замерь канал", "Measure the link"), style = MaterialTheme.typography.headlineSmall)
-                        }
-                    }
-                }
-                if (!running) Text(
-                    if (status.state == "connected") m.text("Тест пройдёт через туннель и покажет, что даёт выбранный сервер.", "The test runs through the tunnel and shows what the chosen server gives you.")
-                    else m.text("Туннель выключен, так что будет измерен канал самого ПК.", "The tunnel is off, so this measures your PC's own link."),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (running) {
-                    SpeedTrace(samples = speed.series, accent = accent, gridColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f), modifier = Modifier.fillMaxWidth().height(88.dp))
-                    LinearWavyProgressIndicator(
-                        progress = { speed.phaseProgress },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = accent,
-                        trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f),
-                    )
-                }
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (speed.latencyMillis > 0) Plate(m.strings.get(R.string.speed_latency_chip, speed.latencyMillis))
-            if (speed.jitterMillis > 0) Plate(m.strings.get(R.string.speed_jitter_chip, speed.jitterMillis))
-            if (speed.phase == SpeedPhase.Failed) Plate(m.strings.get(R.string.speed_interrupted))
-        }
-        val interaction = remember { MutableInteractionSource() }
-        val enabled = status.state !in listOf("connecting", "disconnecting")
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .padding(bottom = 6.dp)
-                .height(84.dp)
-                .pressMorph(interaction, enabled)
-                .then(
-                    if (running) Modifier.glass(RoundedCornerShape(Radii.extraLarge), glassTint()).border(1.5.dp, accent, RoundedCornerShape(Radii.extraLarge))
-                    else Modifier.clip(RoundedCornerShape(Radii.extraExtraLarge)).background(MaterialTheme.colorScheme.primary),
-                )
-                .clickable(interaction, indication = null, enabled = enabled) { if (running) m.cancelSpeed() else m.startSpeed() },
-            contentAlignment = Alignment.Center,
-        ) {
-            val ink = if (running) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onPrimary
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    when {
-                        running -> Icons.Rounded.Stop
-                        speed.hasResult -> Icons.Rounded.Refresh
-                        else -> Icons.Rounded.PlayArrow
-                    },
-                    null,
-                    Modifier.size(26.dp),
-                    tint = ink,
-                )
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    m.strings.get(
-                        when {
-                            running -> R.string.speed_stop
-                            speed.hasResult -> R.string.speed_again
-                            else -> R.string.speed_start
-                        },
-                    ),
-                    style = MaterialTheme.typography.titleLarge,
-                    color = ink,
-                )
-            }
-        }
-    }
-}
-
-@Composable private fun SpeedResult(label: String, icon: ImageVector, value: ValueAndUnit, samples: List<Long>, accent: Color, modifier: Modifier) {
-    GlassPanel(modifier.fillMaxWidth(), padding = PaddingValues(horizontal = 22.dp, vertical = 18.dp), spacing = 10.dp) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(34.dp).clip(MaterialShapes.Cookie9Sided.toShape()).background(accent.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
-                Icon(icon, null, Modifier.size(18.dp), tint = accent)
-            }
-            Spacer(Modifier.width(12.dp))
-            Kicker(label)
-            Spacer(Modifier.weight(1f))
-            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(value.value, style = MaterialTheme.typography.displaySmall.copy(fontFeatureSettings = "tnum"), color = accent)
-                Text(value.unit, style = MaterialTheme.typography.labelMedium, color = accent.copy(alpha = 0.8f), modifier = Modifier.padding(bottom = 6.dp))
-            }
-        }
-        SpeedTrace(samples = samples, accent = accent, gridColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f), live = false, modifier = Modifier.fillMaxWidth().weight(1f))
-    }
-}
+/* ── Speedtest lives in SpeedtestScreen.kt ────────────────────────────────────────────────── */
 
 /* ── Settings ─────────────────────────────────────────────────────────────────────────────── */
 

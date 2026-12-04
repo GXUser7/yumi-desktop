@@ -66,6 +66,17 @@ class StringsParityTest {
             assertTrue(s.get(R.string.subscriptions_refresh_progress, 1, 3).contains("3"))
             assertTrue(s.get(R.string.subscriptions_delete_confirm_body, "Quattro", s.plural(R.plurals.servers, 12)).contains("Quattro"))
             assertTrue(s.get(R.string.subscriptions_quota_percent, 75).contains("75%"))
+
+            // Exercise redesigned Speedtest screen strings in both languages.
+            assertFalse(s.get(R.string.speedtest_title).startsWith("#"))
+            assertFalse(s.get(R.string.speedtest_kicker_vpn).startsWith("#"))
+            assertFalse(s.get(R.string.speedtest_kicker_direct).startsWith("#"))
+            assertFalse(s.get(R.string.speedtest_path_direct).startsWith("#"))
+            assertFalse(s.get(R.string.speedtest_copy_result).startsWith("#"))
+            assertFalse(s.get(R.string.speedtest_error_title).startsWith("#"))
+            assertTrue(s.get(R.string.speedtest_peak_value, "312 Mbps").contains("312"))
+            assertTrue(s.get(R.string.speedtest_context_streams_value, 6).contains("6"))
+            assertTrue(s.get(R.string.speedtest_summary_format, "Direct", "120 Mbps", "80 Mbps", 24, 3).contains("120"))
         }
     }
 }

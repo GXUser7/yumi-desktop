@@ -231,26 +231,50 @@ func (r *liveRouter) ListRule() []frouting.Route {
 	return cur.ListRule()
 }
 
-// Replace compiles a brand-new xrouter.Router off the hot path and swaps it atomically.
-// If compiling the new rule set fails, the previous router remains active untouched.
-func (r *liveRouter) Replace(cfg *xrouter.Config) error {
+// Prepare compiles and starts a brand-new xrouter.Router off the hot path without publishing it.
+// Callers must invoke either commit (to swap atomically and close the old router) or abort (to
+// close the staged candidate without disturbing the active router).
+func (r *liveRouter) Prepare(cfg *xrouter.Config) (commit func(), abort func(), err error) {
 	if cfg == nil {
-		return errors.New("nil router config")
+		return nil, nil, errors.New("nil router config")
 	}
-	r.replaceMu.Lock()
-	defer r.replaceMu.Unlock()
 	next := new(xrouter.Router)
 	if err := next.Init(r.ctx, cfg, r.dns, r.ohm, r.dispatcher); err != nil {
-		return err
+		return nil, nil, err
 	}
 	if err := next.Start(); err != nil {
 		_ = next.Close()
+		return nil, nil, err
+	}
+	var done atomic.Bool
+	commit = func() {
+		if !done.CompareAndSwap(false, true) {
+			return
+		}
+		r.replaceMu.Lock()
+		old := r.current.Swap(next)
+		r.replaceMu.Unlock()
+		if old != nil {
+			_ = old.Close()
+		}
+	}
+	abort = func() {
+		if !done.CompareAndSwap(false, true) {
+			return
+		}
+		_ = next.Close()
+	}
+	return commit, abort, nil
+}
+
+// Replace compiles a brand-new xrouter.Router off the hot path and swaps it atomically.
+// If compiling the new rule set fails, the previous router remains active untouched.
+func (r *liveRouter) Replace(cfg *xrouter.Config) error {
+	commit, _, err := r.Prepare(cfg)
+	if err != nil {
 		return err
 	}
-	old := r.current.Swap(next)
-	if old != nil {
-		_ = old.Close()
-	}
+	commit()
 	return nil
 }
 
@@ -310,25 +334,48 @@ func (d *liveDNS) IsOwnLink(ctx context.Context) bool {
 	return cur.IsOwnLink(ctx)
 }
 
-// Replace constructs a new xdns.DNS instance off the hot path and publishes it atomically.
-func (d *liveDNS) Replace(cfg *xdns.Config) error {
+// Prepare constructs and starts a new xdns.DNS instance off the hot path without publishing it.
+// Callers must invoke either commit or abort.
+func (d *liveDNS) Prepare(cfg *xdns.Config) (commit func(), abort func(), err error) {
 	if cfg == nil {
-		return errors.New("nil dns config")
+		return nil, nil, errors.New("nil dns config")
 	}
-	d.replaceMu.Lock()
-	defer d.replaceMu.Unlock()
 	next, err := xdns.New(d.ctx, cfg)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if err := next.Start(); err != nil {
 		_ = next.Close()
+		return nil, nil, err
+	}
+	var done atomic.Bool
+	commit = func() {
+		if !done.CompareAndSwap(false, true) {
+			return
+		}
+		d.replaceMu.Lock()
+		old := d.current.Swap(next)
+		d.replaceMu.Unlock()
+		if old != nil {
+			_ = old.Close()
+		}
+	}
+	abort = func() {
+		if !done.CompareAndSwap(false, true) {
+			return
+		}
+		_ = next.Close()
+	}
+	return commit, abort, nil
+}
+
+// Replace constructs a new xdns.DNS instance off the hot path and publishes it atomically.
+func (d *liveDNS) Replace(cfg *xdns.Config) error {
+	commit, _, err := d.Prepare(cfg)
+	if err != nil {
 		return err
 	}
-	old := d.current.Swap(next)
-	if old != nil {
-		_ = old.Close()
-	}
+	commit()
 	return nil
 }
 

@@ -155,9 +155,32 @@ func applyWorkerControl(
 		}
 	}
 
-	var handler xoutbound.Handler
+	// Two-phase transactional reload: construct and start every requested component before
+	// publishing any of them so a failure in router, DNS, or outbound rolls back cleanly with
+	// zero partial mutation of the running worker.
+	var (
+		commitDNS, abortDNS           func()
+		commitRouter, abortRouter     func()
+		commitOutbound, abortOutbound func()
+		committed                     bool
+	)
+	defer func() {
+		if committed {
+			return
+		}
+		if abortOutbound != nil {
+			abortOutbound()
+		}
+		if abortRouter != nil {
+			abortRouter()
+		}
+		if abortDNS != nil {
+			abortDNS()
+		}
+	}()
+
 	if doOutbound {
-		handler, err = prepareLiveOutbound(instance, parsed)
+		handler, err := prepareLiveOutbound(instance, parsed)
 		if err != nil {
 			return err
 		}
@@ -167,48 +190,45 @@ func applyWorkerControl(
 				return err
 			}
 		}
+		commitOutbound, abortOutbound, err = live.prepareReplace(handler, next.Disconnect)
+		if err != nil {
+			return err
+		}
 	}
 
 	routerCfg, dnsCfg, err := extractRouterAndDNSConfigs(parsed)
 	if err != nil {
-		if handler != nil {
-			_ = handler.Close()
-		}
 		return err
 	}
-	if doDNS && (ld == nil || dnsCfg == nil) {
-		if handler != nil {
-			_ = handler.Close()
-		}
-		return errors.New("live dns reload unavailable")
-	}
-	if doRouter && (lr == nil || routerCfg == nil) {
-		if handler != nil {
-			_ = handler.Close()
-		}
-		return errors.New("live router reload unavailable")
-	}
-
 	if doDNS {
-		if err := ld.Replace(dnsCfg); err != nil {
-			if handler != nil {
-				_ = handler.Close()
-			}
+		if ld == nil || dnsCfg == nil {
+			return errors.New("live dns reload unavailable")
+		}
+		commitDNS, abortDNS, err = ld.Prepare(dnsCfg)
+		if err != nil {
 			return err
 		}
 	}
 	if doRouter {
-		if err := lr.Replace(routerCfg); err != nil {
-			if handler != nil {
-				_ = handler.Close()
-			}
+		if lr == nil || routerCfg == nil {
+			return errors.New("live router reload unavailable")
+		}
+		commitRouter, abortRouter, err = lr.Prepare(routerCfg)
+		if err != nil {
 			return err
 		}
 	}
-	if doOutbound {
-		if err := live.replace(handler, next.Disconnect); err != nil {
-			return err
-		}
+
+	// All requested components prepared & started cleanly; publish atomically.
+	committed = true
+	if commitDNS != nil {
+		commitDNS()
+	}
+	if commitRouter != nil {
+		commitRouter()
+	}
+	if commitOutbound != nil {
+		commitOutbound()
 	} else if doRouter {
 		live.resetProxySessions()
 	}

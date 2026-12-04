@@ -48,12 +48,14 @@ type supervisor struct {
 	generation             uint64
 	options                *Options
 	lastRequest            *Request
+	dnsHosts               map[string]string
 	geoEnabled             bool
 	geoUpdatedAt           int64
 	outboundName           string
 	swapSeq                uint64
 	ackSeq                 uint64
 	ackNotify              chan struct{}
+	swapAckTimeout         time.Duration
 	routeMonitorInterval   time.Duration
 	resolveDefaultOutbound func(string) (string, error)
 	onRouteRoam            func(Request) error
@@ -119,6 +121,36 @@ func (s *supervisor) broadcastAckLocked() {
 		close(s.ackNotify)
 	}
 	s.ackNotify = make(chan struct{})
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *supervisor) effectiveSwapAckTimeout() time.Duration {
+	if s.swapAckTimeout > 0 {
+		return s.swapAckTimeout
+	}
+	return 2500 * time.Millisecond
 }
 
 func (s *supervisor) nextSwapSeq() uint64 {
@@ -364,6 +396,7 @@ func (s *supervisor) stop() {
 	s.done = nil
 	s.options = nil
 	s.lastRequest = nil
+	s.dnsHosts = nil
 	s.geoUpdatedAt = 0
 	s.ackSeq = 0
 	s.adapterLUID = 0
@@ -506,6 +539,7 @@ func (s *supervisor) connect(r Request) error {
 		prevReq = &cp
 	}
 	prevGeo, prevGeoUpdatedAt, prevOutbound := s.geoEnabled, s.geoUpdatedAt, s.outboundName
+	prevDnsHosts := cloneStringMap(s.dnsHosts)
 	previous, currentInput, workerDone, workerGen := s.status, s.stdin, s.done, s.generation
 	workerRef := firewall.TunRef{LUID: s.adapterLUID, Name: s.adapterName}
 	s.mu.Unlock()
@@ -551,10 +585,15 @@ func (s *supervisor) connect(r Request) error {
 			s.releaseShield()
 		}
 		bootstrapped := r
-		if plan.updateOutbound || plan.updateDNS {
+		ranBootstrap := plan.updateOutbound || plan.updateDNS
+		if ranBootstrap {
 			bootstrapCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 			bootstrapped = bootstrapRequest(bootstrapCtx, r, outbound, s.shieldUp.Load() || hasChild)
 			cancel()
+			if !stringMapsEqual(prevDnsHosts, bootstrapped.dnsHosts) {
+				plan.updateDNS = true
+				plan.flushDNS = true
+			}
 		}
 		initial := switchingStatus(previous, r.NodeID)
 		initial.ServerCountry = r.ServerCountry
@@ -590,8 +629,11 @@ func (s *supervisor) connect(r Request) error {
 		}); err != nil {
 			return errors.New("worker_unavailable")
 		}
-		ackStatus, acked := s.waitForSwapAck(workerGen, seq, workerDone, 2500*time.Millisecond)
-		if acked && ackStatus.Error != "" {
+		ackStatus, acked := s.waitForSwapAck(workerGen, seq, workerDone, s.effectiveSwapAckTimeout())
+		if !acked {
+			return errors.New("hot_swap_timeout")
+		}
+		if ackStatus.Error != "" {
 			return nil
 		}
 		s.mu.Lock()
@@ -600,6 +642,9 @@ func (s *supervisor) connect(r Request) error {
 			s.lastRequest = &reqCopy
 			s.geoEnabled = geo
 			s.geoUpdatedAt = gInfo.UpdatedAt
+			if ranBootstrap {
+				s.dnsHosts = cloneStringMap(bootstrapped.dnsHosts)
+			}
 		}
 		s.mu.Unlock()
 		if r.Options.MatchLocation {
@@ -716,6 +761,7 @@ func (s *supervisor) connect(r Request) error {
 	s.status = initial
 	s.options = reqCopy.Options
 	s.lastRequest = &reqCopy
+	s.dnsHosts = cloneStringMap(bootstrapped.dnsHosts)
 	s.geoEnabled = geo
 	s.geoUpdatedAt = gInfo.UpdatedAt
 	s.outboundName = outbound
@@ -757,6 +803,7 @@ func (s *supervisor) connect(r Request) error {
 			s.done = nil
 			s.options = nil
 			s.lastRequest = nil
+			s.dnsHosts = nil
 			s.adapterLUID = 0
 			s.adapterName = ""
 			if s.status.State != "failed" {
@@ -807,6 +854,7 @@ func (s *supervisor) connectProxy(r Request) error {
 		prevReq = &cp
 	}
 	prevGeo, prevGeoUpdatedAt := s.geoEnabled, s.geoUpdatedAt
+	prevDnsHosts := cloneStringMap(s.dnsHosts)
 	previous, currentInput, workerDone, workerGen := s.status, s.stdin, s.done, s.generation
 	httpPort, socksPort := s.httpPort, s.socksPort
 	proxyAddr, socksAddr := s.proxyAddr, s.socksAddr
@@ -835,10 +883,15 @@ func (s *supervisor) connectProxy(r Request) error {
 
 	if hasChild && !plan.fullRestart {
 		bootstrapped := r
-		if plan.updateOutbound || plan.updateDNS {
+		ranBootstrap := plan.updateOutbound || plan.updateDNS
+		if ranBootstrap {
 			bootstrapCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 			bootstrapped = bootstrapRequest(bootstrapCtx, r, "", false)
 			cancel()
+			if !stringMapsEqual(prevDnsHosts, bootstrapped.dnsHosts) {
+				plan.updateDNS = true
+				plan.flushDNS = true
+			}
 		}
 		initial := switchingStatus(previous, r.NodeID)
 		initial.ServerCountry = r.ServerCountry
@@ -873,8 +926,11 @@ func (s *supervisor) connectProxy(r Request) error {
 		}); err != nil {
 			return errors.New("worker_unavailable")
 		}
-		ackStatus, acked := s.waitForSwapAck(workerGen, seq, workerDone, 2500*time.Millisecond)
-		if acked && ackStatus.Error != "" {
+		ackStatus, acked := s.waitForSwapAck(workerGen, seq, workerDone, s.effectiveSwapAckTimeout())
+		if !acked {
+			return errors.New("hot_swap_timeout")
+		}
+		if ackStatus.Error != "" {
 			return nil
 		}
 		s.mu.Lock()
@@ -883,6 +939,9 @@ func (s *supervisor) connectProxy(r Request) error {
 			s.lastRequest = &reqCopy
 			s.geoEnabled = geo
 			s.geoUpdatedAt = gInfo.UpdatedAt
+			if ranBootstrap {
+				s.dnsHosts = cloneStringMap(bootstrapped.dnsHosts)
+			}
 		}
 		s.mu.Unlock()
 		s.applyProxyMode(proxyAddr, socksAddr, r.Options.BypassLAN)
@@ -995,6 +1054,7 @@ func (s *supervisor) connectProxy(r Request) error {
 	s.status = initial
 	s.options = reqCopy.Options
 	s.lastRequest = &reqCopy
+	s.dnsHosts = cloneStringMap(bootstrapped.dnsHosts)
 	s.geoEnabled = geo
 	s.geoUpdatedAt = gInfo.UpdatedAt
 	s.outboundName = ""
@@ -1043,6 +1103,7 @@ func (s *supervisor) connectProxy(r Request) error {
 			s.done = nil
 			s.options = nil
 			s.lastRequest = nil
+			s.dnsHosts = nil
 			s.httpPort = 0
 			s.socksPort = 0
 			s.proxyAddr = ""

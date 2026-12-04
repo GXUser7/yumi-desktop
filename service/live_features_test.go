@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -603,3 +604,260 @@ func TestGroupOutboundStartsQuicklyWhenFirstMemberResponds(t *testing.T) {
 		t.Fatalf("unexpected group selection after fast start: selected=%d latency=%d", sel, lat)
 	}
 }
+
+func TestApplyWorkerControlTwoPhaseRollbackOnPartialFailure(t *testing.T) {
+	portA := echoPort(t)
+	buildDoc := func(hostIP string, routeDirect bool, includeRouter bool) []byte {
+		doc := obj{
+			"log": obj{"loglevel": "none"},
+			"dns": obj{
+				"hosts":   map[string]string{"rollback.yumi.test": hostIP},
+				"servers": []string{"1.1.1.1"},
+				"tag":     "dns-in",
+			},
+			"outbounds": []obj{
+				{"tag": "proxy-node", "protocol": "freedom"},
+				{"tag": "direct", "protocol": "freedom"},
+			},
+		}
+		if includeRouter {
+			target := "proxy-node"
+			if routeDirect {
+				target = "direct"
+			}
+			doc["routing"] = obj{"rules": []obj{{"type": "field", "port": strconv.Itoa(portA), "outboundTag": target}}}
+		}
+		raw, _ := json.Marshal(doc)
+		return raw
+	}
+
+	cfg, err := serial.LoadJSONConfig(bytes.NewReader(buildDoc("203.0.113.10", false, true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := installLiveFeatures(cfg); err != nil {
+		t.Fatal(err)
+	}
+	instance, err := core.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+	lr, ld := extractLiveFeatures(instance)
+	if lr == nil || ld == nil {
+		t.Fatal("expected liveRouter and liveDNS")
+	}
+	live, err := installLiveOutbound(instance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open an active proxied connection to verify it is NOT interrupted on a failed reload.
+	conn, err := core.Dial(context.Background(), instance, xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(portA)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Request UpdateOutbound + UpdateDNS (new IP 203.0.113.99) + UpdateRouter, but omit routing
+	// config so router phase fails AFTER outbound and DNS have both been prepared & started.
+	err = applyWorkerControl(instance, live, lr, ld, workerControl{
+		Config:         buildDoc("203.0.113.99", true, false),
+		UpdateOutbound: true,
+		UpdateDNS:      true,
+		UpdateRouter:   true,
+	})
+	if err == nil {
+		t.Fatal("expected applyWorkerControl to fail when router config is missing")
+	}
+
+	// DNS must NOT have been mutated to 203.0.113.99.
+	ips, _, err := ld.LookupIP("rollback.yumi.test", fdns.IPOption{IPv4Enable: true})
+	if err != nil || len(ips) == 0 || ips[0].String() != "203.0.113.10" {
+		t.Fatalf("DNS was partially mutated on failed reload: got %v err=%v, want 203.0.113.10", ips, err)
+	}
+	// Router must still route portA to proxy-node.
+	route, err := lr.PickRoute(&testRoutingContext{port: xnet.Port(portA)})
+	if err != nil || route.GetOutboundTag() != "proxy-node" {
+		t.Fatalf("router was partially mutated on failed reload: got %v err=%v", route, err)
+	}
+	// Existing proxied connection must still be alive (outbound was aborted, not committed).
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(conn, "still-alive"); err != nil {
+		t.Fatalf("existing connection broke on rolled-back reload: %v", err)
+	}
+	buf := make([]byte, len("still-alive"))
+	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "still-alive" {
+		t.Fatalf("existing connection echo failed after rolled-back reload: %q err=%v", string(buf), err)
+	}
+}
+
+func TestSupervisorLiveReloadPromotesUpdateDNSOnDNSHostsChangeAndRejectsTimeoutCommit(t *testing.T) {
+	resetBootstrapDNSCache()
+	t.Cleanup(resetBootstrapDNSCache)
+
+	srvAddr, stopDNS := startFakeDNSServer(t, fakeDNSConfig{
+		aRecords: map[string][4]byte{
+			"new.host.test.": {203, 0, 113, 77},
+		},
+	})
+	defer stopDNS()
+	origDNS := bootstrapDNSServers
+	bootstrapDNSServers = []string{srvAddr}
+	defer func() { bootstrapDNSServers = origDNS }()
+
+	for _, proxyModeCase := range []bool{false, true} {
+		modeName := "tun"
+		if proxyModeCase {
+			modeName = "proxy"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			inR, inW := io.Pipe()
+			defer inR.Close()
+			defer inW.Close()
+
+			frames := make(chan map[string]any, 8)
+			go func() {
+				dec := json.NewDecoder(inR)
+				for {
+					var msg map[string]any
+					if err := dec.Decode(&msg); err != nil {
+						return
+					}
+					frames <- msg
+				}
+			}()
+
+			baseReq := fixture()
+			baseReq.NodeID = "srv-ip-1"
+			baseReq.Options.BypassRussia = false
+			baseReq.Options.DNS = "1.1.1.1"
+			baseReq.Options.ResolveServerAddress = boolPtr(true)
+			baseReq.Outbound = obj{
+				"protocol": "vless",
+				"settings": obj{"vnext": []any{obj{"address": "198.51.100.1", "port": float64(443), "users": []any{obj{"id": "11111111-2222-3333-4444-555555555555", "encryption": "none"}}}}},
+			}
+			baseCopy := cloneRequestForConnect(baseReq)
+
+			s := newSupervisor()
+			s.proxyMode = proxyModeCase
+			s.resolveDefaultOutbound = func(string) (string, error) { return "Wi-Fi", nil }
+			s.swapAckTimeout = 80 * time.Millisecond
+			// Construct a non-nil dummy *exec.Cmd to activate the live-reload path without spawning a real child.
+			s.child = dummyLiveCmd()
+			s.stdin = inW
+			s.done = make(chan struct{})
+			s.generation = 1
+			s.outboundName = "Wi-Fi"
+			if proxyModeCase {
+				s.httpPort = 18080
+				s.socksPort = 18081
+				s.proxyAddr = "127.0.0.1:18080"
+				s.socksAddr = "127.0.0.1:18081"
+				s.proxyActive = true
+				s.proxyBypassLAN = baseReq.Options.BypassLAN
+			}
+			s.options = baseCopy.Options
+			s.lastRequest = &baseCopy
+			s.status = Status{Version: 1, State: "connected", NodeID: baseReq.NodeID, ConnectedAt: 100, ProbePort: 19090, ProbeUser: "u", ProbePassword: "p"}
+
+			ackFrame := func(frame map[string]any, nodeID string) {
+				seq := uint64(frame["seq"].(float64))
+				s.recordWorkerStatus(1, Status{Version: 1, State: "connected", NodeID: nodeID, ConnectedAt: 100, ProbePort: 19090, ProbeUser: "u", ProbePassword: "p", AckSeq: seq})
+			}
+
+			// 1. Pure IP server swap (dnsHosts unchanged: nil -> nil) stays on fast outbounds-only path.
+			ipSwap := cloneRequestForConnect(baseReq)
+			ipSwap.NodeID = "srv-ip-2"
+			ipSwap.Outbound = obj{
+				"protocol": "vless",
+				"settings": obj{"vnext": []any{obj{"address": "198.51.100.2", "port": float64(443), "users": []any{obj{"id": "11111111-2222-3333-4444-555555555555", "encryption": "none"}}}}},
+			}
+			errCh := make(chan error, 1)
+			go func() { errCh <- s.connect(ipSwap) }()
+			frame1 := <-frames
+			if frame1["updateOutbound"] != true || frame1["updateDns"] == true {
+				t.Fatalf("pure IP swap unexpectedly triggered DNS update: %+v", frame1)
+			}
+			cfg1 := frame1["config"].(map[string]any)
+			if _, hasDNS := cfg1["dns"]; hasDNS {
+				t.Fatal("pure IP swap must keep minimal outbounds-only config without dns")
+			}
+			ackFrame(frame1, ipSwap.NodeID)
+			if err := <-errCh; err != nil {
+				t.Fatalf("pure IP swap failed: %v", err)
+			}
+
+			// 2. Swap to domain server whose host resolves into dnsHosts promotes updateDns + flushDns.
+			domSwap := cloneRequestForConnect(baseReq)
+			domSwap.NodeID = "srv-dom-3"
+			domSwap.Outbound = obj{
+				"protocol": "vless",
+				"settings": obj{"vnext": []any{obj{"address": "new.host.test", "port": float64(443), "users": []any{obj{"id": "11111111-2222-3333-4444-555555555555", "encryption": "none"}}}}},
+			}
+			go func() { errCh <- s.connect(domSwap) }()
+			frame2 := <-frames
+			if frame2["updateOutbound"] != true || frame2["updateDns"] != true || frame2["flushDns"] != true {
+				t.Fatalf("domain swap changing dnsHosts must promote updateDns+flushDns, got %+v", frame2)
+			}
+			cfg2 := frame2["config"].(map[string]any)
+			dnsHosts2 := cfg2["dns"].(map[string]any)["hosts"].(map[string]any)
+			if dnsHosts2["new.host.test"] != "203.0.113.77" {
+				t.Fatalf("expected updated dns.hosts in live reload config, got %+v", dnsHosts2)
+			}
+			ackFrame(frame2, domSwap.NodeID)
+			if err := <-errCh; err != nil {
+				t.Fatalf("domain swap failed: %v", err)
+			}
+			s.mu.Lock()
+			gotHost := s.dnsHosts["new.host.test"]
+			s.mu.Unlock()
+			if gotHost != "203.0.113.77" {
+				t.Fatalf("supervisor did not record acked dnsHosts: %q", gotHost)
+			}
+
+			// 3. Toggling ResolveServerAddress true -> false clears dnsHosts and promotes updateDns.
+			noResolve := cloneRequestForConnect(domSwap)
+			noResolve.Options.ResolveServerAddress = boolPtr(false)
+			go func() { errCh <- s.connect(noResolve) }()
+			frame3 := <-frames
+			if frame3["updateDns"] != true || frame3["flushDns"] != true {
+				t.Fatalf("disabling ResolveServerAddress must promote updateDns+flushDns, got %+v", frame3)
+			}
+			ackFrame(frame3, noResolve.NodeID)
+			if err := <-errCh; err != nil {
+				t.Fatalf("disabling ResolveServerAddress failed: %v", err)
+			}
+			s.mu.Lock()
+			remainingHosts := len(s.dnsHosts)
+			s.mu.Unlock()
+			if remainingHosts != 0 {
+				t.Fatalf("expected empty supervisor dnsHosts after disabling ResolveServerAddress, got %d", remainingHosts)
+			}
+
+			// 4. Unacknowledged timeout must return hot_swap_timeout and NEVER commit s.options/s.lastRequest!
+			timeoutReq := cloneRequestForConnect(noResolve)
+			timeoutReq.Options.BlockAds = true
+			go func() { errCh <- s.connect(timeoutReq) }()
+			<-frames // consume frame without acking!
+			err := <-errCh
+			if err == nil || err.Error() != "hot_swap_timeout" {
+				t.Fatalf("expected hot_swap_timeout on unacked swap, got %v", err)
+			}
+			s.mu.Lock()
+			committedBlockAds := s.options.BlockAds
+			committedLastBlockAds := s.lastRequest.Options.BlockAds
+			s.mu.Unlock()
+			if committedBlockAds || committedLastBlockAds {
+				t.Fatal("supervisor committed unacknowledged options on waitForSwapAck timeout")
+			}
+		})
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func dummyLiveCmd() *exec.Cmd { return &exec.Cmd{} }

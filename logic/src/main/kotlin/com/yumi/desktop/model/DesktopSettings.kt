@@ -69,6 +69,13 @@ import com.mydrop.vpn.core.net.isNumericAddress
     val outboundAdapter: String = "",
     /** The shapes behind the glass drift. Off holds them still and costs nothing at all. */
     val liveBackdrop: Boolean = true,
+    /**
+     * What the window close button (`×`) does.
+     *
+     * True (default) hides the window into the system tray while keeping the tunnel running;
+     * false exits Yumi Desktop completely (disconnecting any active tunnel cleanly).
+     */
+    val minimizeToTrayOnClose: Boolean = true,
 ) {
     /** Active rule set represented by the top-level fields. */
     fun activeRules(): SplitRuleSet = SplitRuleSet(

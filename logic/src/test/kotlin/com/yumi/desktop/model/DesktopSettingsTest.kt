@@ -212,4 +212,19 @@ class DesktopSettingsTest {
         assertEquals(listOf("t.me"), onlySlot.domains)
         assertNull(normalized.exceptSelectedRules)
     }
+
+    @Test fun minimizeToTrayOnCloseDefaultsTrueForLegacyJsonAndRoundTripsFalse() {
+        val legacy = json.decodeFromString(
+            DesktopSettings.serializer(),
+            """{"splitMode":"ExceptSelected","killSwitch":true}""",
+        )
+        assertTrue(legacy.minimizeToTrayOnClose)
+        assertTrue(DesktopSettings().minimizeToTrayOnClose)
+
+        val quitOnClose = legacy.copy(minimizeToTrayOnClose = false)
+        val encoded = json.encodeToString(DesktopSettings.serializer(), quitOnClose)
+        val decoded = json.decodeFromString(DesktopSettings.serializer(), encoded)
+        assertFalse(decoded.minimizeToTrayOnClose)
+        assertTrue(decoded.killSwitch)
+    }
 }

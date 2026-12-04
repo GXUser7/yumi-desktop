@@ -54,6 +54,18 @@ class StringsParityTest {
             assertTrue(s.get(R.string.servers_ping_progress, 12, 601).contains("601"))
             assertTrue(s.get(R.string.servers_filtered_count, 7, 601).contains("7"))
             assertTrue(s.get(R.string.servers_reachable_count, 42).contains("42"))
+
+            // Exercise redesigned Settings screen strings in both languages (810..861).
+            assertFalse(s.get(R.string.settings_simple_failover).startsWith("#"))
+            assertFalse(s.get(R.string.settings_close_action).startsWith("#"))
+            assertFalse(s.get(R.string.settings_close_action_tray).startsWith("#"))
+            assertFalse(s.get(R.string.settings_close_action_quit).startsWith("#"))
+            assertFalse(s.get(R.string.settings_fastest_filter_tooltip).startsWith("#"))
+            assertFalse(s.get(R.string.settings_failover_filter_tooltip).startsWith("#"))
+            assertFalse(s.get(R.string.error_no_filtered_servers).startsWith("#"))
+            assertFalse(s.get(R.string.log_autoselect_no_filtered).startsWith("#"))
+            assertTrue(s.get(R.string.settings_header_kicker, "1.2.0").contains("1.2.0"))
+            assertTrue(s.get(R.string.settings_header_kicker_portable, "1.2.0").contains("Portable"))
         }
     }
 }

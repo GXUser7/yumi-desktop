@@ -349,4 +349,61 @@ class FailoverGroupTest {
         assertTrue("nothing to come back to", ordinary.isNotEmpty())
         assertTrue("a mobile server leaked in", ordinary.none { it.id in mobileIds })
     }
+
+    @Test
+    fun `automatic failover candidates respect saved country and protocol filters`() {
+        val deVless = ProxyNode(
+            id = "de-vless",
+            name = "${WorldMap.flagOf("DE")} Berlin",
+            server = "de1.example.com",
+            port = 443,
+            settings = ProxySettings.Vless("11111111-2222-3333-4444-555555555555"),
+            subscriptionId = "sub-a",
+        )
+        val deTrojan = ProxyNode(
+            id = "de-trojan",
+            name = "${WorldMap.flagOf("DE")} Frankfurt",
+            server = "de2.example.com",
+            port = 443,
+            settings = ProxySettings.Trojan("pass"),
+            subscriptionId = "sub-a",
+        )
+        val nlVless = ProxyNode(
+            id = "nl-vless",
+            name = "${WorldMap.flagOf("NL")} Amsterdam",
+            server = "nl1.example.com",
+            port = 443,
+            settings = ProxySettings.Vless("11111111-2222-3333-4444-555555555556"),
+            subscriptionId = "sub-a",
+        )
+        val nodes = listOf(deVless, deTrojan, nlVless)
+
+        val excludeNl = AppSettings(
+            serverFilterCountries = setOf("NL"),
+            serverFilterCountryMode = CountryFilterMode.Exclude,
+            serverFilterProtocols = setOf(Protocol.VLESS),
+        )
+        val onlyDeVless = FailoverGroup.candidates(
+            nodes = nodes,
+            selected = deTrojan,
+            latencies = emptyMap(),
+            limit = 8,
+            filterSettings = excludeNl,
+        )
+        assertEquals(listOf("de-vless"), onlyDeVless.map { it.id })
+        assertTrue(FailoverGroup.isAllowedAutomaticTarget(deVless, nodes, excludeNl))
+        assertTrue(!FailoverGroup.isAllowedAutomaticTarget(nlVless, nodes, excludeNl))
+
+        // Explicit manual failoverNodeIds stay under the user's direct control even when filters are set.
+        val manualOverride = FailoverGroup.candidates(
+            nodes = nodes,
+            selected = deVless,
+            latencies = emptyMap(),
+            limit = 8,
+            chosen = setOf("nl-vless"),
+            filterSettings = excludeNl.copy(failoverNodeIds = setOf("nl-vless")),
+        )
+        assertEquals(listOf("nl-vless"), manualOverride.map { it.id })
+        assertTrue(FailoverGroup.isAllowedAutomaticTarget(nlVless, nodes, excludeNl.copy(failoverNodeIds = setOf("nl-vless"))))
+    }
 }

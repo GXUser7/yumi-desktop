@@ -55,7 +55,20 @@ class StringsParityTest {
             assertTrue(s.get(R.string.servers_filtered_count, 7, 601).contains("7"))
             assertTrue(s.get(R.string.servers_reachable_count, 42).contains("42"))
 
-            // Exercise Subscriptions redesign & switching strings in both languages.
+            // Exercise redesigned Settings screen strings in both languages (810..862).
+            assertFalse(s.get(R.string.settings_simple_failover).startsWith("#"))
+            assertFalse(s.get(R.string.settings_close_action).startsWith("#"))
+            assertFalse(s.get(R.string.settings_close_action_tray).startsWith("#"))
+            assertFalse(s.get(R.string.settings_close_action_quit).startsWith("#"))
+            assertFalse(s.get(R.string.settings_fastest_filter_tooltip).startsWith("#"))
+            assertFalse(s.get(R.string.settings_failover_filter_tooltip).startsWith("#"))
+            assertFalse(s.get(R.string.error_no_filtered_servers).startsWith("#"))
+            assertFalse(s.get(R.string.log_autoselect_no_filtered).startsWith("#"))
+            assertTrue(s.get(R.string.settings_header_kicker, "1.2.0").contains("1.2.0"))
+            assertTrue(s.get(R.string.settings_header_kicker_portable, "1.2.0").contains("Portable"))
+            assertTrue(s.get(R.string.settings_failover_picker_summary_hidden, 1, 2).contains("2"))
+
+            // Exercise Subscriptions redesign & switching strings in both languages (900..928).
             assertFalse(s.get(R.string.servers_badge_switching).startsWith("#"))
             assertFalse(s.get(R.string.subscriptions_subtitle).startsWith("#"))
             assertFalse(s.get(R.string.subscriptions_refresh_all).startsWith("#"))
@@ -67,7 +80,7 @@ class StringsParityTest {
             assertTrue(s.get(R.string.subscriptions_delete_confirm_body, "Quattro", s.plural(R.plurals.servers, 12)).contains("Quattro"))
             assertTrue(s.get(R.string.subscriptions_quota_percent, 75).contains("75%"))
 
-            // Exercise redesigned Speedtest screen strings in both languages.
+            // Exercise redesigned Speedtest screen strings in both languages (950..995).
             assertFalse(s.get(R.string.speedtest_title).startsWith("#"))
             assertFalse(s.get(R.string.speedtest_kicker_vpn).startsWith("#"))
             assertFalse(s.get(R.string.speedtest_kicker_direct).startsWith("#"))

@@ -24,15 +24,14 @@ class SettingsRepository(
     )
 
     init {
-        if (!store.value.pingModeUrlTestDefaultApplied || store.value.autoFailover) {
+        if (!store.value.pingModeUrlTestDefaultApplied) {
             store.update { current ->
-                if (current.pingModeUrlTestDefaultApplied && !current.autoFailover) {
+                if (current.pingModeUrlTestDefaultApplied) {
                     current
                 } else {
                     current.copy(
-                        pingMode = if (current.pingModeUrlTestDefaultApplied) current.pingMode else PingMode.UrlTest,
+                        pingMode = PingMode.UrlTest,
                         pingModeUrlTestDefaultApplied = true,
-                        autoFailover = false,
                     )
                 }
             }
@@ -43,8 +42,5 @@ class SettingsRepository(
 
     val value: AppSettings get() = store.value
 
-    fun update(transform: (AppSettings) -> AppSettings) = store.update { current ->
-        // Auto-failover / auto-replace is intentionally excluded from Yumi Desktop.
-        transform(current).copy(autoFailover = false)
-    }
+    fun update(transform: (AppSettings) -> AppSettings) = store.update(transform)
 }

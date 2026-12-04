@@ -47,13 +47,14 @@ class SettingsRepositoryPingMigrationTest {
             val repo = SettingsRepository(dir, scope)
             assertEquals(PingMode.UrlTest, repo.value.pingMode)
             assertTrue(repo.value.pingModeUrlTestDefaultApplied)
-            assertFalse(repo.value.autoFailover)
+            assertTrue(repo.value.autoFailover)
 
             val persisted = awaitPersisted(settingsFile) {
-                it.pingMode == PingMode.UrlTest && it.pingModeUrlTestDefaultApplied
+                it.pingMode == PingMode.UrlTest && it.pingModeUrlTestDefaultApplied && it.autoFailover
             }
             assertEquals(PingMode.UrlTest, persisted.pingMode)
             assertTrue(persisted.pingModeUrlTestDefaultApplied)
+            assertTrue(persisted.autoFailover)
         } finally {
             scope.cancel()
         }
@@ -97,6 +98,10 @@ class SettingsRepositoryPingMigrationTest {
             assertEquals(PingMode.UrlTest, repo.value.pingMode)
             assertTrue(repo.value.pingModeUrlTestDefaultApplied)
             assertFalse(repo.value.autoFailover)
+
+            repo.update { it.copy(autoFailover = true, autoSelectFastest = true) }
+            assertTrue(repo.value.autoFailover)
+            assertTrue(repo.value.autoSelectFastest)
         } finally {
             scope.cancel()
         }

@@ -149,7 +149,21 @@ fun main(args: Array<String>) {
             )
             Separator();Item(strings.text("Выйти","Exit"),onClick=close)
         }
-        Window(onCloseRequest={if(traySupported&&!smoke&&!trayFailed)visible=false else close()},visible=visible,title=if(portable.enabled) "Yumi Desktop · Portable" else "Yumi Desktop",state=windowState,icon=icon) {
+        Window(
+            onCloseRequest = {
+                if (shouldMinimizeToTrayOnClose(
+                        minimizeToTrayOnClose = model.desktop.value.minimizeToTrayOnClose,
+                        traySupported = traySupported,
+                        smoke = smoke,
+                        trayFailed = trayFailed,
+                    )
+                ) visible = false else close()
+            },
+            visible = visible,
+            title = if (portable.enabled) "Yumi Desktop · Portable" else "Yumi Desktop",
+            state = windowState,
+            icon = icon,
+        ) {
             LaunchedEffect(Unit){window.minimumSize=Dimension(680,600);if(smoke){window.isAlwaysOnTop=true;window.toFront()}}
             LaunchedEffect(activation) { if (activation > 0) restoreApplicationWindow(window) }
             // The title bar is drawn by Windows, not by us, so the only way it stops being the one
@@ -262,6 +276,13 @@ fun main(args: Array<String>) {
  */
 @Suppress("DEPRECATION")
 private fun yumiMark(): Painter = useResource("icon/yumi.svg") { loadSvgPainter(it, Density(1f)) }
+
+internal fun shouldMinimizeToTrayOnClose(
+    minimizeToTrayOnClose: Boolean,
+    traySupported: Boolean,
+    smoke: Boolean,
+    trayFailed: Boolean,
+): Boolean = minimizeToTrayOnClose && traySupported && !smoke && !trayFailed
 
 private fun isWritableDirectory(dir: File): Boolean = runCatching {
     if (!dir.exists() && !dir.mkdirs()) return@runCatching false

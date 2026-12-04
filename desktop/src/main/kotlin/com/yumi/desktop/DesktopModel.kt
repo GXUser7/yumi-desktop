@@ -34,6 +34,9 @@ class DesktopModel(
         if (backend is UnixTunnelBackend && DesktopPlatform.serviceExecutable() != null) ({ DesktopPlatform.repairService() }) else null,
     val portable: PortableEnvironment = DesktopPlatform.portableEnvironment(),
     private val settingsApplyDebounceMillis: Long = DEFAULT_SETTINGS_DEBOUNCE_MILLIS,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val sweepBudgetMillis: Long = AUTO_SELECT_SWEEP_BUDGET_MILLIS,
 ) {
     val isPortable get() = portable.enabled
     val canInstallService get() = serviceInstaller != null
@@ -105,6 +108,11 @@ class DesktopModel(
     private val pingRequests = MutableStateFlow(PingRequest())
     private var connectionProbe: Job? = null
     private var tunnelMonitor: Job? = null
+    private var failoverSwitchJob: Job? = null
+    @Volatile private var failoverHomeNode: ProxyNode? = null
+    @Volatile private var failoverAutoChosenId: String? = null
+    @Volatile private var failoverLastSwitchAtMillis: Long? = null
+    private val failoverFailbacks = java.util.concurrent.ConcurrentHashMap<String, Int>()
     @Volatile private var speedJob: Job? = null
     @Volatile private var pairingStartJob: Job? = null
     private val statusJob: Job
@@ -167,11 +175,8 @@ class DesktopModel(
             }
         }
         if (settings.value.deviceId.isBlank()) settings.update {
-            it.copy(deviceId = UUID.randomUUID().toString(), mtu = 1500, routingMode = RoutingMode.Global, autoFailover = false)
+            it.copy(deviceId = UUID.randomUUID().toString(), mtu = 1500, routingMode = RoutingMode.Global)
         }
-        // The window never moves the tunnel between servers on its own, whatever a settings file
-        // carried over from a phone says.
-        if (settings.value.autoFailover) settings.update { it.copy(autoFailover = false) }
         if (portable.enabled && desktop.value.launchAtLogin) desktop.update { it.copy(launchAtLogin = false) }
         if (portable.isReadOnly && backend !is DemoBackend) {
             message.value = when (portable.readOnlyReason) {
@@ -282,7 +287,7 @@ class DesktopModel(
         if (!startupConnectPending || status.value.state == "unavailable") return
         startupConnectPending = false
         if (desktop.value.connectOnLaunch && status.value.state == "disconnected" && profiles.selectedNode() != null) {
-            connectSelected()
+            connectSelected(silentWhenEmpty = true)
         }
     }
 
@@ -368,6 +373,12 @@ class DesktopModel(
             }
             next.probe()?.let { probe ->
                 tunnelMonitor = scope.launch {
+                    var consecutiveFailures = 0
+                    var consecutiveHomeRecoveries = 0
+                    var lastDownloadBytes = status.value.download
+                    var trafficVetoes = 0
+                    var firstProbe = true
+                    var firstProbeFailed = false
                     while (isActive) {
                         val rtt = try {
                             if (checkTunnel === DefaultCheckTunnel) {
@@ -387,12 +398,119 @@ class DesktopModel(
                                 LatencyResult(
                                     nodeId = node.id,
                                     millis = rtt.coerceAtLeast(1),
-                                    measuredAtEpochMillis = System.currentTimeMillis(),
+                                    measuredAtEpochMillis = clock(),
                                     failed = false,
                                 ),
                             )
                         }
-                        delay(CONNECTION_CHECK_MILLIS)
+
+                        val failoverEnabled = settings.value.autoFailover
+                        if (failoverEnabled) {
+                            val arrived = status.value.download
+                            val sinceLastProbe = (arrived - lastDownloadBytes).coerceAtLeast(0L)
+                            lastDownloadBytes = arrived
+                            val alive = rtt != null
+                            val vetoed = !alive &&
+                                sinceLastProbe >= FailoverPolicy.TRAFFIC_VETO_BYTES &&
+                                trafficVetoes < FailoverPolicy.MAX_TRAFFIC_VETOES
+                            if (vetoed) {
+                                trafficVetoes++
+                            } else if (alive) {
+                                trafficVetoes = 0
+                            }
+                            consecutiveFailures = if (alive || vetoed) 0 else consecutiveFailures + 1
+                            if (firstProbe) firstProbeFailed = consecutiveFailures > 0
+                            firstProbe = false
+
+                            val currentNode = activeNode.value
+                                ?: profiles.nodes.firstOrNull { it.id == next.nodeId }
+                            if (currentNode != null) {
+                                if (!alive && !vetoed && consecutiveFailures < FailoverPolicy.FAILURES_BEFORE_SWAP) {
+                                    logs.debug(
+                                        R.string.log_failover_no_traffic,
+                                        currentNode.name,
+                                        consecutiveFailures,
+                                        FailoverPolicy.FAILURES_BEFORE_SWAP,
+                                    )
+                                }
+                                if (failoverAutoChosenId != null && currentNode.id != failoverAutoChosenId) {
+                                    forgetFailoverHome()
+                                }
+                                val currentSettings = settings.value
+                                val home = if (currentSettings.returnHome) {
+                                    failoverHomeNode
+                                        ?.let { saved -> profiles.nodes.firstOrNull { it.id == saved.id } }
+                                        ?.takeIf { it.id != currentNode.id }
+                                        ?.takeIf { FailoverGroup.isAllowedAutomaticTarget(it, profiles.nodes, currentSettings) }
+                                } else null
+                                if (failoverHomeNode != null && home == null) {
+                                    forgetFailoverHome()
+                                }
+                                if (home != null) {
+                                    val revived = try {
+                                        probeSingle(home, currentSettings.pingMode)
+                                    } catch (cancelled: CancellationException) { throw cancelled }
+                                    catch (_: Exception) { LatencyResult(home.id, 0, clock(), failed = true) }
+                                    ensureActive()
+                                    if (profiles.allNodes.any { it.id == revived.nodeId }) profiles.recordLatency(revived)
+                                    consecutiveHomeRecoveries = if (revived.failed) 0 else consecutiveHomeRecoveries + 1
+                                } else {
+                                    consecutiveHomeRecoveries = 0
+                                }
+
+                                val sinceSwitch = failoverLastSwitchAtMillis?.let { monotonicMillis() - it } ?: Long.MAX_VALUE
+                                val decision = FailoverPolicy.decide(
+                                    consecutiveFailures = consecutiveFailures,
+                                    consecutiveHomeRecoveries = consecutiveHomeRecoveries,
+                                    hasHome = home != null,
+                                    failbacksSoFar = home?.id?.let { failoverFailbacks[it] } ?: 0,
+                                    millisSinceLastSwitch = sinceSwitch,
+                                )
+                                when (decision) {
+                                    FailoverPolicy.Decision.Hold -> Unit
+                                    FailoverPolicy.Decision.AbandonHome -> {
+                                        if (home != null) {
+                                            consecutiveHomeRecoveries = 0
+                                            failoverFailbacks[home.id] = FailoverPolicy.MAX_FAILBACKS + 1
+                                            forgetFailoverHome()
+                                            logs.info(R.string.log_failover_home_abandoned, home.name)
+                                        }
+                                    }
+                                    FailoverPolicy.Decision.ReturnHome -> {
+                                        if (home != null) {
+                                            consecutiveHomeRecoveries = 0
+                                            failoverFailbacks[home.id] = (failoverFailbacks[home.id] ?: 0) + 1
+                                            logs.info(R.string.log_failover_home_back, home.name)
+                                            performFailoverSwitch(
+                                                expectedConnection = next,
+                                                target = home,
+                                                rememberHome = null,
+                                                markAsAutoChosen = false,
+                                            )
+                                        }
+                                    }
+                                    FailoverPolicy.Decision.LeaveCurrent -> {
+                                        consecutiveFailures = 0
+                                        if (firstProbeFailed && (failoverFailbacks[currentNode.id] ?: 0) > 0) {
+                                            failoverFailbacks[currentNode.id] = FailoverPolicy.MAX_FAILBACKS + 1
+                                        }
+                                        swapAwayFrom(expectedConnection = next, dead = currentNode)
+                                    }
+                                }
+                            }
+                        } else {
+                            consecutiveFailures = 0
+                            consecutiveHomeRecoveries = 0
+                            trafficVetoes = 0
+                            firstProbe = false
+                        }
+
+                        val waitMillis = if (failoverEnabled && consecutiveFailures > 0) {
+                            FailoverPolicy.SUSPECT_PROBE_INTERVAL_MILLIS
+                        } else {
+                            CONNECTION_CHECK_MILLIS
+                        }
+                        delay(waitMillis)
                     }
                 }
             }
@@ -401,6 +519,9 @@ class DesktopModel(
             tunnelMonitor?.cancel()
             connectionHealth.value = ConnectionHealth.Unchecked
             activeLatency.value = null
+            if (next.state in listOf("disconnected", "failed") && !switching.value) {
+                resetFailoverSession()
+            }
         }
     }
 
@@ -446,15 +567,323 @@ class DesktopModel(
     fun toggleConnection() = action {
         commands.withLock {
             startupConnectPending = false
+            failoverSwitchJob?.cancel()
+            failoverSwitchJob = null
             cancelSpeed()
             if (status.value.state == "unavailable" && canInstallService && !prepareService()) return@withLock
             if (status.value.state in listOf("connected", "connecting")) {
                 cancelPendingSwitchesAndApplies()
+                resetFailoverSession()
                 updateStatus(backend.request(ServiceRequest(command = "disconnect")))
             } else connectSelected()
         }
     }
-    private suspend fun connectSelected() = connectNode(profiles.selectedNode())
+    private suspend fun connectSelected(silentWhenEmpty: Boolean = false) {
+        val node = resolveNodeForConnect(silentWhenEmpty) ?: return
+        connectNode(node)
+    }
+
+    internal suspend fun resolveNodeForConnect(silentWhenEmpty: Boolean = false): ProxyNode? {
+        val nodes = profiles.nodes
+        if (nodes.isEmpty()) {
+            if (!silentWhenEmpty) {
+                message.value = text("Добавьте подписку и выберите сервер.", "Add a subscription and choose a server.")
+            }
+            return null
+        }
+        val currentSettings = settings.value
+        val selected = profiles.selectedNode()
+        if (!currentSettings.autoSelectFastest) {
+            if (selected == null && silentWhenEmpty) return null
+            return selected ?: nodes.first()
+        }
+
+        val chosen = selected ?: nodes.first()
+        val candidates = ServerFilter.filterNodes(nodes, currentSettings)
+            .filter { it.settings != ProxySettings.Direct }
+        if (candidates.isEmpty()) {
+            logs.warn(R.string.log_autoselect_no_filtered)
+            if (!silentWhenEmpty) {
+                message.value = strings.get(R.string.error_no_filtered_servers)
+            }
+            return null
+        }
+
+        if (candidates.size == 1) {
+            val only = candidates.first()
+            if (only.id != chosen.id) {
+                logs.info(R.string.log_autoselect, only.name)
+                profiles.selectNode(only.id)
+            }
+            return only
+        }
+
+        var activeCandidates = candidates
+        var activeChosen = chosen
+        val fastest = fastestFreshNode(activeCandidates) ?: run {
+            val ordered = prioritizeAutoSelectSweepOrder(activeCandidates, activeChosen)
+            logs.info(R.string.log_autoselect_measuring, ordered.size)
+            val markedConnecting = status.value.state !in listOf("connected", "connecting", "disconnecting")
+            if (markedConnecting) {
+                // Transition to "connecting" before the quick ping sweep so the UI shows busy feedback
+                // immediately and avoids queuing a second connect/disconnect click behind commands.withLock.
+                updateStatus(status.value.copy(state = "connecting", nodeId = activeChosen.id, error = null, detail = null))
+            }
+            var keepConnecting = false
+            try {
+                measureCandidateBatch(ordered, budgetMillis = sweepBudgetMillis)
+
+                val refreshedNodes = profiles.nodes
+                if (refreshedNodes.isEmpty()) {
+                    if (!silentWhenEmpty) {
+                        message.value = text("Добавьте подписку и выберите сервер.", "Add a subscription and choose a server.")
+                    }
+                    return null
+                }
+                val refreshedCandidates = ServerFilter.filterNodes(refreshedNodes, settings.value)
+                    .filter { it.settings != ProxySettings.Direct }
+                if (refreshedCandidates.isEmpty()) {
+                    logs.warn(R.string.log_autoselect_no_filtered)
+                    if (!silentWhenEmpty) {
+                        message.value = strings.get(R.string.error_no_filtered_servers)
+                    }
+                    return null
+                }
+                activeCandidates = refreshedCandidates
+                activeChosen = profiles.selectedNode() ?: refreshedNodes.first()
+                val found = fastestFreshNode(activeCandidates)
+                keepConnecting = true
+                found
+            } finally {
+                if (!keepConnecting && markedConnecting && status.value.state == "connecting") {
+                    updateStatus(status.value.copy(state = "disconnected", nodeId = null, error = null, detail = null))
+                }
+            }
+        }
+
+        val picked = fastest
+            ?: if (activeCandidates.any { it.id == activeChosen.id }) activeChosen else activeCandidates.first()
+        if (picked.id != activeChosen.id) {
+            logs.info(R.string.log_autoselect, picked.name)
+            profiles.selectNode(picked.id)
+        }
+        return picked
+    }
+
+    internal fun fastestFreshNode(
+        candidates: List<ProxyNode>,
+        nowMillis: Long = clock(),
+    ): ProxyNode? {
+        if (candidates.isEmpty()) return null
+        val latencies = profiles.state.value.latencies
+        val freshEnough = nowMillis - AUTO_SELECT_FRESH_WINDOW_MILLIS
+        return candidates
+            .mapNotNull { node ->
+                latencies[node.id]
+                    ?.takeIf { !it.failed && it.millis > 0 && it.measuredAtEpochMillis >= freshEnough }
+                    ?.let { node to it.millis }
+            }
+            .minByOrNull { it.second }
+            ?.first
+    }
+
+    internal fun prioritizeAutoSelectSweepOrder(
+        candidates: List<ProxyNode>,
+        chosen: ProxyNode?,
+    ): List<ProxyNode> {
+        if (candidates.size <= 1) return candidates
+        val latencies = profiles.state.value.latencies
+        val chosenId = chosen?.id
+        return candidates.withIndex()
+            .sortedWith(
+                compareBy<IndexedValue<ProxyNode>>(
+                    { item ->
+                        val result = latencies[item.value.id]
+                        when {
+                            item.value.id == chosenId && result?.failed != true -> 0
+                            result != null && !result.failed -> 1
+                            result == null -> 2
+                            else -> 3
+                        }
+                    },
+                    { item ->
+                        val result = latencies[item.value.id]
+                        if (result != null && !result.failed) result.millis else Int.MAX_VALUE
+                    },
+                    { item -> item.index },
+                ),
+            )
+            .map { it.value }
+    }
+
+    private suspend fun measureCandidateBatch(
+        nodes: List<ProxyNode>,
+        budgetMillis: Long,
+    ): Map<String, LatencyResult> {
+        if (nodes.isEmpty()) return emptyMap()
+        val lock = Any()
+        val collected = LinkedHashMap<String, LatencyResult>()
+        val mode = settings.value.pingMode
+        try {
+            withTimeoutOrNull(budgetMillis) {
+                if (measureLatency == null && backend !is DemoBackend) {
+                    latencyTester.measureAll(nodes, mode) { result ->
+                        synchronized(lock) { collected[result.nodeId] = result }
+                    }
+                } else {
+                    coroutineScope {
+                        val remaining = java.util.concurrent.ConcurrentLinkedQueue(nodes)
+                        List(minOf(16, nodes.size)) {
+                            launch {
+                                while (isActive) {
+                                    val node = remaining.poll() ?: break
+                                    val result = try {
+                                        probeSingle(node, mode)
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        LatencyResult(node.id, 0, clock(), failed = true)
+                                    }
+                                    synchronized(lock) { collected[result.nodeId] = result }
+                                }
+                            }
+                        }.joinAll()
+                    }
+                }
+            }
+        } finally {
+            val batch = synchronized(lock) { collected.values.toList() }
+            if (batch.isNotEmpty()) {
+                val currentIds = profiles.allNodes.mapTo(HashSet()) { it.id }
+                val surviving = batch.filter { it.nodeId in currentIds }
+                if (surviving.isNotEmpty()) {
+                    profiles.recordLatencies(surviving)
+                }
+            }
+        }
+        return synchronized(lock) { LinkedHashMap(collected) }
+    }
+
+    private fun forgetFailoverHome() {
+        failoverHomeNode = null
+        failoverAutoChosenId = null
+    }
+
+    private fun resetFailoverSession() {
+        forgetFailoverHome()
+        failoverFailbacks.clear()
+        failoverLastSwitchAtMillis = null
+    }
+
+    private suspend fun swapAwayFrom(expectedConnection: ServiceStatus, dead: ProxyNode) {
+        val currentSettings = settings.value
+        val eligible = FailoverGroup.candidates(
+            nodes = profiles.nodes,
+            selected = dead,
+            latencies = profiles.state.value.latencies,
+            limit = FailoverGroup.SWITCHABLE,
+            chosen = currentSettings.failoverNodeIds,
+            filterSettings = currentSettings,
+        )
+        val candidates = FailoverGroup.sample(eligible)
+        if (candidates.isEmpty()) {
+            logs.warn(R.string.log_failover_nothing_to_swap, dead.name)
+            failoverLastSwitchAtMillis = monotonicMillis()
+            return
+        }
+        logs.warn(R.string.log_failover_probing, dead.name, candidates.size)
+        val budget = maxOf(
+            currentSettings.probeTimeoutMillis.toLong() + 2_000L,
+            FailoverPolicy.CORE_URLTEST_BUDGET_MILLIS,
+        )
+        val fresh = measureCandidateBatch(candidates, budgetMillis = budget)
+        val winner = FailoverChoice.pick(candidates, fresh)
+        if (winner == null) {
+            logs.warn(R.string.log_failover_all_dead, dead.name)
+            failoverLastSwitchAtMillis = monotonicMillis()
+            return
+        }
+        val latencyMs = fresh[winner.id]?.millis ?: 0
+        logs.info(R.string.log_failover_switching, winner.name, latencyMs.toString())
+        val homeToRemember = if (
+            failoverHomeNode == null &&
+            currentSettings.returnHome &&
+            (failoverFailbacks[dead.id] ?: 0) < FailoverPolicy.MAX_FAILBACKS
+        ) dead else failoverHomeNode
+        performFailoverSwitch(
+            expectedConnection = expectedConnection,
+            target = winner,
+            rememberHome = homeToRemember,
+            markAsAutoChosen = true,
+        )
+    }
+
+    private suspend fun performFailoverSwitch(
+        expectedConnection: ServiceStatus,
+        target: ProxyNode,
+        rememberHome: ProxyNode?,
+        markAsAutoChosen: Boolean,
+    ) {
+        val job = scope.launch {
+            commands.withLock {
+                val current = status.value
+                if (!settings.value.autoFailover ||
+                    current.state != "connected" ||
+                    current.nodeId != expectedConnection.nodeId ||
+                    current.connectedAt != expectedConnection.connectedAt
+                ) {
+                    return@withLock
+                }
+                if (profiles.nodes.none { it.id == target.id }) return@withLock
+                val prevHome = failoverHomeNode
+                val prevAutoChosen = failoverAutoChosenId
+                val prevSelectedId = profiles.state.value.selectedNodeId
+                failoverLastSwitchAtMillis = monotonicMillis()
+                if (markAsAutoChosen) {
+                    failoverHomeNode = rememberHome
+                    failoverAutoChosenId = target.id
+                } else {
+                    forgetFailoverHome()
+                }
+                cancelSpeed()
+                profiles.selectNode(target.id)
+                connectNode(target)
+                val after = status.value
+                if (after.state in listOf("disconnected", "failed", "unavailable")) {
+                    // connectNode called updateStatus(reply) while switching.value was still true,
+                    // which skipped resetFailoverSession(); clear failover tracking now that the tunnel is down.
+                    resetFailoverSession()
+                } else if (after.state == "connected" && after.nodeId != target.id) {
+                    // Hot-swap failed and the tunnel stayed on the previous server: restore failover tracking
+                    // (while keeping failoverLastSwitchAtMillis stamped for cooldown protection).
+                    failoverHomeNode = prevHome
+                    failoverAutoChosenId = prevAutoChosen
+                    if (prevSelectedId != null && profiles.nodes.any { it.id == prevSelectedId }) {
+                        profiles.selectNode(prevSelectedId)
+                    }
+                }
+            }
+        }
+        failoverSwitchJob = job
+        try {
+            job.join()
+        } finally {
+            if (failoverSwitchJob === job) failoverSwitchJob = null
+        }
+    }
+
+    private fun pruneStaleFailoverNodes() {
+        val current = settings.value
+        if (current.failoverNodeIds.isEmpty()) return
+        val aliveIds = profiles.allNodes.mapTo(HashSet()) { it.id }
+        val pruned = StaleSelection.prune(current.failoverNodeIds, emptySet(), aliveIds) ?: return
+        settings.update { it.copy(failoverNodeIds = pruned.failover) }
+        if (pruned.failoverEmptied) {
+            logs.warn(R.string.log_failover_pruned_all, pruned.lostFailover)
+        } else if (pruned.lostFailover > 0) {
+            logs.info(R.string.log_failover_pruned, pruned.lostFailover)
+        }
+    }
 
     private suspend fun reconnectActive() {
         val node = activeNode.value
@@ -525,17 +954,25 @@ class DesktopModel(
         } finally { switching.value = false }
     }
     fun selectNode(id: String) = action {
-        val gen = synchronized(settingsLock) {
-            if (profiles.nodes.none { it.id == id }) return@action
+        val target: ProxyNode
+        val gen: Long
+        synchronized(settingsLock) {
+            target = profiles.nodes.firstOrNull { it.id == id } ?: return@action
             profiles.selectNode(id)
-            selectNodeGen.incrementAndGet()
+            gen = selectNodeGen.incrementAndGet()
         }
+        failoverSwitchJob?.cancel()
+        failoverSwitchJob = null
+        forgetFailoverHome()
         if (status.value.state !in listOf("connected", "connecting") && !serviceInstalling.value) return@action
         commands.withLock {
             if (selectNodeGen.get() != gen) return@withLock
             if (status.value.state !in listOf("connected", "connecting")) return@withLock
+            failoverSwitchJob?.cancel()
+            failoverSwitchJob = null
+            forgetFailoverHome()
             cancelSpeed()
-            connectSelected()
+            connectNode(target)
         }
     }
     private fun currentReconnectKey(
@@ -554,10 +991,14 @@ class DesktopModel(
         synchronized(settingsLock) {
             previous = currentReconnectKey()
             settings.update(transform)
+            val updated = settings.value
+            if (!updated.autoFailover || !updated.returnHome) {
+                forgetFailoverHome()
+            }
             changed = previous != currentReconnectKey()
         }
-        // UI/client-only settings (theme, palette, language, ping mode, etc.) and no-op clicks
-        // never acquire the tunnel command lock or trigger a reconnect, even if reconnect=true.
+        // UI/client-only settings (theme, palette, language, ping mode, autoSelect/failover, etc.)
+        // and no-op clicks never acquire the tunnel command lock or trigger a reconnect, even if reconnect=true.
         if (changed) enqueueSettingsApply(previous)
     }
     fun changeDesktop(next: DesktopSettings, reconnect: Boolean = false) = changeDesktop({ next }, reconnect)
@@ -774,6 +1215,7 @@ class DesktopModel(
                         paymentUrl = result.subscription.paymentUrl,
                         supportUrl = result.subscription.supportUrl,
                     )
+                    pruneStaleFailoverNodes()
                 }
                 is SubscriptionUpdate.Failure -> {
                     val errorText = result.message.ifBlank { text("Не удалось обновить подписку", "Subscription refresh failed") }
@@ -978,6 +1420,7 @@ class DesktopModel(
         commands.withLock {
             disconnectIfMatches { it.subscriptionId == id }
             profiles.removeSubscription(id)
+            pruneStaleFailoverNodes()
             if (connection.value.node?.subscriptionId == id) {
                 connection.update { ActiveConnection() }
             }
@@ -1000,6 +1443,7 @@ class DesktopModel(
         commands.withLock {
             disconnectIfMatches { it.id == id }
             profiles.removeNode(id)
+            pruneStaleFailoverNodes()
             if (connection.value.node?.id == id) {
                 connection.update { ActiveConnection() }
             }
@@ -1325,6 +1769,9 @@ class DesktopModel(
         pingingNodeIds.value = emptySet()
         connectionProbe?.cancel()
         tunnelMonitor?.cancel()
+        failoverSwitchJob?.cancel()
+        failoverSwitchJob = null
+        resetFailoverSession()
         try {
             withTimeoutOrNull(5_000) {
                 commands.withLock {
@@ -1353,6 +1800,10 @@ class DesktopModel(
         const val CONNECTION_CHECK_MILLIS = 15_000L
         /** How stale a list has to be for opening the window to be a reason to refresh it. */
         const val STARTUP_FLOOR_MILLIS = 2 * 60_000L
+        /** Freshness window for cached latency when picking the fastest server before connect. */
+        const val AUTO_SELECT_FRESH_WINDOW_MILLIS = 30 * 60_000L
+        /** Time budget for the pre-connect ping sweep when cached latencies are missing or stale. */
+        const val AUTO_SELECT_SWEEP_BUDGET_MILLIS = 6_000L
         val DefaultProbe = TunnelHealthProbe()
         val DefaultCheckTunnel: suspend (ProbeEndpoint) -> Boolean = { DefaultProbe.reachable(it) }
     }

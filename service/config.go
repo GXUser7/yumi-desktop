@@ -160,6 +160,9 @@ type Status struct {
     // reports the wintun LUID; unix reports the interface name the core created.
     TunLUID uint64 `json:"tunLuid,omitempty"`
     TunName string `json:"tunName,omitempty"`
+    // Internal worker->supervisor sequence acknowledgement for synchronous hot-swap/live-reload.
+    // Stripped before answering the app.
+    AckSeq uint64 `json:"ackSeq,omitempty"`
     // Only answered for the "adapters" command; the once-a-second status poll does not carry them.
     Adapters []Adapter `json:"adapters,omitempty"`
     // Portable runtime mode ("tun" or "proxy") and local proxy endpoints when running in proxy mode.

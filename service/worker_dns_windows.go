@@ -67,14 +67,20 @@ func (p *tunnelDNSProtection) enable() error {
 		return err
 	}
 	p.guard = guard
-	p.flush()
+	p.flushCache()
 	return nil
+}
+
+func (p *tunnelDNSProtection) flushCache() {
+	if p.flush != nil {
+		p.flush()
+	}
 }
 
 func (p *tunnelDNSProtection) close() {
 	if p.guard != nil {
 		p.guard.Close()
 		p.guard = nil
-		p.flush()
+		p.flushCache()
 	}
 }

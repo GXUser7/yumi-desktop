@@ -71,7 +71,8 @@ class LatencyTester(
     private val settingsProvider: () -> AppSettings = { AppSettings() },
     private val coreProber: CoreProber? = null,
     private val isTunnelRunning: () -> Boolean = { false },
-    private val resolveNode: (ProxyNode, String) -> ProxyNode = ServerAddressResolver::resolveNode,
+    private val resolveNode: (ProxyNode, String) -> ProxyNode = DEFAULT_RESOLVE_NODE,
+    private val dohBatchBudgetMillis: Long = ServerAddressResolver.DEFAULT_BATCH_BUDGET_MILLIS,
 ) {
     private var resolver: (String) -> InetAddress = InetAddress::getByName
 
@@ -91,7 +92,7 @@ class LatencyTester(
         if (needsCoreProbe(node, mode, settings)) {
             return measureAll(listOf(node), mode).single()
         }
-        val resolved = maybeResolveCancellable(node, settings, effectiveTimeoutMillis().toLong())
+        val resolved = resolveNodesForBatch(listOf(node), settings).single()
         val group = resolved.group
         if (group != null && group.members.isNotEmpty()) return measureGroup(resolved, group, mode)
         return measureOne(resolved, mode)
@@ -287,19 +288,28 @@ class LatencyTester(
                 }
             }
             if (socketItems.isNotEmpty()) {
-                val gate = Semaphore(maxConcurrency)
-                socketItems.forEach { (index, node) ->
-                    launch {
-                        gate.withPermit {
-                            val resolved = maybeResolveCancellable(node, settings, timeout.toLong())
-                            val group = resolved.group
-                            val result = if (group != null && group.members.isNotEmpty()) {
-                                measureGroup(resolved, group, mode)
-                            } else {
-                                measureOne(resolved, mode)
+                launch {
+                    val resolvedSocketNodes = resolveNodesForBatch(
+                        socketItems.map { it.value },
+                        settings,
+                    )
+                    coroutineScope {
+                        val gate = Semaphore(maxConcurrency)
+                        socketItems.forEachIndexed { pos, (index, _) ->
+                            val resolved = resolvedSocketNodes[pos]
+                            launch {
+                                gate.withPermit {
+                                    coroutineContext.ensureActive()
+                                    val group = resolved.group
+                                    val result = if (group != null && group.members.isNotEmpty()) {
+                                        measureGroup(resolved, group, mode)
+                                    } else {
+                                        measureOne(resolved, mode)
+                                    }
+                                    orderedResults.set(index, result)
+                                    onResult(result)
+                                }
                             }
-                            orderedResults.set(index, result)
-                            onResult(result)
                         }
                     }
                 }
@@ -324,9 +334,10 @@ class LatencyTester(
         onResult: (LatencyResult) -> Unit,
     ) {
         val prober = coreProber ?: return
+        coroutineContext.ensureActive()
 
-        val rawMembers = LinkedHashMap<String, ProxyNode>()
-        val memberToPlainTargets = HashMap<String, MutableList<IndexedValue<ProxyNode>>>()
+        val rawMembers = LinkedHashMap<String, ProxyNode>(items.size)
+        val memberToPlainTargets = HashMap<String, MutableList<IndexedValue<ProxyNode>>>(items.size)
         val memberToGroups = HashMap<String, MutableList<GroupTracker>>()
         val trackers = ArrayList<GroupTracker>()
 
@@ -347,32 +358,8 @@ class LatencyTester(
             }
         }
 
-        val resolvedMembers = if (!settings.resolveServerAddress) {
-            rawMembers.values.toList()
-        } else {
-            val rawList = rawMembers.values.toList()
-            val resolvedArray = AtomicReferenceArray<ProxyNode>(rawList.size)
-            rawList.forEachIndexed { idx, member -> resolvedArray.set(idx, member) }
-            // Resolve in parallel with a tight sweep budget so a blocked DoH resolver never stalls
-            // URL-test probing for minutes across large subscriptions; unresolved hosts still fall
-            // back to the Go service's direct/DoH resolver.
-            withTimeoutOrNull(DOH_PRE_RESOLVE_BUDGET_MILLIS) {
-                coroutineScope {
-                    val gate = Semaphore(maxConcurrency.coerceIn(1, 16))
-                    rawList.forEachIndexed { idx, member ->
-                        launch {
-                            gate.withPermit {
-                                resolvedArray.set(
-                                    idx,
-                                    maybeResolveCancellable(member, settings, DOH_PRE_RESOLVE_BUDGET_MILLIS),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-            List(rawList.size) { resolvedArray.get(it) }
-        }
+        val resolvedMembers = resolveNodesForBatch(rawMembers.values.toList(), settings)
+        coroutineContext.ensureActive()
 
         val lock = Any()
         val reportedIndices = HashSet<Int>(items.size)
@@ -382,33 +369,52 @@ class LatencyTester(
             AppSettings.MAX_PROBE_TIMEOUT_MILLIS,
         )
 
-        prober.probe(resolvedMembers, settings, coreTimeout, concurrency) { memberId, millis ->
-            val readyToEmit = ArrayList<LatencyResult>(2)
-            val now = System.currentTimeMillis()
-            synchronized(lock) {
-                memberToPlainTargets[memberId]?.forEach { (index, node) ->
-                    if (reportedIndices.add(index)) {
-                        val ok = millis != null && millis > 0
-                        val lr = LatencyResult(
-                            nodeId = node.id,
-                            millis = if (ok) millis!! else 0,
-                            measuredAtEpochMillis = now,
-                            failed = !ok,
-                        )
-                        orderedResults.set(index, lr)
-                        readyToEmit.add(lr)
+        try {
+            prober.probe(resolvedMembers, settings, coreTimeout, concurrency) { memberId, millis ->
+                val readyToEmit = ArrayList<LatencyResult>(2)
+                val now = System.currentTimeMillis()
+                synchronized(lock) {
+                    memberToPlainTargets[memberId]?.forEach { (index, node) ->
+                        if (reportedIndices.add(index)) {
+                            val ok = millis != null && millis > 0
+                            val lr = LatencyResult(
+                                nodeId = node.id,
+                                millis = if (ok) millis else 0,
+                                measuredAtEpochMillis = now,
+                                failed = !ok,
+                            )
+                            orderedResults.set(index, lr)
+                            readyToEmit.add(lr)
+                        }
+                    }
+                    memberToGroups[memberId]?.forEach { tracker ->
+                        tracker.record(memberId, millis)
+                        if (tracker.isComplete() && reportedIndices.add(tracker.index)) {
+                            val lr = tracker.buildResult(now)
+                            orderedResults.set(tracker.index, lr)
+                            readyToEmit.add(lr)
+                        }
                     }
                 }
-                memberToGroups[memberId]?.forEach { tracker ->
-                    tracker.record(memberId, millis)
-                    if (tracker.isComplete() && reportedIndices.add(tracker.index)) {
-                        val lr = tracker.buildResult(now)
-                        orderedResults.set(tracker.index, lr)
-                        readyToEmit.add(lr)
-                    }
-                }
+                readyToEmit.forEach(onResult)
             }
-            readyToEmit.forEach(onResult)
+        } finally {
+            if (!coroutineContext.isActive && trackers.isNotEmpty()) {
+                val partialGroups = ArrayList<LatencyResult>()
+                val now = System.currentTimeMillis()
+                synchronized(lock) {
+                    for (tracker in trackers) {
+                        if (tracker.hasSuccess() && reportedIndices.add(tracker.index)) {
+                            val lr = tracker.buildResult(now)
+                            if (!lr.failed) {
+                                orderedResults.set(tracker.index, lr)
+                                partialGroups.add(lr)
+                            }
+                        }
+                    }
+                }
+                partialGroups.forEach(onResult)
+            }
         }
 
         if (!coroutineContext.isActive) return
@@ -450,28 +456,32 @@ class LatencyTester(
         }
     }
 
-    private fun maybeResolve(node: ProxyNode, settings: AppSettings): ProxyNode =
-        if (settings.resolveServerAddress) {
-            resolveNode(node, settings.resolveDohUrl)
-        } else {
-            node
-        }
-
-    private suspend fun maybeResolveCancellable(
-        node: ProxyNode,
+    private suspend fun resolveNodesForBatch(
+        nodes: List<ProxyNode>,
         settings: AppSettings,
-        timeoutMillis: Long,
-    ): ProxyNode {
-        if (!settings.resolveServerAddress) return node
-        return withTimeoutOrNull(timeoutMillis.coerceAtLeast(1L)) {
-            suspendCancellableCoroutine { continuation ->
-                probeExecutor.execute {
-                    if (!continuation.isActive) return@execute
-                    val resolved = runCatching { maybeResolve(node, settings) }.getOrDefault(node)
-                    if (continuation.isActive) continuation.resume(resolved)
-                }
-            }
-        } ?: node
+    ): List<ProxyNode> {
+        if (!settings.resolveServerAddress || nodes.isEmpty()) return nodes
+        coroutineContext.ensureActive()
+        if (resolveNode === DEFAULT_RESOLVE_NODE) {
+            return ServerAddressResolver.resolveNodes(
+                nodes = nodes,
+                dohUrl = settings.resolveDohUrl,
+                maxConcurrency = DOH_RESOLVE_CONCURRENCY,
+                budgetMillis = dohBatchBudgetMillis,
+            )
+        }
+        val out = AtomicReferenceArray<ProxyNode>(nodes.size)
+        ServerAddressResolver.runCancellablePool(
+            count = nodes.size,
+            maxConcurrency = DOH_RESOLVE_CONCURRENCY,
+            budgetMillis = dohBatchBudgetMillis,
+        ) { index ->
+            val resolved = runCatching { resolveNode(nodes[index], settings.resolveDohUrl) }
+                .getOrDefault(nodes[index])
+            out.set(index, resolved)
+        }
+        coroutineContext.ensureActive()
+        return List(nodes.size) { index -> out.get(index) ?: nodes[index] }
     }
 
     private fun effectiveTimeoutMillis(): Int = timeoutProvider().coerceAtLeast(1)
@@ -489,6 +499,8 @@ class LatencyTester(
         }
 
         fun isComplete(): Boolean = memberDelays.size >= expectedMemberIds.size
+
+        fun hasSuccess(): Boolean = memberDelays.values.any { it != null && it > 0 }
 
         fun buildResult(now: Long): LatencyResult {
             val delays = HashMap<Int, Int>(group.members.size)
@@ -508,14 +520,19 @@ class LatencyTester(
         }
     }
 
-    private companion object {
+    internal companion object {
         const val MEDIAN_SAMPLES = 3
         const val QUIC_DATAGRAM_SIZE = 1200
         const val QUIC_MAX_ATTEMPTS = 2
         const val QUIC_RETRY_GAP_MILLIS = 600
-        const val CORE_CONCURRENCY_IDLE = 12
-        const val CORE_CONCURRENCY_CONNECTED = 8
-        const val DOH_PRE_RESOLVE_BUDGET_MILLIS = 6_000L
+        // Coordinated with service/probe.go (cap 64): quadruples idle URL-test sweep throughput.
+        const val CORE_CONCURRENCY_IDLE = 48
+        const val CORE_CONCURRENCY_CONNECTED = 24
+        const val DOH_RESOLVE_CONCURRENCY = ServerAddressResolver.DEFAULT_BATCH_CONCURRENCY
+
+        private val DEFAULT_RESOLVE_NODE: (ProxyNode, String) -> ProxyNode = { node, dohUrl ->
+            ServerAddressResolver.resolveNode(node, dohUrl)
+        }
     }
 }
 

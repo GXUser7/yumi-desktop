@@ -1,13 +1,22 @@
 package com.mydrop.vpn.data
 
+import com.mydrop.vpn.core.model.AppSettings
+import com.mydrop.vpn.core.model.FragmentMode
 import com.mydrop.vpn.core.model.NodeGroup
 import com.mydrop.vpn.core.model.ProxyNode
 import com.mydrop.vpn.core.model.ProxySettings
 import com.mydrop.vpn.core.model.TlsOptions
 import com.mydrop.vpn.core.model.TransportOptions
+import com.mydrop.vpn.core.xray.XrayConfigFactory
+import com.yumi.desktop.model.ConnectRequestFactory
+import com.yumi.desktop.model.DesktopSettings
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -139,6 +148,91 @@ class ServerAddressResolverTest {
             "198.51.100.5",
             ServerAddressResolver.resolveNode(numericNode, ServerAddressResolver.DEFAULT_DOH, lookup).server,
         )
+    }
+
+    @Test
+    fun `resolveNodes deduplicates shared domains and resolves unique hosts in parallel`() = runBlocking {
+        val lookupCount = ConcurrentHashMap<String, AtomicInteger>()
+        val lookup: (String, String) -> String? = { host, _ ->
+            lookupCount.computeIfAbsent(host) { AtomicInteger(0) }.incrementAndGet()
+            Thread.sleep(100)
+            when (host) {
+                "a.example.com" -> "203.0.113.1"
+                "b.example.com" -> "203.0.113.2"
+                "c.example.com" -> "203.0.113.3"
+                "d.example.com" -> "203.0.113.4"
+                else -> null
+            }
+        }
+        val hosts = listOf("a.example.com", "b.example.com", "c.example.com", "d.example.com")
+        val nodes = List(40) { i ->
+            ProxyNode(
+                id = "n-$i",
+                name = "N$i",
+                server = hosts[i % hosts.size],
+                port = 443,
+                settings = ProxySettings.Vless(uuid = "11111111-2222-3333-4444-555555555555"),
+                tls = TlsOptions(enabled = true, serverName = null),
+            )
+        }
+        val started = System.nanoTime()
+        val resolved = ServerAddressResolver.resolveNodes(nodes, ServerAddressResolver.DEFAULT_DOH, lookup = lookup)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+        assertEquals(40, resolved.size)
+        assertEquals("203.0.113.1", resolved[0].server)
+        assertEquals("a.example.com", resolved[0].tls?.serverName)
+        assertEquals("203.0.113.4", resolved[3].server)
+        for (h in hosts) {
+            assertEquals("host $h must be resolved exactly once across 40 nodes", 1, lookupCount[h]?.get())
+        }
+        assertTrue("expected parallel resolution (<350ms), took ${elapsedMs}ms", elapsedMs < 350L)
+    }
+
+    @Test
+    fun `isValidDnsHost rejects malformed domains while compact probe config and reconnect key behave cleanly`() {
+        assertTrue(ServerAddressResolver.isValidDnsHost("vpn.example.com"))
+        assertTrue(ServerAddressResolver.isValidDnsHost("a-1.sub.example.org"))
+        assertFalse(ServerAddressResolver.isValidDnsHost(""))
+        assertFalse(ServerAddressResolver.isValidDnsHost("bad host.com"))
+        assertFalse(ServerAddressResolver.isValidDnsHost("bad\nhost.example.com"))
+        assertFalse(ServerAddressResolver.isValidDnsHost("bad..dots.example.com"))
+        assertFalse(ServerAddressResolver.isValidDnsHost("a".repeat(64) + ".example.com"))
+
+        val node = ProxyNode(
+            id = "n1",
+            name = "Compact",
+            server = "203.0.113.10",
+            port = 443,
+            settings = ProxySettings.Vless(uuid = "11111111-2222-3333-4444-555555555555"),
+            tls = TlsOptions(enabled = true, serverName = "compact.example.com"),
+        )
+        val probeJson = XrayConfigFactory.buildProbeConfig(listOf(node, node), AppSettings())
+        assertFalse("buildProbeConfig must emit compact single-line JSON", probeJson.contains('\n'))
+
+        // ConnectRequestFactory.reconnectKey canonicalizes fragment subfields while FragmentMode.Off.
+        val keyOffA = ConnectRequestFactory.reconnectKey(
+            AppSettings(fragmentMode = FragmentMode.Off, fragmentLength = "20-50"),
+            DesktopSettings(),
+        )
+        val keyOffB = ConnectRequestFactory.reconnectKey(
+            AppSettings(fragmentMode = FragmentMode.Off, fragmentLength = "99-120", fragmentInterval = "10-20"),
+            DesktopSettings(),
+        )
+        assertEquals(keyOffA, keyOffB)
+
+        val keyOnA = ConnectRequestFactory.reconnectKey(
+            AppSettings(fragmentMode = FragmentMode.TcpSegments, fragmentLength = "20-50"),
+            DesktopSettings(),
+        )
+        val keyOnB = ConnectRequestFactory.reconnectKey(
+            AppSettings(fragmentMode = FragmentMode.TcpSegments, fragmentLength = "99-120"),
+            DesktopSettings(),
+        )
+        assertNotEquals(keyOnA, keyOnB)
+
+        val highConc = ConnectRequestFactory.buildProbeSpec(listOf(node), AppSettings(), DesktopSettings(), 3000, 64)
+        assertEquals(64, highConc.concurrency)
     }
 
     private fun dnsResponse(

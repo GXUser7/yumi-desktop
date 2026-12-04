@@ -144,7 +144,25 @@ func (l *liveOutbound) replace(next xoutbound.Handler, direct bool) error {
 	for _, old := range closing {
 		old.shutdown()
 	}
+	closeNonProbeYumiGrpcConns()
 	return nil
+}
+
+// resetProxySessions interrupts active sessions riding the current proxy outbound without
+// rebuilding the handler itself. Used after an in-place liveRouter reload so newly blocked or
+// newly bypassed destinations take effect on the next request instead of riding stale streams.
+func (l *liveOutbound) resetProxySessions() {
+	var cancelling []context.CancelFunc
+	l.mu.Lock()
+	if !l.closed && l.current != nil && !l.current.direct {
+		for cancel := range l.current.sessions {
+			cancelling = append(cancelling, *cancel)
+		}
+	}
+	l.mu.Unlock()
+	for _, cancel := range cancelling {
+		cancel()
+	}
 }
 
 func (l *liveOutbound) Close() error {
@@ -167,5 +185,6 @@ func (l *liveOutbound) Close() error {
 	for _, lease := range leases {
 		lease.shutdown()
 	}
+	closeNonProbeYumiGrpcConns()
 	return nil
 }

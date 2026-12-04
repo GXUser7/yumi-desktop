@@ -60,6 +60,8 @@ class PortableTunnelBackend(
     @Volatile private var geoUpdateError: String? = null
     @Volatile private var tempSocketDir: File? = null
     @Volatile private var currentSocketPath: Path? = null
+    @Volatile private var cachedOwnerExePath: String? = null
+    @Volatile private var cachedOwner: String? = null
     @Volatile var activeMode: String = ""
         private set
     @Volatile var elevationDeclinedThisSession: Boolean = false
@@ -120,8 +122,15 @@ class PortableTunnelBackend(
             cleanupLocked()
         }
         val exe = serviceExeProvider() ?: return@withLock PortableHelperStartOutcome.MissingService
-        val owner = withContext(Dispatchers.IO) { ownerProvider(exe) }
-            ?: return@withLock PortableHelperStartOutcome.Failed
+        val exePath = exe.absolutePath
+        val owner = if (cachedOwnerExePath == exePath && cachedOwner != null) {
+            cachedOwner
+        } else {
+            withContext(Dispatchers.IO) { ownerProvider(exe) }?.also {
+                cachedOwnerExePath = exePath
+                cachedOwner = it
+            }
+        } ?: return@withLock PortableHelperStartOutcome.Failed
         val stateDir = serviceStateDirectory().apply { mkdirs() }
         val parentPid = ProcessHandle.current().pid()
 
@@ -390,11 +399,23 @@ class PortableTunnelBackend(
     }
 
     private suspend fun awaitHelperReady(backend: TunnelBackend, proc: Process?, maxAttempts: Int = 40): Boolean {
-        repeat(maxAttempts) {
+        val budgetMillis = maxAttempts.coerceAtLeast(1) * 250L
+        var waitedMillis = 0L
+        var attempt = 0
+        while (waitedMillis < budgetMillis) {
             if (proc != null && !proc.isAlive) return false
             val reply = backend.request(ServiceRequest(command = "status"))
             if (reply.state != "unavailable") return true
-            delay(250)
+            val step = when {
+                attempt < 10 -> 30L
+                attempt < 20 -> 60L
+                else -> 120L
+            }
+            attempt++
+            val sleepMs = minOf(step, budgetMillis - waitedMillis)
+            if (sleepMs <= 0L) break
+            delay(sleepMs)
+            waitedMillis += sleepMs
         }
         return false
     }

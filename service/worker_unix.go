@@ -60,11 +60,20 @@ func worker() {
 		fail("invalid_configuration", err)
 		return
 	}
+	if err = rewriteGrpcOutbounds(config); err != nil {
+		fail("core_initialization_failed", err)
+		return
+	}
+	if err = installLiveFeatures(config); err != nil {
+		fail("core_initialization_failed", err)
+		return
+	}
 	instance, err := core.New(config)
 	if err != nil {
 		fail("core_initialization_failed", err)
 		return
 	}
+	lr, ld := extractLiveFeatures(instance)
 	live, err := installLiveOutbound(instance, initial.Group)
 	if err != nil {
 		_ = instance.Close()
@@ -97,21 +106,13 @@ func worker() {
 		return
 	}
 	manager, _ := instance.GetFeature(stats.ManagerType()).(stats.Manager)
-	type control struct {
-		Config     json.RawMessage `json:"config"`
-		Group      *OutboundGroup  `json:"group"`
-		Status     Status          `json:"status"`
-		Disconnect bool            `json:"disconnect"`
-		BlockIPv6  bool            `json:"blockIpv6"`
-		BypassLAN  bool            `json:"bypassLan"`
-	}
-	updates := make(chan control)
+	updates := make(chan workerControl)
 	go func() {
 		defer close(updates)
 		scanner := bufio.NewScanner(input)
 		scanner.Buffer(make([]byte, 4096), maxFrame)
 		for scanner.Scan() {
-			var next control
+			var next workerControl
 			if json.Unmarshal(scanner.Bytes(), &next) == nil {
 				updates <- next
 			}
@@ -138,6 +139,10 @@ func worker() {
 		if encoder.Encode(initial.Status) != nil {
 			return
 		}
+		if initial.Status.State == "connected" && initial.Status.Error != "" {
+			initial.Status.Error = ""
+			initial.Status.Detail = ""
+		}
 		select {
 		case next, ok := <-updates:
 			if !ok {
@@ -148,30 +153,12 @@ func worker() {
 				if err := applySystemDNS(); err != nil {
 					initial.Status.Error = "dns_configuration_failed"
 					initial.Status.Detail = detailOf(err)
+					initial.Status.AckSeq = next.Seq
 					continue
 				}
 				dnsProtected = true
 			}
-			document := next.Config
-			if next.Disconnect {
-				// Keep the forwarding stack and its direct flows intact while VPN is off.
-				// DNS still uses the same resolver, now reached directly through this handler.
-				document = json.RawMessage(`{"outbounds":[{"tag":"direct-forward","protocol":"freedom","settings":{"domainStrategy":"UseIP"}}]}`)
-			}
-			parsed, err := serial.LoadJSONConfig(bytes.NewReader(document))
-			if err == nil && !next.Disconnect {
-				err = ensureFragmentOutbounds(instance, parsed)
-			}
-			if err == nil {
-				handler, e := prepareLiveOutbound(instance, parsed)
-				if e == nil && next.Group != nil {
-					handler, e = prepareGroupOutbound(instance, next.Group, handler)
-				}
-				err = e
-				if err == nil {
-					err = live.replace(handler, next.Disconnect)
-				}
-			}
+			err := applyWorkerControl(instance, live, lr, ld, next)
 			if err != nil {
 				if !wasProtected && dnsProtected {
 					restoreWorkerNetwork()
@@ -179,6 +166,7 @@ func worker() {
 				}
 				initial.Status.Error = "hot_swap_failed"
 				initial.Status.Detail = detailOf(err)
+				initial.Status.AckSeq = next.Seq
 				continue
 			}
 			if next.Disconnect {
@@ -186,10 +174,11 @@ func worker() {
 					restoreWorkerNetwork()
 					dnsProtected = false
 				}
-				initial.Status = Status{Version: 1, State: "disconnected", ProbePort: initial.Status.ProbePort, ProbeUser: initial.Status.ProbeUser, ProbePassword: initial.Status.ProbePassword, TunName: initial.Status.TunName}
+				initial.Status = Status{Version: 1, State: "disconnected", ProbePort: initial.Status.ProbePort, ProbeUser: initial.Status.ProbeUser, ProbePassword: initial.Status.ProbePassword, TunName: initial.Status.TunName, AckSeq: next.Seq}
 			} else {
 				wasConnected := initial.Status.State == "connected"
 				initial.Status = liveConnectedStatus(initial.Status, next.Status, time.Now().UnixMilli())
+				initial.Status.AckSeq = next.Seq
 				if !wasConnected {
 					baseUp = counter("uplink")
 					baseDown = counter("downlink")

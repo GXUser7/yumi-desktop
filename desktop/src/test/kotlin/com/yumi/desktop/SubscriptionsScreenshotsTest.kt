@@ -379,7 +379,20 @@ class SubscriptionsScreenshotsTest {
                 backend = mismatchBackend,
                 configure = { seedBugVerificationServers(it, mismatchBackend, switching = false) },
             )
-            // 2. Active mid-switch state (Finland shows Switching badge + spinner; Atlanta shows unchecked + Connected)
+            // 2. Light theme tooltip check on ServersScreen
+            val lightTooltipBackend = StaticStatusBackend()
+            renderSceneToPng(
+                width = 1080,
+                height = 720,
+                theme = ThemeMode.Light,
+                language = AppLanguage.Russian,
+                page = Page.Servers,
+                outFile = File(dir, "servers-$stage-bugfix-tooltip-light.png"),
+                hoverAt = Offset(940f, 65f),
+                backend = lightTooltipBackend,
+                configure = { seedBugVerificationServers(it, lightTooltipBackend, switching = false) },
+            )
+            // 3. Active mid-switch state (Finland shows Switching badge + spinner; Atlanta shows unchecked + Connected)
             val switchingBackend = StaticStatusBackend()
             renderSceneToPng(
                 width = 1080,

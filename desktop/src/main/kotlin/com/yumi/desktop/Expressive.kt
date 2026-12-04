@@ -31,7 +31,9 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
@@ -547,9 +549,61 @@ internal fun tooltipPlacementFor(
     )
 }
 
+private val TooltipShape = RoundedCornerShape(8.dp)
+private val MultilineTooltipShape = RoundedCornerShape(10.dp)
+
+/**
+ * Compact, quiet desktop tooltip surface — clearly reads as a lightweight hint rather than a CTA pill.
+ *
+ * Uses a deep tinted charcoal surface in dark themes (avoiding bright white `inverseSurface` pills)
+ * and a crisp dark-tinted surface in light themes, with subtle drop shadow and zero decorative borders.
+ */
+@Composable
+internal fun TooltipBubble(
+    text: String,
+    modifier: Modifier = Modifier,
+    maxWidth: Dp = 320.dp,
+    multiline: Boolean = false,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val light = isLightTheme()
+    val container = if (light) {
+        scheme.inverseSurface.copy(alpha = 0.93f)
+    } else {
+        lerp(scheme.surfaceContainerLowest, scheme.surfaceContainerLow, 0.72f).copy(alpha = 0.95f)
+    }
+    val contentColor = if (light) {
+        scheme.inverseOnSurface
+    } else {
+        scheme.onSurface.copy(alpha = 0.94f)
+    }
+    Surface(
+        modifier = modifier,
+        shape = if (multiline) MultilineTooltipShape else TooltipShape,
+        color = container,
+        shadowElevation = if (light) 6.dp else 10.dp,
+    ) {
+        Text(
+            text,
+            Modifier
+                .widthIn(max = maxWidth)
+                .padding(
+                    horizontal = if (multiline) 12.dp else 10.dp,
+                    vertical = if (multiline) 8.dp else 5.dp,
+                ),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = contentColor,
+        )
+    }
+}
+
 /**
  * Shared desktop tooltip wrapper that keeps every popup cleanly outside its anchor component
- * with consistent M3 inverseSurface styling and non-twitchy hover delay.
+ * with a quiet, compact desktop tooltip bubble and non-twitchy hover delay.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -564,27 +618,14 @@ internal fun YumiTooltipArea(
     tooltipTag: String? = null,
     content: @Composable () -> Unit,
 ) {
-    val scheme = MaterialTheme.colorScheme
     TooltipArea(
         tooltip = {
-            Surface(
+            TooltipBubble(
+                text = text,
                 modifier = if (tooltipTag != null) Modifier.testTag(tooltipTag) else Modifier,
-                shape = if (multiline) RowShape else PillShape,
-                color = scheme.inverseSurface,
-                shadowElevation = 6.dp,
-            ) {
-                Text(
-                    text,
-                    Modifier
-                        .widthIn(max = maxWidth)
-                        .padding(
-                            horizontal = if (multiline) 14.dp else 12.dp,
-                            vertical = if (multiline) 10.dp else 6.dp,
-                        ),
-                    style = if (multiline) MaterialTheme.typography.bodySmall else MaterialTheme.typography.labelMedium,
-                    color = scheme.inverseOnSurface,
-                )
-            }
+                maxWidth = maxWidth,
+                multiline = multiline,
+            )
         },
         modifier = modifier,
         delayMillis = delayMillis,

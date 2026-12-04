@@ -207,12 +207,11 @@ enum class Page(val ru: String, val en: String, val icon: ImageVector) {
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable private fun DockButton(label: String, icon: ImageVector, selected: Boolean, modifier: Modifier = Modifier, size: Dp = 56.dp, onClick: () -> Unit) {
-    TooltipArea(
-        tooltip = { HoverLabel(label) },
-        delayMillis = DefaultTooltipDelayMillis,
-        tooltipPlacement = tooltipPlacementFor(TooltipPosition.RightCenter, gap = 14.dp),
+    YumiTooltipArea(
+        text = label,
+        position = TooltipPosition.RightCenter,
+        gap = 14.dp,
     ) {
         // The page you are on is a filled circle — the dock is a column of circles, and a square
         // among them read as a different kind of thing rather than as the chosen one.
@@ -220,23 +219,10 @@ enum class Page(val ru: String, val en: String, val icon: ImageVector) {
     }
 }
 
-/** A name beside a button: a solid plate, because a popup has nothing behind it to frost. */
-@Composable private fun HoverLabel(text: String) {
-    Surface(shape = PillShape, color = MaterialTheme.colorScheme.inverseSurface, shadowElevation = 6.dp) {
-        Text(
-            text,
-            Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.inverseOnSurface,
-        )
-    }
-}
-
 /**
  * The tunnel's state on every page: the expressive cookie while busy, rounded Material shields
  * when settled, and a warning triangle whose tooltip explains a failure.
  */
-@OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun TunnelCookie(
     m: DesktopModel, status: ServiceStatus, size: Dp = 56.dp,
     health: ConnectionHealth = m.connectionHealth.collectAsState().value,
@@ -279,15 +265,12 @@ enum class Page(val ru: String, val en: String, val icon: ImageVector) {
         val spin = rememberInfiniteTransition(label = "cookie")
         spin.animateFloat(0f, 360f, infiniteRepeatable(tween(6000, easing = LinearEasing)), label = "cookie-angle")
     } else null
-    TooltipArea(
-        tooltip = {
-            Surface(shape = RowShape, color = MaterialTheme.colorScheme.inverseSurface, shadowElevation = 6.dp) {
-                Text(label, Modifier.widthIn(max = 360.dp).padding(horizontal = 16.dp, vertical = 12.dp),
-                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.inverseOnSurface)
-            }
-        },
-        delayMillis = DefaultTooltipDelayMillis,
-        tooltipPlacement = tooltipPlacementFor(TooltipPosition.RightCenter, gap = 14.dp),
+    YumiTooltipArea(
+        text = label,
+        position = TooltipPosition.RightCenter,
+        gap = 14.dp,
+        maxWidth = 360.dp,
+        multiline = true,
     ) {
         Box(
             Modifier

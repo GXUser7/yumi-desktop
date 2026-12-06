@@ -632,6 +632,7 @@ func removeService() error {
 func main() {
 	isWorker := flag.Bool("worker", false, "")
 	isProbe := flag.Bool("probe", false, "")
+	isProbeStream := flag.Bool("probe-stream", false, "")
 	isService := flag.Bool("service", false, "")
 	isPortable := flag.Bool("portable", false, "")
 	isProxy := flag.Bool("proxy", false, "")
@@ -670,6 +671,8 @@ func main() {
 		return
 	case *isProbe:
 		err = runProbeCLI()
+	case *isProbeStream:
+		err = runProbeStreamCLI()
 	case *printOwner || *ownerOut != "":
 		sid, e := currentOwner()
 		if e != nil {

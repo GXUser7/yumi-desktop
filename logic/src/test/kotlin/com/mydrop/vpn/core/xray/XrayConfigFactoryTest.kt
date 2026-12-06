@@ -938,4 +938,391 @@ class XrayConfigFactoryTest {
         assertEquals("abcd", reality["shortId"]!!.jsonPrimitive.content)
         assertEquals("/path?x=1", reality["spiderX"]!!.jsonPrimitive.content)
     }
+
+    // ------------------------------------------------------------------ XHTTP Sanitization Parity (yumi#11)
+
+    @Test
+    fun `xhttp drops uplinkDataPlacement header and cookie outside packet-up but preserves them in packet-up`() {
+        for (mode in listOf("auto", "stream-up", "stream-one")) {
+            for (placement in listOf("header", "cookie")) {
+                val xNode = node(
+                    id = "x-$mode-$placement",
+                    transport = TransportOptions.Xhttp(
+                        path = "/x",
+                        host = "cdn.example.com",
+                        mode = mode,
+                        extraJson = """{"uplinkDataPlacement":"$placement","xPaddingBytes":"100-200"}""",
+                    ),
+                )
+                val full = build(node(id = "primary"), xNode)
+                val xhttpFull = full.outboundNamed(XrayConfigFactory.nodeTag(xNode.id))["streamSettings"]!!
+                    .jsonObject["xhttpSettings"]!!.jsonObject
+                val extraFull = xhttpFull["extra"]!!.jsonObject
+                assertNull("mode=$mode must strip uplinkDataPlacement=$placement", extraFull["uplinkDataPlacement"])
+                assertEquals("100-200", extraFull["xPaddingBytes"]!!.jsonPrimitive.content)
+
+                val desktopOut = XrayConfigFactory.buildDesktopOutbound(xNode, settings)
+                val desktopExtra = desktopOut["streamSettings"]!!.jsonObject["xhttpSettings"]!!
+                    .jsonObject["extra"]!!.jsonObject
+                assertNull(desktopExtra["uplinkDataPlacement"])
+                assertEquals("100-200", desktopExtra["xPaddingBytes"]!!.jsonPrimitive.content)
+            }
+
+            // "body" and "auto" remain valid outside packet-up.
+            for (allowed in listOf("body", "auto")) {
+                val okNode = node(
+                    id = "ok-$mode-$allowed",
+                    transport = TransportOptions.Xhttp(
+                        path = "/x",
+                        mode = mode,
+                        extraJson = """{"uplinkDataPlacement":"$allowed"}""",
+                    ),
+                )
+                val out = XrayConfigFactory.buildDesktopOutbound(okNode, settings)
+                val extra = out["streamSettings"]!!.jsonObject["xhttpSettings"]!!.jsonObject["extra"]!!.jsonObject
+                assertEquals(allowed, extra["uplinkDataPlacement"]!!.jsonPrimitive.content)
+            }
+        }
+
+        // In packet-up mode, header and cookie MUST be preserved.
+        for (placement in listOf("header", "cookie")) {
+            val packetUp = node(
+                id = "pu-$placement",
+                transport = TransportOptions.Xhttp(
+                    path = "/x",
+                    mode = "packet-up",
+                    extraJson = """{"uplinkDataPlacement":"$placement","uplinkHTTPMethod":"GET","uplinkChunkSize":"1024-2048"}""",
+                ),
+            )
+            val out = XrayConfigFactory.buildDesktopOutbound(packetUp, settings)
+            val xhttp = out["streamSettings"]!!.jsonObject["xhttpSettings"]!!.jsonObject
+            assertEquals("packet-up", xhttp["mode"]!!.jsonPrimitive.content)
+            val extra = xhttp["extra"]!!.jsonObject
+            assertEquals(placement, extra["uplinkDataPlacement"]!!.jsonPrimitive.content)
+            assertEquals("GET", extra["uplinkHTTPMethod"]!!.jsonPrimitive.content)
+            assertEquals("1024-2048", extra["uplinkChunkSize"]!!.jsonPrimitive.content)
+        }
+    }
+
+    @Test
+    fun `xhttp drops GET uplinkHTTPMethod outside packet-up and downloadSettings in stream-one`() {
+        for (mode in listOf("auto", "stream-up", "stream-one")) {
+            val getNode = node(
+                id = "get-$mode",
+                transport = TransportOptions.Xhttp(
+                    path = "/x",
+                    mode = mode,
+                    extraJson = """{"uplinkHTTPMethod":"get","noGRPCHeader":true}""",
+                ),
+            )
+            val extra = XrayConfigFactory.buildDesktopOutbound(getNode, settings)["streamSettings"]!!
+                .jsonObject["xhttpSettings"]!!.jsonObject["extra"]!!.jsonObject
+            assertNull("GET must be dropped in mode=$mode", extra["uplinkHTTPMethod"])
+            assertEquals(true, extra["noGRPCHeader"]!!.jsonPrimitive.content.toBoolean())
+        }
+
+        val streamOneWithDownload = node(
+            id = "so-ds",
+            transport = TransportOptions.Xhttp(
+                path = "/x",
+                mode = "stream-one",
+                extraJson = """{"downloadSettings":{"address":"dl.example.com","port":443,"network":"xhttp"},"xPaddingBytes":"64-128"}""",
+            ),
+        )
+        val soExtra = XrayConfigFactory.buildDesktopOutbound(streamOneWithDownload, settings)["streamSettings"]!!
+            .jsonObject["xhttpSettings"]!!.jsonObject["extra"]!!.jsonObject
+        assertNull("downloadSettings is rejected by Xray in stream-one", soExtra["downloadSettings"])
+        assertEquals("64-128", soExtra["xPaddingBytes"]!!.jsonPrimitive.content)
+
+        // Outside stream-one, downloadSettings is kept and nested xhttpSettings + its extra are sanitized too.
+        val autoWithNestedBadDownload = node(
+            id = "auto-ds",
+            transport = TransportOptions.Xhttp(
+                path = "/x",
+                mode = "auto",
+                extraJson = """{
+                    "downloadSettings": {
+                        "address": "dl.example.com",
+                        "port": 443,
+                        "network": "xhttp",
+                        "sockopt": {"dialerProxy": "unknown-tag"},
+                        "xhttpSettings": {
+                            "path": "/dl",
+                            "mode": "bogus-mode",
+                            "uplinkDataPlacement": "header",
+                            "extra": {
+                                "uplinkDataPlacement": "cookie",
+                                "uplinkHTTPMethod": "GET",
+                                "xPaddingBytes": "80-160",
+                                "xmux": {"maxConnections": "2", "maxConcurrency": "4"}
+                            }
+                        }
+                    }
+                }""",
+            ),
+        )
+        val autoExtra = XrayConfigFactory.buildDesktopOutbound(autoWithNestedBadDownload, settings)["streamSettings"]!!
+            .jsonObject["xhttpSettings"]!!.jsonObject["extra"]!!.jsonObject
+        val ds = autoExtra["downloadSettings"]!!.jsonObject
+        assertNull("desktop outbound must strip sockopt from downloadSettings", ds["sockopt"])
+        val nestedXh = ds["xhttpSettings"]!!.jsonObject
+        assertNull("unknown nested mode must normalize to auto (omitted)", nestedXh["mode"])
+        assertNull("nested uplinkDataPlacement=header must be stripped outside packet-up", nestedXh["uplinkDataPlacement"])
+        val nestedExtra = nestedXh["extra"]!!.jsonObject
+        assertNull(nestedExtra["uplinkDataPlacement"])
+        assertNull(nestedExtra["uplinkHTTPMethod"])
+        assertEquals("80-160", nestedExtra["xPaddingBytes"]!!.jsonPrimitive.content)
+        val nestedXmux = nestedExtra["xmux"]!!.jsonObject
+        assertEquals("2", nestedXmux["maxConnections"]!!.jsonPrimitive.content)
+        assertNull(nestedXmux["maxConcurrency"])
+    }
+
+    @Test
+    fun `xhttp sanitizes unknown mode, invalid ranges, placements, sessionIDTable, xmux, negative maxHeaderBytes, and wrong types`() {
+        val badNode = node(
+            id = "bad-xhttp",
+            transport = TransportOptions.Xhttp(
+                path = "/x",
+                mode = "definitely-invalid-mode",
+                extraJson = """{
+                    "uplinkDataPlacement": "header",
+                    "xPaddingBytes": "0-100",
+                    "xPaddingPlacement": "bogus",
+                    "xPaddingMethod": "bogus",
+                    "xPaddingObfsMode": "not-a-bool",
+                    "sessionIDPlacement": "bogus",
+                    "seqPlacement": "bogus",
+                    "sessionIDTable": "hex",
+                    "sessionIDLength": "4",
+                    "serverMaxHeaderBytes": -5,
+                    "scMaxBufferedPosts": "not-a-number",
+                    "noGRPCHeader": 123,
+                    "headers": {"Host": "evil.com", "X-Bad": 42, "X-Good": "ok"},
+                    "xmux": {"maxConnections": "2-4", "maxConcurrency": "8", "hKeepAlivePeriod": "bad", "cMaxReuseTimes": "10-20"},
+                    "unknownVendorField": "should-be-dropped"
+                }""",
+            ),
+        )
+        val xhttp = XrayConfigFactory.buildDesktopOutbound(badNode, settings)["streamSettings"]!!
+            .jsonObject["xhttpSettings"]!!.jsonObject
+        assertNull("unknown mode must normalize to auto", xhttp["mode"])
+        val extra = xhttp["extra"]!!.jsonObject
+        assertNull(extra["uplinkDataPlacement"])
+        assertNull(extra["xPaddingBytes"])
+        assertNull(extra["xPaddingPlacement"])
+        assertNull(extra["xPaddingMethod"])
+        assertNull(extra["xPaddingObfsMode"])
+        assertNull(extra["sessionIDPlacement"])
+        assertNull(extra["seqPlacement"])
+        assertNull(extra["sessionIDTable"])
+        assertNull(extra["sessionIDLength"])
+        assertNull(extra["serverMaxHeaderBytes"])
+        assertNull(extra["scMaxBufferedPosts"])
+        assertNull(extra["noGRPCHeader"])
+        assertNull(extra["unknownVendorField"])
+        assertEquals(mapOf("X-Good" to JsonPrimitive("ok")), extra["headers"]!!.jsonObject.toMap())
+        val xmux = extra["xmux"]!!.jsonObject
+        assertEquals("2-4", xmux["maxConnections"]!!.jsonPrimitive.content)
+        assertNull(xmux["maxConcurrency"])
+        assertNull(xmux["hKeepAlivePeriod"])
+        assertEquals("10-20", xmux["cMaxReuseTimes"]!!.jsonPrimitive.content)
+
+        // Valid sessionIDTable + room >= 2^31 + ASCII is preserved; non-ASCII is dropped.
+        val validSession = node(
+            id = "good-sid",
+            transport = TransportOptions.Xhttp(
+                path = "/x",
+                mode = "auto",
+                extraJson = """{"sessionIDTable":"hex","sessionIDLength":"16","serverMaxHeaderBytes":8192}""",
+            ),
+        )
+        val validExtra = XrayConfigFactory.buildDesktopOutbound(validSession, settings)["streamSettings"]!!
+            .jsonObject["xhttpSettings"]!!.jsonObject["extra"]!!.jsonObject
+        assertEquals("hex", validExtra["sessionIDTable"]!!.jsonPrimitive.content)
+        assertEquals("16", validExtra["sessionIDLength"]!!.jsonPrimitive.content)
+        assertEquals(8192, validExtra["serverMaxHeaderBytes"]!!.jsonPrimitive.content.toInt())
+
+        val nonAsciiSession = node(
+            id = "non-ascii-sid",
+            transport = TransportOptions.Xhttp(
+                path = "/x",
+                mode = "auto",
+                extraJson = """{"sessionIDTable":"абвгдеёжзийклмнопрстуфхцчшщ","sessionIDLength":"16"}""",
+            ),
+        )
+        val nonAsciiXhttp = XrayConfigFactory.buildDesktopOutbound(nonAsciiSession, settings)["streamSettings"]!!
+            .jsonObject["xhttpSettings"]!!.jsonObject
+        assertNull("empty sanitized extra must be omitted", nonAsciiXhttp["extra"])
+    }
+
+    @Test
+    fun `xhttp canonicalizes mixed-case keys, drops orphaned uplink fields, and strips unbuildable downloadSettings`() {
+        val mixedCaseAuto = node(
+            id = "mixed-auto",
+            transport = TransportOptions.Xhttp(
+                path = "/x",
+                mode = "auto",
+                extraJson = """{
+                    "UplinkDataPlacement": "header",
+                    "UplinkDataKey": "X-Up",
+                    "UplinkChunkSize": "4096",
+                    "UplinkHTTPMethod": "GET",
+                    "XPaddingBytes": "100-200",
+                    "DownloadSettings": {"network": "quic", "address": "dl.example.com", "port": 443}
+                }""",
+            ),
+        )
+        val autoExtra = XrayConfigFactory.buildDesktopOutbound(mixedCaseAuto, settings)["streamSettings"]!!
+            .jsonObject["xhttpSettings"]!!.jsonObject["extra"]!!.jsonObject
+        assertNull(autoExtra["uplinkDataPlacement"])
+        assertNull(autoExtra["uplinkDataKey"])
+        assertNull(autoExtra["uplinkChunkSize"])
+        assertNull(autoExtra["uplinkHTTPMethod"])
+        assertNull("removed quic downloadSettings must be dropped", autoExtra["downloadSettings"])
+        assertEquals("100-200", autoExtra["xPaddingBytes"]!!.jsonPrimitive.content)
+
+        val mixedCasePacketUp = node(
+            id = "mixed-packet-up",
+            transport = TransportOptions.Xhttp(
+                path = "/x",
+                mode = "PACKET-UP",
+                extraJson = """{
+                    "UplinkDataPlacement": "header",
+                    "UplinkDataKey": "X-Up",
+                    "UplinkHTTPMethod": "GET",
+                    "DownloadSettings": {"network": "xhttp", "security": "reality", "realitySettings": {"serverName": "dl.example.com"}}
+                }""",
+            ),
+        )
+        val pktXhttp = XrayConfigFactory.buildDesktopOutbound(mixedCasePacketUp, settings)["streamSettings"]!!
+            .jsonObject["xhttpSettings"]!!.jsonObject
+        assertEquals("packet-up", pktXhttp["mode"]!!.jsonPrimitive.content)
+        val pktExtra = pktXhttp["extra"]!!.jsonObject
+        assertEquals("header", pktExtra["uplinkDataPlacement"]!!.jsonPrimitive.content)
+        assertEquals("X-Up", pktExtra["uplinkDataKey"]!!.jsonPrimitive.content)
+        assertEquals("GET", pktExtra["uplinkHTTPMethod"]!!.jsonPrimitive.content)
+        assertNull("reality downloadSettings without publicKey must be dropped", pktExtra["downloadSettings"])
+
+        // Malformed reality publicKey (not 32 bytes) must drop downloadSettings; masterKeyLog must be dropped.
+        val badRealityKey = node(
+            id = "bad-dl-reality-key",
+            transport = TransportOptions.Xhttp(
+                path = "/x",
+                mode = "auto",
+                extraJson = """{
+                    "downloadSettings": {
+                        "network": "xhttp",
+                        "security": "reality",
+                        "realitySettings": {"serverName": "dl.example.com", "publicKey": "not-32-bytes", "masterKeyLog": "/tmp/keys.log"}
+                    },
+                    "xPaddingBytes": "64-128"
+                }""",
+            ),
+        )
+        val badKeyExtra = XrayConfigFactory.buildDesktopOutbound(badRealityKey, settings)["streamSettings"]!!
+            .jsonObject["xhttpSettings"]!!.jsonObject["extra"]!!.jsonObject
+        assertNull("reality downloadSettings with malformed publicKey must be dropped", badKeyExtra["downloadSettings"])
+
+        val goodRealityKey = java.util.Base64.getEncoder().encodeToString(ByteArray(32) { (it + 1).toByte() })
+        val expectedUrlSafeKey = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { (it + 1).toByte() })
+        val goodRealityDownload = node(
+            id = "good-dl-reality-key",
+            transport = TransportOptions.Xhttp(
+                path = "/x",
+                mode = "auto",
+                extraJson = """{
+                    "downloadSettings": {
+                        "network": "xhttp",
+                        "security": "reality",
+                        "realitySettings": {"serverName": "dl.example.com", "publicKey": "$goodRealityKey", "shortId": "zz-bad", "masterKeyLog": "/tmp/keys.log"}
+                    }
+                }""",
+            ),
+        )
+        val goodRel = XrayConfigFactory.buildDesktopOutbound(goodRealityDownload, settings)["streamSettings"]!!
+            .jsonObject["xhttpSettings"]!!.jsonObject["extra"]!!.jsonObject["downloadSettings"]!!
+            .jsonObject["realitySettings"]!!.jsonObject
+        assertEquals(expectedUrlSafeKey, goodRel["publicKey"]!!.jsonPrimitive.content)
+        assertNull("invalid shortId must be dropped", goodRel["shortId"])
+        assertNull("masterKeyLog must never pass through from untrusted subscription", goodRel["masterKeyLog"])
+    }
+
+    @Test
+    fun `xhttp sanitizes downloadSettings tls pins, alpn fromMitm, kcp ws httpupgrade, padded GET, and emptied extra with outer headers`() {
+        val validSha = "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99"
+
+        // 1. downloadSettings.tlsSettings: invalid pinnedPeerCertSha256 & multi-entry fromMitm alpn dropped; valid pin kept.
+        val badTlsDl = node(
+            id = "bad-tls-dl",
+            transport = TransportOptions.Xhttp(
+                path = "/x",
+                mode = "auto",
+                extraJson = """{
+                    "downloadSettings": {
+                        "network": "ws",
+                        "security": "tls",
+                        "tlsSettings": {
+                            "serverName": "dl.example.com",
+                            "alpn": ["fromMitm", "h2"],
+                            "pinnedPeerCertSha256": "not-hex"
+                        },
+                        "wsSettings": {"path": "/ws", "headers": {"X-Ok": "1", "X-Bad": 42}},
+                        "httpupgradeSettings": {"path": "/up", "headers": {"Host": "evil.example", "X-Keep": "ok", "X-Num": 7}},
+                        "kcpSettings": {"mtu": 1350, "header": {"type": "srtp"}, "seed": "legacy-seed"}
+                    }
+                }""",
+            ),
+        )
+        val ds = XrayConfigFactory.buildDesktopOutbound(badTlsDl, settings)["streamSettings"]!!
+            .jsonObject["xhttpSettings"]!!.jsonObject["extra"]!!.jsonObject["downloadSettings"]!!.jsonObject
+        val tls = ds["tlsSettings"]!!.jsonObject
+        assertNull("alpn with >1 entry containing fromMitm must be dropped", tls["alpn"])
+        assertNull("malformed pinnedPeerCertSha256 must be dropped", tls["pinnedPeerCertSha256"])
+        assertEquals(mapOf("X-Ok" to JsonPrimitive("1")), ds["wsSettings"]!!.jsonObject["headers"]!!.jsonObject.toMap())
+        assertEquals(mapOf("X-Keep" to JsonPrimitive("ok")), ds["httpupgradeSettings"]!!.jsonObject["headers"]!!.jsonObject.toMap())
+        val kcp = ds["kcpSettings"]!!.jsonObject
+        assertEquals(1350, kcp["mtu"]!!.jsonPrimitive.content.toInt())
+        assertNull("removed kcpSettings.header must be stripped", kcp["header"])
+        assertNull("removed kcpSettings.seed must be stripped", kcp["seed"])
+
+        // Valid OpenSSL colon-formatted SHA-256 pin + single-entry fromMitm alpn preserved.
+        val goodTlsDl = node(
+            id = "good-tls-dl",
+            transport = TransportOptions.Xhttp(
+                path = "/x",
+                mode = "auto",
+                extraJson = """{
+                    "downloadSettings": {
+                        "network": "xhttp",
+                        "security": "tls",
+                        "tlsSettings": {
+                            "serverName": "dl.example.com",
+                            "alpn": ["fromMitm"],
+                            "pinnedPeerCertSha256": "$validSha"
+                        }
+                    }
+                }""",
+            ),
+        )
+        val goodTls = XrayConfigFactory.buildDesktopOutbound(goodTlsDl, settings)["streamSettings"]!!
+            .jsonObject["xhttpSettings"]!!.jsonObject["extra"]!!.jsonObject["downloadSettings"]!!
+            .jsonObject["tlsSettings"]!!.jsonObject
+        assertEquals(listOf("fromMitm"), goodTls["alpn"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals(validSha, goodTls["pinnedPeerCertSha256"]!!.jsonPrimitive.content)
+
+        // 3. Whitespace-padded " GET " dropped outside packet-up, and emptied extra is omitted even with outer headers.
+        val emptiedExtraWithOuterHeaders = node(
+            id = "emptied-extra-headers",
+            transport = TransportOptions.Xhttp(
+                path = "/x",
+                mode = "auto",
+                headers = mapOf("X-Outer" to "keep-on-outer"),
+                extraJson = """{"uplinkHTTPMethod": " GET ", "uplinkDataPlacement": "header"}""",
+            ),
+        )
+        val xh = XrayConfigFactory.buildDesktopOutbound(emptiedExtraWithOuterHeaders, settings)["streamSettings"]!!
+            .jsonObject["xhttpSettings"]!!.jsonObject
+        assertNull("emptied extra must be omitted instead of copying outer headers into extra", xh["extra"])
+        assertEquals(mapOf("X-Outer" to JsonPrimitive("keep-on-outer")), xh["headers"]!!.jsonObject.toMap())
+    }
 }

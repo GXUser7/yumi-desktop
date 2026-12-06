@@ -20,6 +20,7 @@ import com.mydrop.vpn.core.model.TransportOptions
 import com.mydrop.vpn.core.net.extractAuthorityHost
 import com.mydrop.vpn.core.net.isForbiddenDnsHost
 import com.mydrop.vpn.core.net.isNumericAddress
+import java.math.BigInteger
 import java.net.InetAddress
 import java.util.Base64
 import com.mydrop.vpn.core.net.splitHostPort
@@ -1128,12 +1129,13 @@ object XrayConfigFactory {
                 ?.takeIf { it.isNotBlank() }
             val effectiveHost = transport.host.takeIf { it.isNotBlank() } ?: headerHost
             val nonHostHeaders = transport.headers.filterKeys { !it.equals("host", ignoreCase = true) }
+            val effectiveMode = normalizeXhttpMode(transport.mode)
 
             put("path", transport.path)
             if (effectiveHost != null) put("host", effectiveHost)
-            // Left out when the link did not name one: the core picks between packet-up, stream-up
-            // and stream-one itself, and guessing here would override a server that knows better.
-            if (transport.mode.isNotBlank() && transport.mode != "auto") put("mode", transport.mode)
+            // Left out when the link did not name one (or named an unknown one): the core picks
+            // between packet-up, stream-up and stream-one itself, and unknown modes are a hard error.
+            if (effectiveMode != "auto") put("mode", effectiveMode)
             if (nonHostHeaders.isNotEmpty()) {
                 putJsonObject("headers") {
                     nonHostHeaders.forEach { (name, value) -> put(name, value) }
@@ -1141,7 +1143,15 @@ object XrayConfigFactory {
             }
             val parsedExtra = transport.extraJson?.takeIf { it.isNotBlank() }?.let { raw ->
                 runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
-            }?.let { sanitizeXhttpExtra(it, nonHostHeaders, allowedDialerProxyTags, allowDownloadSockopt) }
+            }?.let {
+                sanitizeXhttpExtra(
+                    extra = it,
+                    effectiveMode = effectiveMode,
+                    outerHeaders = nonHostHeaders,
+                    allowedDialerProxyTags = allowedDialerProxyTags,
+                    allowDownloadSockopt = allowDownloadSockopt,
+                )
+            }
             if (parsedExtra != null && parsedExtra.isNotEmpty()) {
                 put("extra", parsedExtra)
             }
@@ -1220,6 +1230,17 @@ object XrayConfigFactory {
         return if (hasKey) trimmed else "none"
     }
 
+    private fun normalizedRealityPublicKey(raw: String): String? {
+        val trimmed = raw.trim().trimEnd('=')
+        if (trimmed.isEmpty()) return null
+        if (!trimmed.all { it.isLetterOrDigit() || it == '+' || it == '/' || it == '-' || it == '_' }) {
+            return null
+        }
+        val urlSafe = trimmed.replace('+', '-').replace('/', '_')
+        val decoded = runCatching { Base64.getUrlDecoder().decode(urlSafe) }.getOrNull() ?: return null
+        return if (decoded.size == 32) urlSafe else null
+    }
+
     private fun normalizedMldsa65Verify(raw: String): String? {
         val trimmed = raw.trim().trimEnd('=')
         if (trimmed.isEmpty()) return null
@@ -1231,34 +1252,334 @@ object XrayConfigFactory {
         return if (decoded.size == 1952) urlSafe else null
     }
 
-    private fun sanitizeXhttpExtra(
-        extra: JsonObject,
+    private val XHTTP_VALID_MODES = setOf("auto", "packet-up", "stream-up", "stream-one")
+    private val XHTTP_VALID_PADDING_PLACEMENTS = setOf("cookie", "header", "query", "queryInHeader")
+    private val XHTTP_VALID_PADDING_METHODS = setOf("repeat-x", "tokenish")
+    private val XHTTP_VALID_META_PLACEMENTS = setOf("path", "cookie", "header", "query")
+    private val XHTTP_PREDEFINED_SESSION_TABLES = mapOf(
+        "ALPHABET" to "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "Alphabet" to "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        "BASE36" to "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "Base62" to "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        "HEX" to "0123456789ABCDEF",
+        "alphabet" to "abcdefghijklmnopqrstuvwxyz",
+        "base36" to "0123456789abcdefghijklmnopqrstuvwxyz",
+        "hex" to "0123456789abcdef",
+        "number" to "0123456789",
+    )
+    private val XHTTP_SESSION_ID_MIN_ROOM: BigInteger = BigInteger.ONE.shiftLeft(31)
+
+    private val XHTTP_DOWNLOAD_VALID_NETWORKS = setOf(
+        "", "raw", "tcp", "xhttp", "splithttp", "ws", "websocket", "grpc", "httpupgrade", "kcp", "mkcp",
+    )
+    private val XHTTP_DOWNLOAD_REALITY_NETWORKS = setOf("", "raw", "tcp", "xhttp", "splithttp", "grpc")
+
+    private fun isValidPinnedPeerCertSha256(raw: String): Boolean {
+        var count = 0
+        for (part in raw.split(',')) {
+            val trimmed = part.trim()
+            if (trimmed.isEmpty()) continue
+            val hex = trimmed.replace(":", "")
+            if (hex.length != 64 || !hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                return false
+            }
+            count++
+        }
+        return count > 0
+    }
+
+    private fun sanitizeDownloadHeadersObject(
+        obj: JsonObject,
+        dropHostHeader: Boolean,
+    ): JsonObject {
+        val out = LinkedHashMap<String, JsonElement>()
+        for ((k, v) in obj) {
+            if (k.equals("headers", ignoreCase = true)) {
+                (v as? JsonObject)?.let { hdrs ->
+                    val filtered = LinkedHashMap<String, JsonElement>()
+                    for ((hk, hv) in hdrs) {
+                        if (dropHostHeader && hk.equals("host", ignoreCase = true)) continue
+                        if (hv.asJsonStringOrNull() != null) filtered[hk] = hv
+                    }
+                    if (filtered.isNotEmpty()) out["headers"] = JsonObject(filtered)
+                }
+            } else {
+                out[k] = v
+            }
+        }
+        return JsonObject(out)
+    }
+
+    private fun sanitizeDownloadKcpSettings(obj: JsonObject): JsonObject {
+        val out = LinkedHashMap<String, JsonElement>()
+        for ((k, v) in obj) {
+            if (k.equals("header", ignoreCase = true) || k.equals("seed", ignoreCase = true)) continue
+            out[k] = v
+        }
+        return JsonObject(out)
+    }
+
+    internal fun normalizeXhttpMode(raw: String?): String {
+        val value = raw?.trim()?.lowercase().orEmpty()
+        return if (value in XHTTP_VALID_MODES) value else "auto"
+    }
+
+    /**
+     * Parses Xray's `Int32Range` JSON representation (`infra/conf/common.go:313-377`), returning the
+     * ordered `(from, to)` pair or null if `Int32Range.UnmarshalJSON` would reject it.
+     */
+    internal fun parseXrayInt32Range(element: JsonElement): Pair<Int, Int>? {
+        val primitive = element as? JsonPrimitive ?: return null
+        if (!primitive.isString) {
+            val raw = primitive.content
+            if (raw == "true" || raw == "false" || raw == "null") return null
+            val v = raw.toIntOrNull() ?: return null
+            return v to v
+        }
+        val str = primitive.content
+        if (str.isEmpty()) return 0 to 0
+        str.toIntOrNull()?.let { return it to it }
+        val dash = if (str.startsWith('-')) str.indexOf('-', 1) else str.indexOf('-')
+        if (dash <= 0 || dash >= str.lastIndex) return null
+        val left = str.substring(0, dash).toIntOrNull() ?: return null
+        val right = str.substring(dash + 1).toIntOrNull() ?: return null
+        return if (left <= right) left to right else right to left
+    }
+
+    private fun isValidXhttpSessionIdConfig(rawTable: String, lengthRange: Pair<Int, Int>?): Boolean {
+        val resolved = XHTTP_PREDEFINED_SESSION_TABLES[rawTable] ?: rawTable
+        if (resolved.isEmpty()) return false
+        for (ch in resolved) {
+            if (ch.code >= 0x80) return false
+        }
+        val range = lengthRange ?: return false
+        val from = range.first
+        val to = range.second
+        if (from <= 0 || to < from || to > 256) return false
+        if (resolved.length <= 1) return false
+        if (to >= 31) return true
+        val base = BigInteger.valueOf(resolved.length.toLong())
+        var room = BigInteger.ZERO
+        for (k in from..to) {
+            room = room.add(base.pow(k))
+            if (room >= XHTTP_SESSION_ID_MIN_ROOM) return true
+        }
+        return false
+    }
+
+    private fun JsonElement.asJsonStringOrNull(): String? =
+        (this as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+    private fun JsonElement.asJsonBoolOrNull(): Boolean? =
+        (this as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+
+    private fun JsonElement.asJsonIntOrNull(): Int? {
+        val p = this as? JsonPrimitive ?: return null
+        if (p.isString) return null
+        val raw = p.content
+        if (raw == "true" || raw == "false" || raw == "null") return null
+        return raw.toIntOrNull()
+    }
+
+    private fun JsonElement.asJsonLongOrNull(): Long? {
+        val p = this as? JsonPrimitive ?: return null
+        if (p.isString) return null
+        val raw = p.content
+        if (raw == "true" || raw == "false" || raw == "null") return null
+        return raw.toLongOrNull()
+    }
+
+    private fun sanitizeXhttpXmux(element: JsonElement): JsonObject? {
+        val obj = element as? JsonObject ?: return null
+        val out = LinkedHashMap<String, JsonElement>()
+        var maxConnectionsTo = 0
+        var maxConcurrencyTo = 0
+        for ((key, value) in obj) {
+            when (key.lowercase()) {
+                "maxconnections" -> parseXrayInt32Range(value)?.let { (_, to) ->
+                    maxConnectionsTo = to
+                    out["maxConnections"] = value
+                }
+                "maxconcurrency" -> parseXrayInt32Range(value)?.let { (_, to) ->
+                    maxConcurrencyTo = to
+                    out["maxConcurrency"] = value
+                }
+                "cmaxreusetimes" -> if (parseXrayInt32Range(value) != null) out["cMaxReuseTimes"] = value
+                "hmaxrequesttimes" -> if (parseXrayInt32Range(value) != null) out["hMaxRequestTimes"] = value
+                "hmaxreusablesecs" -> if (parseXrayInt32Range(value) != null) out["hMaxReusableSecs"] = value
+                "hkeepaliveperiod" -> if (value.asJsonLongOrNull() != null) out["hKeepAlivePeriod"] = value
+            }
+        }
+        // Xray rejects specifying both maxConnections and maxConcurrency simultaneously.
+        if (maxConnectionsTo > 0 && maxConcurrencyTo > 0) {
+            out.remove("maxConcurrency")
+        }
+        return if (out.isEmpty()) null else JsonObject(out)
+    }
+
+    private fun sanitizeXhttpFields(
+        source: JsonObject,
+        effectiveMode: String,
         outerHeaders: Map<String, String>,
         allowedDialerProxyTags: Set<String>,
         allowDownloadSockopt: Boolean,
-        depth: Int = 0,
+        includeIdentityFields: Boolean,
+        depth: Int,
     ): JsonObject {
-        if (depth > 2) return buildJsonObject {}
+        if (depth > 4) return buildJsonObject {}
         val out = LinkedHashMap<String, JsonElement>()
-        for ((key, value) in extra) {
-            if (key == "host" || key == "path" || key == "mode") continue
-            when (key) {
+        var rawSessionIdTable: String? = null
+        var rawSessionIdLengthElement: JsonElement? = null
+        var parsedSessionIdLength: Pair<Int, Int>? = null
+        var droppedUplinkDataPlacement = false
+
+        for ((key, value) in source) {
+            when (key.lowercase()) {
+                "host" -> if (includeIdentityFields && value.asJsonStringOrNull() != null) {
+                    out["host"] = value
+                }
+                "path" -> if (includeIdentityFields && value.asJsonStringOrNull() != null) {
+                    out["path"] = value
+                }
+                "mode" -> if (includeIdentityFields && effectiveMode != "auto") {
+                    out["mode"] = JsonPrimitive(effectiveMode)
+                }
                 "headers" -> (value as? JsonObject)?.let { hdrs ->
-                    val filtered = JsonObject(hdrs.filterKeys { !it.equals("host", ignoreCase = true) })
-                    if (filtered.isNotEmpty()) out["headers"] = filtered
+                    val filtered = LinkedHashMap<String, JsonElement>()
+                    for ((hk, hv) in hdrs) {
+                        if (!hk.equals("host", ignoreCase = true) && hv.asJsonStringOrNull() != null) {
+                            filtered[hk] = hv
+                        }
+                    }
+                    if (filtered.isNotEmpty()) out["headers"] = JsonObject(filtered)
                 }
-                "downloadSettings" -> (value as? JsonObject)?.let { ds ->
-                    val cleaned = sanitizeXhttpDownloadSettings(ds, allowedDialerProxyTags, allowDownloadSockopt, depth + 1)
-                    if (cleaned.isNotEmpty()) out["downloadSettings"] = cleaned
+                "xpaddingbytes" -> parseXrayInt32Range(value)?.let { (from, to) ->
+                    if (from > 0 && to > 0) out["xPaddingBytes"] = value
                 }
-                else -> out[key] = value
+                "xpaddingobfsmode" -> if (value.asJsonBoolOrNull() != null) out["xPaddingObfsMode"] = value
+                "nogrpcheader" -> if (value.asJsonBoolOrNull() != null) out["noGRPCHeader"] = value
+                "nosseheader" -> if (value.asJsonBoolOrNull() != null) out["noSSEHeader"] = value
+                "xpaddingkey" -> if (value.asJsonStringOrNull() != null) out["xPaddingKey"] = value
+                "xpaddingheader" -> if (value.asJsonStringOrNull() != null) out["xPaddingHeader"] = value
+                "sessionidkey" -> if (value.asJsonStringOrNull() != null) out["sessionIDKey"] = value
+                "seqkey" -> if (value.asJsonStringOrNull() != null) out["seqKey"] = value
+                "uplinkdatakey" -> if (value.asJsonStringOrNull() != null) out["uplinkDataKey"] = value
+                "xpaddingplacement" -> value.asJsonStringOrNull()?.let { placement ->
+                    if (placement in XHTTP_VALID_PADDING_PLACEMENTS) out["xPaddingPlacement"] = value
+                }
+                "xpaddingmethod" -> value.asJsonStringOrNull()?.let { method ->
+                    if (method in XHTTP_VALID_PADDING_METHODS) out["xPaddingMethod"] = value
+                }
+                "uplinkdataplacement" -> {
+                    val placement = value.asJsonStringOrNull()
+                    when (placement) {
+                        "auto", "body" -> {
+                            out["uplinkDataPlacement"] = value
+                            droppedUplinkDataPlacement = false
+                        }
+                        "cookie", "header" -> if (effectiveMode == "packet-up") {
+                            out["uplinkDataPlacement"] = value
+                            droppedUplinkDataPlacement = false
+                        } else {
+                            out.remove("uplinkDataPlacement")
+                            droppedUplinkDataPlacement = true
+                        }
+                        else -> {
+                            out.remove("uplinkDataPlacement")
+                            droppedUplinkDataPlacement = true
+                        }
+                    }
+                }
+                "uplinkhttpmethod" -> value.asJsonStringOrNull()?.trim()?.let { method ->
+                    if (method.isNotEmpty() && (!method.equals("GET", ignoreCase = true) || effectiveMode == "packet-up")) {
+                        out["uplinkHTTPMethod"] = JsonPrimitive(method)
+                    }
+                }
+                "sessionidplacement" -> value.asJsonStringOrNull()?.let { placement ->
+                    if (placement in XHTTP_VALID_META_PLACEMENTS) out["sessionIDPlacement"] = value
+                }
+                "seqplacement" -> value.asJsonStringOrNull()?.let { placement ->
+                    if (placement in XHTTP_VALID_META_PLACEMENTS) out["seqPlacement"] = value
+                }
+                "sessionidtable" -> {
+                    rawSessionIdTable = value.asJsonStringOrNull()
+                }
+                "sessionidlength" -> parseXrayInt32Range(value)?.let { range ->
+                    rawSessionIdLengthElement = value
+                    parsedSessionIdLength = range
+                }
+                "uplinkchunksize" -> if (parseXrayInt32Range(value) != null) out["uplinkChunkSize"] = value
+                "scmaxeachpostbytes" -> if (parseXrayInt32Range(value) != null) out["scMaxEachPostBytes"] = value
+                "scminpostsintervalms" -> if (parseXrayInt32Range(value) != null) out["scMinPostsIntervalMs"] = value
+                "scstreamupserversecs" -> if (parseXrayInt32Range(value) != null) out["scStreamUpServerSecs"] = value
+                "scmaxbufferedposts" -> if (value.asJsonLongOrNull() != null) out["scMaxBufferedPosts"] = value
+                "servermaxheaderbytes" -> value.asJsonIntOrNull()?.let { maxBytes ->
+                    if (maxBytes >= 0) out["serverMaxHeaderBytes"] = value
+                }
+                "xmux" -> sanitizeXhttpXmux(value)?.let { out["xmux"] = it }
+                "downloadsettings" -> if (effectiveMode != "stream-one") {
+                    (value as? JsonObject)?.let { ds ->
+                        val cleaned = sanitizeXhttpDownloadSettings(ds, allowedDialerProxyTags, allowDownloadSockopt, depth + 1)
+                        if (cleaned.isNotEmpty()) out["downloadSettings"] = cleaned
+                    }
+                }
+                "extra" -> if (includeIdentityFields) {
+                    (value as? JsonObject)?.let { extraObj ->
+                        val cleaned = sanitizeXhttpExtra(
+                            extra = extraObj,
+                            effectiveMode = effectiveMode,
+                            outerHeaders = outerHeaders,
+                            allowedDialerProxyTags = allowedDialerProxyTags,
+                            allowDownloadSockopt = allowDownloadSockopt,
+                            depth = depth + 1,
+                        )
+                        if (cleaned.isNotEmpty()) out["extra"] = cleaned
+                    }
+                }
             }
         }
-        if ("headers" !in out && outerHeaders.isNotEmpty()) {
+
+        if (droppedUplinkDataPlacement) {
+            out.remove("uplinkDataKey")
+            out.remove("uplinkChunkSize")
+        }
+
+        val sessionIdTable = rawSessionIdTable
+        val sessionIdLengthElement = rawSessionIdLengthElement
+        if (!sessionIdTable.isNullOrEmpty()) {
+            if (isValidXhttpSessionIdConfig(sessionIdTable, parsedSessionIdLength)) {
+                out["sessionIDTable"] = JsonPrimitive(sessionIdTable)
+                sessionIdLengthElement?.let { out["sessionIDLength"] = it }
+            }
+        } else if (sessionIdLengthElement != null) {
+            val range = parsedSessionIdLength
+            if (range != null && range.first >= 0 && range.second >= 0) {
+                out["sessionIDLength"] = sessionIdLengthElement
+            }
+        }
+
+        if (!includeIdentityFields && out.isNotEmpty() && "headers" !in out && outerHeaders.isNotEmpty()) {
             out["headers"] = buildJsonObject { outerHeaders.forEach { (k, v) -> put(k, v) } }
         }
         return JsonObject(out)
     }
+
+    private fun sanitizeXhttpExtra(
+        extra: JsonObject,
+        effectiveMode: String,
+        outerHeaders: Map<String, String>,
+        allowedDialerProxyTags: Set<String>,
+        allowDownloadSockopt: Boolean,
+        depth: Int = 0,
+    ): JsonObject = sanitizeXhttpFields(
+        source = extra,
+        effectiveMode = effectiveMode,
+        outerHeaders = outerHeaders,
+        allowedDialerProxyTags = allowedDialerProxyTags,
+        allowDownloadSockopt = allowDownloadSockopt,
+        includeIdentityFields = false,
+        depth = depth,
+    )
 
     private fun sanitizeXhttpDownloadSettings(
         stream: JsonObject,
@@ -1266,47 +1587,119 @@ object XrayConfigFactory {
         allowDownloadSockopt: Boolean,
         depth: Int = 0,
     ): JsonObject {
-        if (depth > 2) return buildJsonObject {}
+        if (depth > 4) return buildJsonObject {}
         val out = LinkedHashMap<String, JsonElement>()
+        var network = ""
+        var security = ""
+        var hasRealityPublicKey = false
+
         for ((key, value) in stream) {
-            when (key) {
-                "tlsSettings" -> (value as? JsonObject)?.let { tlsObj ->
+            when (key.lowercase()) {
+                "address" -> value.asJsonStringOrNull()?.takeIf { it.isNotBlank() }?.let {
+                    out["address"] = JsonPrimitive(it)
+                }
+                "port" -> value.asJsonIntOrNull()?.takeIf { it in 1..65535 }?.let {
+                    out["port"] = JsonPrimitive(it)
+                }
+                "network" -> {
+                    val net = value.asJsonStringOrNull()?.trim()?.lowercase() ?: return buildJsonObject {}
+                    if (net !in XHTTP_DOWNLOAD_VALID_NETWORKS) return buildJsonObject {}
+                    network = net
+                    if (net.isNotEmpty()) out["network"] = JsonPrimitive(net)
+                }
+                "security" -> {
+                    val sec = value.asJsonStringOrNull()?.trim()?.lowercase() ?: return buildJsonObject {}
+                    if (sec != "" && sec != "none" && sec != "tls" && sec != "reality") {
+                        return buildJsonObject {}
+                    }
+                    security = sec
+                    if (sec.isNotEmpty()) out["security"] = JsonPrimitive(sec)
+                }
+                "tlssettings" -> (value as? JsonObject)?.let { tlsObj ->
                     val cleaned = LinkedHashMap<String, JsonElement>()
                     for ((tk, tv) in tlsObj) {
-                        if (tk == "allowInsecure") continue
-                        if (tk == "fingerprint") {
-                            val fp = (tv as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
-                            if (fp != null) cleaned["fingerprint"] = JsonPrimitive(safeFingerprint(fp))
-                        } else {
-                            cleaned[tk] = tv
+                        when (tk.lowercase()) {
+                            "allowinsecure" -> Unit
+                            "fingerprint" -> tv.asJsonStringOrNull()?.takeIf { it.isNotBlank() }?.let {
+                                cleaned["fingerprint"] = JsonPrimitive(safeFingerprint(it))
+                            }
+                            "servername" -> tv.asJsonStringOrNull()?.let { cleaned["serverName"] = JsonPrimitive(it) }
+                            "alpn" -> (tv as? JsonArray)?.let { arr ->
+                                val valid = arr.mapNotNull { it.asJsonStringOrNull()?.takeIf(String::isNotBlank) }
+                                val invalidFromMitm = valid.size > 1 && valid.any { it.equals("fromMitm", ignoreCase = true) }
+                                if (valid.isNotEmpty() && !invalidFromMitm) {
+                                    cleaned["alpn"] = JsonArray(valid.map(::JsonPrimitive))
+                                }
+                            }
+                            "pinnedpeercertsha256" -> tv.asJsonStringOrNull()
+                                ?.takeIf(::isValidPinnedPeerCertSha256)
+                                ?.let { cleaned["pinnedPeerCertSha256"] = JsonPrimitive(it) }
+                            "verifypeercertbyname" -> tv.asJsonStringOrNull()?.let { cleaned["verifyPeerCertByName"] = JsonPrimitive(it) }
+                            "echconfiglist" -> tv.asJsonStringOrNull()?.let { cleaned["echConfigList"] = JsonPrimitive(it) }
                         }
                     }
                     out["tlsSettings"] = JsonObject(cleaned)
                 }
-                "realitySettings" -> (value as? JsonObject)?.let { relObj ->
-                    val cleaned = LinkedHashMap<String, JsonElement>(relObj)
-                    val fp = (relObj["fingerprint"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                    cleaned["fingerprint"] = JsonPrimitive(safeFingerprint(fp))
-                    val spx = (relObj["spiderX"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                    if (spx != null) cleaned["spiderX"] = JsonPrimitive(safeSpiderX(spx).ifEmpty { "/" })
+                "realitysettings" -> (value as? JsonObject)?.let { relObj ->
+                    val cleaned = LinkedHashMap<String, JsonElement>()
+                    for ((rk, rv) in relObj) {
+                        when (rk.lowercase()) {
+                            "servername" -> rv.asJsonStringOrNull()?.let { cleaned["serverName"] = JsonPrimitive(it) }
+                            "fingerprint" -> rv.asJsonStringOrNull()?.let { cleaned["fingerprint"] = JsonPrimitive(safeFingerprint(it)) }
+                            "publickey" -> rv.asJsonStringOrNull()?.let(::normalizedRealityPublicKey)?.let {
+                                hasRealityPublicKey = true
+                                cleaned["publicKey"] = JsonPrimitive(it)
+                            }
+                            "password" -> rv.asJsonStringOrNull()?.let(::normalizedRealityPublicKey)?.let {
+                                hasRealityPublicKey = true
+                                cleaned["password"] = JsonPrimitive(it)
+                            }
+                            "shortid" -> rv.asJsonStringOrNull()?.let(::normalizeRealityShortId)?.takeIf { it.isNotEmpty() }?.let {
+                                cleaned["shortId"] = JsonPrimitive(it)
+                            }
+                            "spiderx" -> rv.asJsonStringOrNull()?.let { cleaned["spiderX"] = JsonPrimitive(safeSpiderX(it).ifEmpty { "/" }) }
+                            "mldsa65verify" -> rv.asJsonStringOrNull()?.let(::normalizedMldsa65Verify)?.let {
+                                cleaned["mldsa65Verify"] = JsonPrimitive(it)
+                            }
+                        }
+                    }
+                    if ("fingerprint" !in cleaned) {
+                        cleaned["fingerprint"] = JsonPrimitive(safeFingerprint(null))
+                    }
                     out["realitySettings"] = JsonObject(cleaned)
                 }
                 "sockopt" -> if (allowDownloadSockopt) {
                     (value as? JsonObject)?.let { sock ->
-                        val dialer = (sock["dialerProxy"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        val dialer = sock.entries.firstOrNull { it.key.equals("dialerProxy", ignoreCase = true) }
+                            ?.value?.asJsonStringOrNull()
                         val cleaned = if (dialer != null && dialer !in allowedDialerProxyTags) {
-                            JsonObject(sock.filterKeys { it != "dialerProxy" })
+                            JsonObject(sock.filterKeys { !it.equals("dialerProxy", ignoreCase = true) })
                         } else {
                             sock
                         }
                         if (cleaned.isNotEmpty()) out["sockopt"] = cleaned
                     }
                 }
-                "xhttpSettings", "splithttpSettings" -> (value as? JsonObject)?.let { xh ->
-                    out[key] = sanitizeNestedXhttpSettings(xh, allowedDialerProxyTags, allowDownloadSockopt, depth + 1)
+                "xhttpsettings" -> (value as? JsonObject)?.let { xh ->
+                    out["xhttpSettings"] = sanitizeNestedXhttpSettings(xh, allowedDialerProxyTags, allowDownloadSockopt, depth + 1)
                 }
-                else -> out[key] = value
+                "splithttpsettings" -> (value as? JsonObject)?.let { xh ->
+                    out["splithttpSettings"] = sanitizeNestedXhttpSettings(xh, allowedDialerProxyTags, allowDownloadSockopt, depth + 1)
+                }
+                "wssettings" -> (value as? JsonObject)?.let {
+                    out["wsSettings"] = sanitizeDownloadHeadersObject(it, dropHostHeader = false)
+                }
+                "grpcsettings" -> (value as? JsonObject)?.let { out["grpcSettings"] = it }
+                "httpupgradesettings" -> (value as? JsonObject)?.let {
+                    out["httpupgradeSettings"] = sanitizeDownloadHeadersObject(it, dropHostHeader = true)
+                }
+                "tcpsettings" -> (value as? JsonObject)?.let { out["tcpSettings"] = it }
+                "rawsettings" -> (value as? JsonObject)?.let { out["rawSettings"] = it }
+                "kcpsettings" -> (value as? JsonObject)?.let { out["kcpSettings"] = sanitizeDownloadKcpSettings(it) }
             }
+        }
+        if (security == "reality" && (!hasRealityPublicKey || network !in XHTTP_DOWNLOAD_REALITY_NETWORKS)) {
+            return buildJsonObject {}
         }
         return JsonObject(out)
     }
@@ -1317,32 +1710,25 @@ object XrayConfigFactory {
         allowDownloadSockopt: Boolean,
         depth: Int,
     ): JsonObject {
-        if (depth > 2) return buildJsonObject {}
+        if (depth > 4) return buildJsonObject {}
         val nestedNonHostHeaders = LinkedHashMap<String, String>()
-        (xh["headers"] as? JsonObject)?.forEach { (k, v) ->
+        val rawHeaders = xh.entries.lastOrNull { it.key.equals("headers", ignoreCase = true) }?.value as? JsonObject
+        rawHeaders?.forEach { (k, v) ->
             if (!k.equals("host", ignoreCase = true)) {
-                (v as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { nestedNonHostHeaders[k] = it }
+                v.asJsonStringOrNull()?.let { nestedNonHostHeaders[k] = it }
             }
         }
-        val out = LinkedHashMap<String, JsonElement>()
-        for ((key, value) in xh) {
-            when (key) {
-                "headers" -> (value as? JsonObject)?.let { hdrs ->
-                    val filtered = JsonObject(hdrs.filterKeys { !it.equals("host", ignoreCase = true) })
-                    if (filtered.isNotEmpty()) out["headers"] = filtered
-                }
-                "extra" -> (value as? JsonObject)?.let { extraObj ->
-                    val cleaned = sanitizeXhttpExtra(extraObj, nestedNonHostHeaders, allowedDialerProxyTags, allowDownloadSockopt, depth + 1)
-                    if (cleaned.isNotEmpty()) out["extra"] = cleaned
-                }
-                "downloadSettings" -> (value as? JsonObject)?.let { ds ->
-                    val cleaned = sanitizeXhttpDownloadSettings(ds, allowedDialerProxyTags, allowDownloadSockopt, depth + 1)
-                    if (cleaned.isNotEmpty()) out["downloadSettings"] = cleaned
-                }
-                else -> out[key] = value
-            }
-        }
-        return JsonObject(out)
+        val rawMode = xh.entries.lastOrNull { it.key.equals("mode", ignoreCase = true) }?.value?.asJsonStringOrNull()
+        val nestedMode = normalizeXhttpMode(rawMode)
+        return sanitizeXhttpFields(
+            source = xh,
+            effectiveMode = nestedMode,
+            outerHeaders = nestedNonHostHeaders,
+            allowedDialerProxyTags = allowedDialerProxyTags,
+            allowDownloadSockopt = allowDownloadSockopt,
+            includeIdentityFields = true,
+            depth = depth,
+        )
     }
 
     private val KNOWN_VLESS_FLOWS = setOf("", "xtls-rprx-vision")

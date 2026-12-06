@@ -22,6 +22,8 @@ import kotlinx.serialization.json.Json
 
 internal const val PROBE_BATCH_MAX_TARGETS = 24
 internal const val PROBE_BATCH_MAX_BYTES = 256 * 1024
+internal const val PROBE_STREAM_BATCH_MAX_TARGETS = 256
+internal const val PROBE_STREAM_BATCH_MAX_BYTES = 512 * 1024
 
 internal val PROBE_TARGET_VALIDATION_ERRORS = setOf(
     "forbidden_field",
@@ -37,6 +39,13 @@ internal sealed interface ProbeCliOutcome {
     data class Results(val items: List<ProbeResultItem>) : ProbeCliOutcome
     data object ValidationError : ProbeCliOutcome
     data object UnavailableOrTimedOut : ProbeCliOutcome
+}
+
+internal sealed interface ProbeStreamOutcome {
+    data object Completed : ProbeStreamOutcome
+    data object ValidationError : ProbeStreamOutcome
+    data object Unsupported : ProbeStreamOutcome
+    data object UnavailableOrTimedOut : ProbeStreamOutcome
 }
 
 private val DefaultProbeJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -180,6 +189,7 @@ internal suspend fun runProbeCliProcess(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
                 ProbeCliOutcome.UnavailableOrTimedOut
             } finally {
                 cancelWatcher.cancel()
@@ -188,6 +198,324 @@ internal suspend fun runProbeCliProcess(
         }
     }
     result ?: ProbeCliOutcome.UnavailableOrTimedOut
+}
+
+internal fun parseProbeStreamLine(line: String, json: Json = DefaultProbeJson): ProbeResultItem? {
+    val trimmed = line.trim()
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+    return runCatching { json.decodeFromString(ProbeResultItem.serializer(), trimmed) }.getOrNull()
+}
+
+internal fun classifyProbeStreamCliFailure(stderrText: String): ProbeStreamOutcome {
+    if (stderrText.contains("flag provided but not defined", ignoreCase = true)) {
+        return ProbeStreamOutcome.Unsupported
+    }
+    return when (classifyProbeCliFailure(stderrText)) {
+        ProbeCliOutcome.ValidationError -> ProbeStreamOutcome.ValidationError
+        else -> ProbeStreamOutcome.UnavailableOrTimedOut
+    }
+}
+
+internal suspend fun runProbeCliStreamProcess(
+    exe: File,
+    spec: ProbeSpec,
+    onItem: (ProbeResultItem) -> Unit,
+    json: Json = DefaultProbeJson,
+): ProbeStreamOutcome = withContext(Dispatchers.IO) {
+    val payload = json.encodeToString(ProbeSpec.serializer(), spec).toByteArray(Charsets.UTF_8)
+    val timeoutMillis = probeChunkTimeoutMillis(spec)
+    val result = withTimeoutOrNull(timeoutMillis) {
+        val process = try {
+            ProcessBuilder(exe.absolutePath, "--probe-stream").start()
+        } catch (_: Exception) {
+            return@withTimeoutOrNull ProbeStreamOutcome.UnavailableOrTimedOut
+        }
+        coroutineScope {
+            val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    process.destroyForcibly()
+                }
+            }
+            try {
+                val writer = launch {
+                    runCatching {
+                        process.outputStream.use { out ->
+                            out.write(payload)
+                            out.flush()
+                        }
+                    }
+                }
+                val stderr = async {
+                    process.errorStream.use { stream ->
+                        val cap = 4096
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(1024)
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n < 0) break
+                            val keep = (cap - out.size()).coerceAtLeast(0).coerceAtMost(n)
+                            if (keep > 0) out.write(buf, 0, keep)
+                        }
+                        out.toString(Charsets.UTF_8)
+                    }
+                }
+                process.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        currentCoroutineContext().ensureActive()
+                        parseProbeStreamLine(line, json)?.let(onItem)
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                writer.join()
+                val errText = stderr.await()
+                val exitCode = process.waitFor()
+                if (exitCode == 0) {
+                    ProbeStreamOutcome.Completed
+                } else {
+                    classifyProbeStreamCliFailure(errText)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                ProbeStreamOutcome.UnavailableOrTimedOut
+            } finally {
+                cancelWatcher.cancel()
+                if (process.isAlive) process.destroyForcibly()
+            }
+        }
+    }
+    result ?: ProbeStreamOutcome.UnavailableOrTimedOut
+}
+
+/**
+ * Executes a full URL-test sweep preferring true per-node streaming over service IPC (`probe_stream`)
+ * or `yumi-service --probe-stream`, falling back cleanly to batched IPC (`probe`) or `--probe`
+ * for older service binaries and mock backends, while bisecting any chunk rejected for a single
+ * malformed target.
+ */
+internal suspend fun runCoreProbeStream(
+    spec: ProbeSpec,
+    streamIpc: (suspend (ServiceRequest, (ProbeResultItem) -> Unit) -> ServiceStatus?)? = null,
+    requestIpc: suspend (ServiceRequest) -> ServiceStatus?,
+    cliStreamRunner: (suspend (ProbeSpec, (ProbeResultItem) -> Unit) -> ProbeStreamOutcome)? = probeServiceExecutable()?.let { exe ->
+        { chunk, onItem -> runProbeCliStreamProcess(exe, chunk, onItem) }
+    },
+    cliRunner: (suspend (ProbeSpec) -> ProbeCliOutcome)? = probeServiceExecutable()?.let { exe ->
+        { chunk -> runProbeCliProcess(exe, chunk) }
+    },
+    onResult: (nodeId: String, millis: Int?) -> Unit,
+    streamMaxTargets: Int = PROBE_STREAM_BATCH_MAX_TARGETS,
+    streamMaxBytes: Int = PROBE_STREAM_BATCH_MAX_BYTES,
+    batchMaxTargets: Int = PROBE_BATCH_MAX_TARGETS,
+    batchMaxBytes: Int = PROBE_BATCH_MAX_BYTES,
+) {
+    if (spec.targets.isEmpty()) return
+
+    val deliveredLock = Any()
+    val delivered = HashSet<String>(spec.targets.size * 2)
+    fun deliver(id: String, millis: Int?) {
+        val first = synchronized(deliveredLock) { delivered.add(id) }
+        if (first) onResult(id, millis)
+    }
+
+    fun undelivered(chunk: ProbeSpec): ProbeSpec {
+        val remaining = synchronized(deliveredLock) {
+            chunk.targets.filter { it.id !in delivered }
+        }
+        return chunk.copy(targets = remaining)
+    }
+
+    fun emitMissing(chunk: ProbeSpec) {
+        undelivered(chunk).targets.forEach { deliver(it.id, null) }
+    }
+
+    var streamIpcAvailable = streamIpc != null
+    var batchedIpcAvailable = true
+    var cliStreamAvailable = cliStreamRunner != null
+    val cliAvailable = cliRunner != null
+
+    suspend fun runLegacyCli(chunk: ProbeSpec) {
+        currentCoroutineContext().ensureActive()
+        val pending = undelivered(chunk)
+        if (pending.targets.isEmpty()) return
+        val runner = cliRunner ?: run {
+            emitMissing(pending)
+            return
+        }
+        for (small in splitProbeBatches(pending, maxTargets = batchMaxTargets, maxBytes = batchMaxBytes)) {
+            suspend fun probeSmall(sub: ProbeSpec) {
+                currentCoroutineContext().ensureActive()
+                val left = undelivered(sub)
+                if (left.targets.isEmpty()) return
+                when (val outcome = runner(left)) {
+                    is ProbeCliOutcome.Results -> {
+                        outcome.items.forEach { item -> deliver(item.id, item.millis.takeIf { it > 0 }) }
+                        emitMissing(left)
+                    }
+                    ProbeCliOutcome.ValidationError -> {
+                        if (left.targets.size > 1) {
+                            val mid = left.targets.size / 2
+                            probeSmall(left.copy(targets = left.targets.subList(0, mid)))
+                            probeSmall(left.copy(targets = left.targets.subList(mid, left.targets.size)))
+                        } else {
+                            emitMissing(left)
+                        }
+                    }
+                    ProbeCliOutcome.UnavailableOrTimedOut -> emitMissing(left)
+                }
+            }
+            probeSmall(small)
+        }
+    }
+
+    suspend fun runCliStream(chunk: ProbeSpec) {
+        currentCoroutineContext().ensureActive()
+        val pending = undelivered(chunk)
+        if (pending.targets.isEmpty()) return
+        if (!cliStreamAvailable) {
+            if (cliAvailable) runLegacyCli(pending) else emitMissing(pending)
+            return
+        }
+        val runner = cliStreamRunner ?: run {
+            if (cliAvailable) runLegacyCli(pending) else emitMissing(pending)
+            return
+        }
+        when (runner(pending) { item -> deliver(item.id, item.millis.takeIf { it > 0 }) }) {
+            ProbeStreamOutcome.Completed -> emitMissing(pending)
+            ProbeStreamOutcome.ValidationError -> {
+                if (pending.targets.size > 1) {
+                    val mid = pending.targets.size / 2
+                    runCliStream(pending.copy(targets = pending.targets.subList(0, mid)))
+                    runCliStream(pending.copy(targets = pending.targets.subList(mid, pending.targets.size)))
+                } else {
+                    emitMissing(pending)
+                }
+            }
+            ProbeStreamOutcome.Unsupported -> {
+                cliStreamAvailable = false
+                if (cliAvailable) runLegacyCli(pending) else emitMissing(pending)
+            }
+            ProbeStreamOutcome.UnavailableOrTimedOut -> emitMissing(pending)
+        }
+    }
+
+    suspend fun runBatchedIpc(chunk: ProbeSpec) {
+        currentCoroutineContext().ensureActive()
+        val pending = undelivered(chunk)
+        if (pending.targets.isEmpty()) return
+        for (small in splitProbeBatches(pending, maxTargets = batchMaxTargets, maxBytes = batchMaxBytes)) {
+            if (!batchedIpcAvailable) break
+            suspend fun probeSmall(sub: ProbeSpec) {
+                currentCoroutineContext().ensureActive()
+                val left = undelivered(sub)
+                if (left.targets.isEmpty() || !batchedIpcAvailable) return
+                val reply = try {
+                    requestIpc(ServiceRequest(command = "probe", probe = left))
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    null
+                }
+                val results = reply?.probeResults
+                if (results != null) {
+                    results.forEach { item -> deliver(item.id, item.millis.takeIf { it > 0 }) }
+                    emitMissing(left)
+                    return
+                }
+                if (reply?.error in PROBE_TARGET_VALIDATION_ERRORS) {
+                    if (left.targets.size > 1) {
+                        val mid = left.targets.size / 2
+                        probeSmall(left.copy(targets = left.targets.subList(0, mid)))
+                        probeSmall(left.copy(targets = left.targets.subList(mid, left.targets.size)))
+                    } else {
+                        emitMissing(left)
+                    }
+                    return
+                }
+                if (reply == null || reply.state == "unavailable" || reply.error == "unknown_command" ||
+                    reply.error == null
+                ) {
+                    batchedIpcAvailable = false
+                    return
+                }
+                // Transient/non-validation failure on this small batch: fall through to CLI for it.
+                runCliStream(left)
+            }
+            probeSmall(small)
+        }
+        val leftover = undelivered(pending)
+        if (leftover.targets.isNotEmpty()) {
+            runCliStream(leftover)
+        }
+    }
+
+    suspend fun probeChunk(chunk: ProbeSpec) {
+        currentCoroutineContext().ensureActive()
+        val pending = undelivered(chunk)
+        if (pending.targets.isEmpty()) return
+
+        if (streamIpcAvailable) {
+            val streamer = streamIpc
+            if (streamer != null) {
+                var streamedAny = false
+                val reply = try {
+                    streamer(ServiceRequest(command = "probe_stream", probe = pending)) { item ->
+                        streamedAny = true
+                        deliver(item.id, item.millis.takeIf { it > 0 })
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    null
+                }
+                if (reply?.state == "ok" && reply.error == null) {
+                    emitMissing(pending)
+                    return
+                }
+                if (reply?.error in PROBE_TARGET_VALIDATION_ERRORS) {
+                    if (pending.targets.size > 1) {
+                        val mid = pending.targets.size / 2
+                        probeChunk(pending.copy(targets = pending.targets.subList(0, mid)))
+                        probeChunk(pending.copy(targets = pending.targets.subList(mid, pending.targets.size)))
+                    } else {
+                        emitMissing(pending)
+                    }
+                    return
+                }
+                when {
+                    reply?.error == "unknown_command" -> {
+                        streamIpcAvailable = false
+                    }
+                    reply == null || reply.state == "unavailable" ||
+                        (reply.error == null && reply.state != "ok" && !streamedAny) -> {
+                        streamIpcAvailable = false
+                        batchedIpcAvailable = false
+                    }
+                }
+            } else {
+                streamIpcAvailable = false
+            }
+        }
+
+        val afterStream = undelivered(pending)
+        if (afterStream.targets.isEmpty()) return
+        if (batchedIpcAvailable) {
+            runBatchedIpc(afterStream)
+        } else {
+            runCliStream(afterStream)
+        }
+    }
+
+    val batches = splitProbeBatches(spec, maxTargets = streamMaxTargets, maxBytes = streamMaxBytes)
+    for (batch in batches) {
+        probeChunk(batch)
+    }
 }
 
 /**
@@ -242,7 +570,9 @@ internal suspend fun runCoreProbeBatches(
                 }
                 return
             }
-            if (reply == null || reply.state == "unavailable" || reply.error == "unknown_command") {
+            if (reply == null || reply.state == "unavailable" || reply.error == "unknown_command" ||
+                reply.error == null
+            ) {
                 ipcAvailable = false
             }
         }

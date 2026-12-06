@@ -247,6 +247,51 @@ func runProbeCLI() error {
 	return json.NewEncoder(os.Stdout).Encode(results)
 }
 
+func runProbeStreamCLI() error {
+	// Silence xray-core's init()-registered stdout logger so stdout carries strictly NDJSON
+	// ProbeResultItem lines streamed as each target completes.
+	xlog.RegisterHandler(discardLogHandler{})
+	input, err := io.ReadAll(io.LimitReader(os.Stdin, maxFrame*4))
+	if err != nil {
+		return err
+	}
+	var spec ProbeSpec
+	dec := json.NewDecoder(bytes.NewReader(input))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&spec); err != nil {
+		return err
+	}
+	if err := validateProbeSpec(&spec); err != nil {
+		_, _ = os.Stderr.WriteString(err.Error() + "\n")
+		return err
+	}
+	outboundIface := ""
+	if resolved, err := outboundInterface(spec.OutboundAdapter); err == nil {
+		outboundIface = resolved
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), probeBatchBudget(spec))
+	defer cancel()
+	var writeErr error
+	_, err = runProbesStreaming(ctx, spec, outboundIface, func(item ProbeResultItem) {
+		if writeErr != nil {
+			return
+		}
+		line, mErr := json.Marshal(item)
+		if mErr != nil {
+			return
+		}
+		line = append(line, '\n')
+		if _, wErr := os.Stdout.Write(line); wErr != nil {
+			writeErr = wErr
+			cancel()
+		}
+	})
+	if writeErr != nil {
+		return writeErr
+	}
+	return err
+}
+
 func outboundTargetsLoopback(out map[string]any) bool {
 	if out == nil {
 		return false
@@ -615,6 +660,15 @@ func closeProbeHandler(h xoutbound.Handler, isWireGuard bool, cancelled bool) {
 }
 
 func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]ProbeResultItem, error) {
+	return runProbesStreaming(ctx, spec, outboundIface, nil)
+}
+
+func runProbesStreaming(
+	ctx context.Context,
+	spec ProbeSpec,
+	outboundIface string,
+	onResult func(ProbeResultItem),
+) ([]ProbeResultItem, error) {
 	if err := validateProbeSpec(&spec); err != nil {
 		return nil, err
 	}
@@ -754,6 +808,18 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 	}
 	close(jobs)
 
+	var emitMu sync.Mutex
+	emit := func(idx int, ms int) {
+		results[idx].Millis = ms
+		if onResult != nil && probeCtx.Err() == nil {
+			emitMu.Lock()
+			if probeCtx.Err() == nil {
+				onResult(results[idx])
+			}
+			emitMu.Unlock()
+		}
+	}
+
 	var wg sync.WaitGroup
 	for w := 0; w < concurrency; w++ {
 		wg.Add(1)
@@ -767,14 +833,17 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 				// immediately on large batches and malformed nodes stay isolated.
 				rawCfg, err := decodeDetourConfig(preparedTargets[idx])
 				if err != nil {
+					emit(idx, -1)
 					continue
 				}
 				obCfg, err := rawCfg.Build()
 				if err != nil {
+					emit(idx, -1)
 					continue
 				}
 				if needsProbeSenderRewrite(rawCfg, supportTagMap) {
 					if err := prepareProbeOutboundConfig(obCfg, supportTagMap); err != nil {
+						emit(idx, -1)
 						continue
 					}
 				}
@@ -783,15 +852,18 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 				}
 				rawObj, err := core.CreateObject(host, obCfg)
 				if err != nil {
+					emit(idx, -1)
 					continue
 				}
 				h, ok := rawObj.(xoutbound.Handler)
 				if !ok {
+					emit(idx, -1)
 					continue
 				}
 				isWireGuard := strings.EqualFold(rawCfg.Protocol, "wireguard")
 				if err := h.Start(); err != nil {
 					closeProbeHandler(h, isWireGuard, probeCtx.Err() != nil)
+					emit(idx, -1)
 					continue
 				}
 				if probeCtx.Err() != nil {
@@ -801,7 +873,7 @@ func runProbes(ctx context.Context, spec ProbeSpec, outboundIface string) ([]Pro
 				muxEnabled := rawCfg.MuxSettings != nil && rawCfg.MuxSettings.Enabled
 				ms := measureProbeHandler(probeCtx, h, obCfg.Tag, reqTemplate, timeout, muxEnabled)
 				closeProbeHandler(h, isWireGuard, probeCtx.Err() != nil)
-				results[idx].Millis = ms
+				emit(idx, ms)
 			}
 		}()
 	}

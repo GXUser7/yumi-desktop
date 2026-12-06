@@ -1345,9 +1345,67 @@ type errorWithDetail struct {
 
 func (e errorWithDetail) Error() string { return e.code }
 
+func writeIPCFrame(conn net.Conn, payload []byte) error {
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	frame := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))
+	copy(frame[4:], payload)
+	_, err := conn.Write(frame)
+	return err
+}
+
+func serveProbeStream(conn net.Conn, s *supervisor, r Request) {
+	outbound, _ := s.resolveOutbound(r.Probe.OutboundAdapter)
+	ctx, cancel := context.WithTimeout(context.Background(), probeBatchBudget(*r.Probe))
+	defer cancel()
+
+	// Detect client disconnect / cancel immediately so aborted sweeps do not keep running
+	// orphaned Xray probes inside the service after the desktop app times out or cancels.
+	_ = conn.SetReadDeadline(time.Time{})
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		var buf [1]byte
+		_, _ = conn.Read(buf[:])
+		cancel()
+	}()
+	defer func() {
+		_ = conn.SetReadDeadline(time.Unix(1, 0))
+		<-readDone
+	}()
+
+	var writeErr error
+	_, err := runProbesStreaming(ctx, *r.Probe, outbound, func(item ProbeResultItem) {
+		if writeErr != nil {
+			return
+		}
+		itemCopy := item
+		payload, mErr := json.Marshal(ProbeStreamFrame{Version: 1, Item: &itemCopy})
+		if mErr != nil {
+			return
+		}
+		if wErr := writeIPCFrame(conn, payload); wErr != nil {
+			writeErr = wErr
+			cancel()
+		}
+	})
+	if writeErr != nil {
+		return
+	}
+	finalFrame := ProbeStreamFrame{Version: 1, Done: true}
+	if err != nil {
+		finalFrame.Error = "probe_failed"
+		finalFrame.Detail = detailOf(err)
+	}
+	if payload, mErr := json.Marshal(finalFrame); mErr == nil {
+		_ = writeIPCFrame(conn, payload)
+	}
+}
+
 /*
-One client connection: authenticated, one request frame in, one status frame out. Separate read
-and write deadlines keep slow commands from starving the status reply.
+One client connection: authenticated, one request frame in, one status frame out (or a sequence
+of ProbeStreamFrame frames for `probe_stream`). Separate read and write deadlines keep slow
+commands from starving the status reply.
 */
 func serveClient(conn net.Conn, owner string, s *supervisor) {
 	defer conn.Close()
@@ -1364,6 +1422,10 @@ func serveClient(conn net.Conn, owner string, s *supervisor) {
 		return
 	}
 	request, err := decodeRequest(data)
+	if err == nil && request.Command == "probe_stream" {
+		serveProbeStream(conn, s, request)
+		return
+	}
 	var status Status
 	if err != nil {
 		status = Status{Version: 1, State: "failed", Error: err.Error(), KillSwitch: s.shieldUp.Load()}
@@ -1371,11 +1433,7 @@ func serveClient(conn net.Conn, owner string, s *supervisor) {
 		status = s.handle(request)
 	}
 	reply, _ := json.Marshal(status)
-	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	frame := make([]byte, 4+len(reply))
-	binary.BigEndian.PutUint32(frame[:4], uint32(len(reply)))
-	copy(frame[4:], reply)
-	_, _ = conn.Write(frame)
+	_ = writeIPCFrame(conn, reply)
 }
 
 // The accept loop every platform runs once its listener is up.

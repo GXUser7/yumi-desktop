@@ -73,6 +73,7 @@ class LatencyTester(
     private val isTunnelRunning: () -> Boolean = { false },
     private val resolveNode: (ProxyNode, String) -> ProxyNode = DEFAULT_RESOLVE_NODE,
     private val dohBatchBudgetMillis: Long = ServerAddressResolver.DEFAULT_BATCH_BUDGET_MILLIS,
+    private val resolveCoreInKotlin: Boolean = true,
 ) {
     private var resolver: (String) -> InetAddress = InetAddress::getByName
 
@@ -358,7 +359,11 @@ class LatencyTester(
             }
         }
 
-        val resolvedMembers = resolveNodesForBatch(rawMembers.values.toList(), settings)
+        val resolvedMembers = if (resolveCoreInKotlin) {
+            resolveNodesForBatch(rawMembers.values.toList(), settings)
+        } else {
+            rawMembers.values.toList()
+        }
         coroutineContext.ensureActive()
 
         val lock = Any()

@@ -67,6 +67,21 @@ class DesktopRequestMatrixTest {
         "xhttp-packet-up" to TransportOptions.Xhttp(path = "/x", mode = "packet-up"),
         "xhttp-stream-up" to TransportOptions.Xhttp(path = "/x", mode = "stream-up"),
         "xhttp-stream-one" to TransportOptions.Xhttp(path = "/x", mode = "stream-one"),
+        "xhttp-sanitized-auto-header" to TransportOptions.Xhttp(
+            path = "/x",
+            mode = "auto",
+            extraJson = """{"uplinkDataPlacement":"header","uplinkHTTPMethod":"GET","xPaddingBytes":"100-200","xmux":{"maxConnections":"2","maxConcurrency":"4"}}""",
+        ),
+        "xhttp-packet-up-header" to TransportOptions.Xhttp(
+            path = "/x",
+            mode = "packet-up",
+            extraJson = """{"uplinkDataPlacement":"header","uplinkHTTPMethod":"GET","xPaddingObfsMode":true,"xPaddingPlacement":"header","xPaddingMethod":"tokenish","sessionIDTable":"hex","sessionIDLength":"16"}""",
+        ),
+        "xhttp-stream-one-download" to TransportOptions.Xhttp(
+            path = "/x",
+            mode = "stream-one",
+            extraJson = """{"downloadSettings":{"address":"dl.example.com","port":443,"network":"xhttp"},"xPaddingBytes":"64-128"}""",
+        ),
     )
 
     private val security: List<Pair<String, TlsOptions?>> = listOf(

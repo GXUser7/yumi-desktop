@@ -4,19 +4,26 @@ import com.mydrop.vpn.core.model.*
 import com.mydrop.vpn.data.ProfileRepository
 import com.mydrop.vpn.data.SettingsRepository
 import com.mydrop.vpn.shared.R
+import com.yumi.desktop.model.ProbeResultItem
 import com.yumi.desktop.model.ServiceRequest
 import com.yumi.desktop.model.ServiceStatus
+import com.yumi.desktop.platform.StreamingProbeBackend
 import com.yumi.desktop.platform.TunnelBackend
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.*
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -522,5 +529,218 @@ class AutoSelectAndFailoverTest {
         assertFalse(shouldMinimizeToTrayOnClose(minimizeToTrayOnClose = true, traySupported = false, smoke = false, trayFailed = false))
         assertFalse(shouldMinimizeToTrayOnClose(minimizeToTrayOnClose = true, traySupported = true, smoke = true, trayFailed = false))
         assertFalse(shouldMinimizeToTrayOnClose(minimizeToTrayOnClose = true, traySupported = true, smoke = false, trayFailed = true))
+    }
+
+    /**
+     * Regression for GXUser7/yumi-desktop#5: with both autoSelectFastest and autoFailover enabled,
+     * connecting on a freshly added subscription whose sweep exceeds the pre-connect budget used to
+     * leave only the first wave (~8 alive + ~16 dead) measured while the middle majority stayed
+     * permanently without status (`null`). Connect must still finish promptly on the fastest server
+     * from wave 1, and the remaining eligible servers must finish measuring seamlessly in the
+     * background so every server gets a real status (ping or unreachable).
+     */
+    @Test fun autoSelectFastestWithFailoverCompletesRemainingServerStatusesAfterBudgetedConnect() = runTest {
+        val now = 20_000_000L
+        val eligibleNodes = List(48) { idx ->
+            makeNode("DE", "Server-${"%02d".format(idx)}", "198.51.100.${idx + 1}")
+        }
+        val excludedNl = makeNode("NL", "Excluded-NL", "198.51.101.1")
+        val probedIds = CopyOnWriteArrayList<String>()
+
+        // Wave 1 (first 16 workers): indices 0..7 respond fast (alive), indices 8..15 fail at 4_500ms,
+        // and indices 16..47 take 6_000ms (> 5_000ms sweep budget) during the pre-connect sweep so they
+        // get cut off by sweepBudgetMillis and MUST be finished by the background continuation sweep.
+        withModel(
+            nodes = eligibleNodes + excludedNl,
+            settingsInit = {
+                it.copy(
+                    autoSelectFastest = true,
+                    autoFailover = true,
+                    serverFilterCountries = setOf("NL"),
+                    serverFilterCountryMode = CountryFilterMode.Exclude,
+                    serverSort = ServerSort.Latency,
+                )
+            },
+            measureLatency = { node, _ ->
+                probedIds.add(node.id)
+                val idx = eligibleNodes.indexOfFirst { it.id == node.id }
+                when {
+                    idx in 0..7 -> {
+                        delay(100)
+                        LatencyResult(node.id, 30 + idx * 5, now, failed = false)
+                    }
+                    idx in 8..15 -> {
+                        delay(4_500)
+                        LatencyResult(node.id, 0, now, failed = true)
+                    }
+                    idx in 16..23 -> {
+                        delay(2_000)
+                        LatencyResult(node.id, 60 + idx, now, failed = false)
+                    }
+                    else -> {
+                        delay(2_000)
+                        LatencyResult(node.id, 0, now, failed = true)
+                    }
+                }
+            },
+            checkTunnel = { true },
+            clock = { now },
+        ) { model, backend ->
+            val connectJob = model.toggleConnection()
+            // Advance past the 5_000ms pre-connect budget: wave 1 finishes (~16-24 nodes), connect picks
+            // the fastest server from wave 1 and connects without waiting for all 48 nodes.
+            advanceTimeBy(5_100)
+            runCurrent()
+            connectJob.join()
+            assertEquals("connected", model.status.value.state)
+            assertEquals(listOf(eligibleNodes[0].id), backend.connects)
+            assertTrue(model.pinging.value, "Background continuation sweep must be running for unmeasured tail")
+            val progress = model.pingProgress.value
+            assertNotNull(progress)
+            assertTrue(progress.first in 1 until 48, "Progress should continue from already-measured count, got $progress")
+            assertEquals(48, progress.second)
+
+            // Let background continuation finish measuring every remaining eligible server.
+            advanceTimeBy(15_000)
+            runCurrent()
+            assertFalse(model.pinging.value)
+            assertNull(model.pingProgress.value)
+
+            val latencies = model.profiles.state.value.latencies
+            assertTrue(excludedNl.id !in probedIds, "Excluded country must never be swept in continuation either")
+            assertNull(latencies[excludedNl.id])
+            val missing = eligibleNodes.filter { latencies[it.id] == null }
+            assertTrue(missing.isEmpty(), "All 48 eligible servers must have a status, missing ${missing.size}")
+            val sorted = ServerListHelpers.sortNodes(eligibleNodes, ServerSort.Latency, latencies)
+            assertEquals(16, sorted.count { r -> latencies[r.id]?.let { !it.failed && it.millis > 0 } == true })
+            assertEquals(32, sorted.count { r -> latencies[r.id]?.failed == true })
+            assertEquals(0, sorted.count { latencies[it.id] == null }, "Zero servers may remain in unmeasured limbo")
+        }
+    }
+
+    @Test fun autoSelectFastestWithStreamingCoreProberMeasures60ServersInSingleWave() = runBlocking {
+        val dir = Files.createTempDirectory("yumi-autoselect-stream-").toFile()
+        val modelScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            SettingsRepository(dir, modelScope).update {
+                it.copy(
+                    deviceId = "test",
+                    subscriptionAutoUpdate = false,
+                    pingMode = PingMode.UrlTest,
+                    resolveServerAddress = false,
+                    autoSelectFastest = true,
+                    autoFailover = true,
+                )
+            }
+            val nodes = List(60) { idx ->
+                makeNode("DE", "Stream-${"%02d".format(idx)}", "198.51.100.${idx + 1}")
+            }
+            val profiles = ProfileRepository(dir, modelScope)
+            profiles.addSubscription(Subscription("sub-1", "Main", "https://example.com/sub"))
+            profiles.addNodes(nodes)
+
+            val streamBatchSizes = CopyOnWriteArrayList<Int>()
+            val connects = CopyOnWriteArrayList<String>()
+            val backend = object : StreamingProbeBackend {
+                @Volatile var state = "disconnected"
+                @Volatile var nodeId: String? = null
+                override suspend fun request(request: ServiceRequest): ServiceStatus {
+                    when (request.command) {
+                        "connect" -> {
+                            state = "connected"
+                            nodeId = request.nodeId
+                            request.nodeId?.let(connects::add)
+                        }
+                        "disconnect" -> {
+                            state = "disconnected"
+                            nodeId = null
+                        }
+                    }
+                    return ServiceStatus(
+                        state = state,
+                        nodeId = nodeId,
+                        connectedAt = if (state == "connected") 1L else 0L,
+                        probePort = if (state == "connected") 19001 else 0,
+                        probeUser = "u",
+                        probePassword = "p",
+                        geoReady = true,
+                    )
+                }
+
+                override suspend fun probeStream(
+                    request: ServiceRequest,
+                    onItem: (ProbeResultItem) -> Unit,
+                ): ServiceStatus {
+                    val targets = request.probe!!.targets
+                    streamBatchSizes.add(targets.size)
+                    // 10 alive servers (fastest at index 45 — beyond old 24-node batch!), 50 dead.
+                    targets.forEachIndexed { idx, target ->
+                        val ms = when {
+                            idx == 45 -> 12
+                            idx % 6 == 0 -> 40 + idx
+                            else -> -1
+                        }
+                        onItem(ProbeResultItem(target.id, ms))
+                    }
+                    return ServiceStatus(state = "ok")
+                }
+            }
+
+            val model = DesktopModel(
+                backend = backend,
+                directory = dir,
+                scope = modelScope,
+                measureLatency = null, // production coreProber path
+                checkTunnel = { true },
+            )
+            try {
+                model.toggleConnection().join()
+                val latencies = model.profiles.state.value.latencies
+                assertEquals(listOf(60), streamBatchSizes.toList(), "All 60 targets must stream in one wave")
+                assertEquals(60, latencies.size, "Every server must receive a status (alive or failed)")
+                assertEquals(listOf(nodes[45].id), connects.toList(), "Fastest server beyond index 24 must be selected")
+                assertEquals(nodes[45].id, model.profiles.state.value.selectedNodeId)
+                assertFalse(model.pinging.value, "No leftover continuation needed when all 60 finished in wave 1")
+            } finally {
+                model.close()
+            }
+        } finally {
+            modelScope.cancel()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun backgroundContinuationAfterAutoSelectCanBeCancelledByUser() = runTest {
+        val now = 30_000_000L
+        val nodes = List(40) { idx ->
+            makeNode("DE", "Cancel-${"%02d".format(idx)}", "198.51.102.${idx + 1}")
+        }
+        withModel(
+            nodes = nodes,
+            settingsInit = { it.copy(autoSelectFastest = true, autoFailover = true) },
+            measureLatency = { node, _ ->
+                val idx = nodes.indexOfFirst { it.id == node.id }
+                if (idx < 8) {
+                    delay(100)
+                    LatencyResult(node.id, 25 + idx, now, failed = false)
+                } else {
+                    delay(4_500)
+                    LatencyResult(node.id, 0, now, failed = true)
+                }
+            },
+            clock = { now },
+        ) { model, _ ->
+            val connectJob = model.toggleConnection()
+            advanceTimeBy(5_100)
+            runCurrent()
+            connectJob.join()
+            assertEquals("connected", model.status.value.state)
+            assertTrue(model.pinging.value, "Background continuation should start for remaining tail")
+
+            model.cancelPing()
+            runCurrent()
+            assertFalse(model.pinging.value)
+            assertNull(model.pingProgress.value)
+        }
     }
 }

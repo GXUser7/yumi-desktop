@@ -104,7 +104,17 @@ class DesktopModel(
     private var pendingSettingsWake: CompletableDeferred<Unit>? = null
     private var settingsBurstBaseKey: ConnectReconnectKey? = null
     private val statusPollWakeup = Channel<Unit>(Channel.CONFLATED)
-    private data class PingRequest(val sequence: Long = 0, val nodes: List<ProxyNode> = emptyList())
+    private data class PingRequest(
+        val sequence: Long = 0,
+        val nodes: List<ProxyNode> = emptyList(),
+        val initialCompleted: Int = 0,
+        val totalCount: Int = nodes.size,
+    )
+    private data class ConnectResolution(
+        val node: ProxyNode,
+        val remainingToSweep: List<ProxyNode> = emptyList(),
+        val sweepTotal: Int = 0,
+    )
     private val pingRequests = MutableStateFlow(PingRequest())
     private var connectionProbe: Job? = null
     private var tunnelMonitor: Job? = null
@@ -132,8 +142,13 @@ class DesktopModel(
     private val coreProber = CoreProber { nodes, currentSettings, timeoutMillis, concurrency, onResult ->
         val spec = ConnectRequestFactory.buildProbeSpec(nodes, currentSettings, desktop.value, timeoutMillis, concurrency)
         if (spec.targets.isEmpty()) return@CoreProber
-        runCoreProbeBatches(
+        val streamIpc: (suspend (ServiceRequest, (ProbeResultItem) -> Unit) -> ServiceStatus?)? =
+            (backend as? StreamingProbeBackend)?.let { streaming ->
+                { req, onItem -> streaming.probeStream(req, onItem) }
+            }
+        runCoreProbeStream(
             spec = spec,
+            streamIpc = streamIpc,
             requestIpc = { req -> backend.request(req) },
             onResult = onResult,
         )
@@ -143,6 +158,7 @@ class DesktopModel(
         settingsProvider = { settings.value },
         coreProber = coreProber,
         isTunnelRunning = { status.value.state == "connected" },
+        resolveCoreInKotlin = false,
     )
     private suspend fun probeSingle(node: ProxyNode, mode: PingMode): LatencyResult =
         measureLatency?.invoke(node, mode)
@@ -160,10 +176,12 @@ class DesktopModel(
                     pingProgress.value = null
                     return@collectLatest
                 }
+                val total = request.totalCount.coerceAtLeast(request.nodes.size)
+                val baseCompleted = request.initialCompleted.coerceIn(0, total)
                 pinging.value = true
-                pingProgress.value = 0 to request.nodes.size
+                pingProgress.value = baseCompleted to total
                 try {
-                    measureServers(request.nodes)
+                    measureServers(request.nodes, initialCompleted = baseCompleted, totalCount = total)
                     completedPingSequence.value = request.sequence
                 }
                 catch (cancelled: CancellationException) { throw cancelled }
@@ -579,11 +597,26 @@ class DesktopModel(
         }
     }
     private suspend fun connectSelected(silentWhenEmpty: Boolean = false) {
-        val node = resolveNodeForConnect(silentWhenEmpty) ?: return
-        connectNode(node)
+        val resolved = resolveForConnect(silentWhenEmpty) ?: return
+        connectNode(resolved.node)
+        if (resolved.remainingToSweep.isNotEmpty() && status.value.state != "unavailable" && !pinging.value) {
+            val total = resolved.sweepTotal.coerceAtLeast(resolved.remainingToSweep.size)
+            val alreadyDone = (total - resolved.remainingToSweep.size).coerceAtLeast(0)
+            pingRequests.update {
+                PingRequest(
+                    sequence = it.sequence + 1,
+                    nodes = resolved.remainingToSweep,
+                    initialCompleted = alreadyDone,
+                    totalCount = total,
+                )
+            }
+        }
     }
 
-    internal suspend fun resolveNodeForConnect(silentWhenEmpty: Boolean = false): ProxyNode? {
+    internal suspend fun resolveNodeForConnect(silentWhenEmpty: Boolean = false): ProxyNode? =
+        resolveForConnect(silentWhenEmpty)?.node
+
+    private suspend fun resolveForConnect(silentWhenEmpty: Boolean = false): ConnectResolution? {
         val nodes = profiles.nodes
         if (nodes.isEmpty()) {
             if (!silentWhenEmpty) {
@@ -595,7 +628,7 @@ class DesktopModel(
         val selected = profiles.selectedNode()
         if (!currentSettings.autoSelectFastest) {
             if (selected == null && silentWhenEmpty) return null
-            return selected ?: nodes.first()
+            return ConnectResolution(selected ?: nodes.first())
         }
 
         val chosen = selected ?: nodes.first()
@@ -615,11 +648,13 @@ class DesktopModel(
                 logs.info(R.string.log_autoselect, only.name)
                 profiles.selectNode(only.id)
             }
-            return only
+            return ConnectResolution(only)
         }
 
         var activeCandidates = candidates
         var activeChosen = chosen
+        var remainingToSweep: List<ProxyNode> = emptyList()
+        var sweepTotal = 0
         val fastest = fastestFreshNode(activeCandidates) ?: run {
             val ordered = prioritizeAutoSelectSweepOrder(activeCandidates, activeChosen)
             logs.info(R.string.log_autoselect_measuring, ordered.size)
@@ -631,7 +666,7 @@ class DesktopModel(
             }
             var keepConnecting = false
             try {
-                measureCandidateBatch(ordered, budgetMillis = sweepBudgetMillis)
+                val measured = measureCandidateBatch(ordered, budgetMillis = sweepBudgetMillis)
 
                 val refreshedNodes = profiles.nodes
                 if (refreshedNodes.isEmpty()) {
@@ -651,6 +686,11 @@ class DesktopModel(
                 }
                 activeCandidates = refreshedCandidates
                 activeChosen = profiles.selectedNode() ?: refreshedNodes.first()
+                val activeIdSet = activeCandidates.mapTo(HashSet()) { it.id }
+                val orderedIds = ordered.mapTo(HashSet()) { it.id }
+                remainingToSweep = ordered.filter { it.id in activeIdSet && it.id !in measured.keys } +
+                    activeCandidates.filter { it.id !in orderedIds && it.id !in measured.keys }
+                sweepTotal = activeCandidates.size
                 val found = fastestFreshNode(activeCandidates)
                 keepConnecting = true
                 found
@@ -667,7 +707,11 @@ class DesktopModel(
             logs.info(R.string.log_autoselect, picked.name)
             profiles.selectNode(picked.id)
         }
-        return picked
+        return ConnectResolution(
+            node = picked,
+            remainingToSweep = remainingToSweep,
+            sweepTotal = sweepTotal,
+        )
     }
 
     internal fun fastestFreshNode(
@@ -723,36 +767,10 @@ class DesktopModel(
         if (nodes.isEmpty()) return emptyMap()
         val lock = Any()
         val collected = LinkedHashMap<String, LatencyResult>()
+        val pendingFlush = java.util.concurrent.ConcurrentLinkedQueue<LatencyResult>()
         val mode = settings.value.pingMode
-        try {
-            withTimeoutOrNull(budgetMillis) {
-                if (measureLatency == null && backend !is DemoBackend) {
-                    latencyTester.measureAll(nodes, mode) { result ->
-                        synchronized(lock) { collected[result.nodeId] = result }
-                    }
-                } else {
-                    coroutineScope {
-                        val remaining = java.util.concurrent.ConcurrentLinkedQueue(nodes)
-                        List(minOf(16, nodes.size)) {
-                            launch {
-                                while (isActive) {
-                                    val node = remaining.poll() ?: break
-                                    val result = try {
-                                        probeSingle(node, mode)
-                                    } catch (cancelled: CancellationException) {
-                                        throw cancelled
-                                    } catch (_: Exception) {
-                                        LatencyResult(node.id, 0, clock(), failed = true)
-                                    }
-                                    synchronized(lock) { collected[result.nodeId] = result }
-                                }
-                            }
-                        }.joinAll()
-                    }
-                }
-            }
-        } finally {
-            val batch = synchronized(lock) { collected.values.toList() }
+        fun flushPending() {
+            val batch = buildList { while (true) add(pendingFlush.poll() ?: break) }
             if (batch.isNotEmpty()) {
                 val currentIds = profiles.allNodes.mapTo(HashSet()) { it.id }
                 val surviving = batch.filter { it.nodeId in currentIds }
@@ -760,6 +778,50 @@ class DesktopModel(
                     profiles.recordLatencies(surviving)
                 }
             }
+        }
+        try {
+            withTimeoutOrNull(budgetMillis) {
+                coroutineScope {
+                    val writer = launch {
+                        while (isActive) {
+                            delay(250)
+                            flushPending()
+                        }
+                    }
+                    try {
+                        if (measureLatency == null && backend !is DemoBackend) {
+                            latencyTester.measureAll(nodes, mode) { result ->
+                                synchronized(lock) { collected[result.nodeId] = result }
+                                pendingFlush.add(result)
+                            }
+                        } else {
+                            coroutineScope {
+                                val remaining = java.util.concurrent.ConcurrentLinkedQueue(nodes)
+                                List(minOf(16, nodes.size)) {
+                                    launch {
+                                        while (isActive) {
+                                            val node = remaining.poll() ?: break
+                                            val result = try {
+                                                probeSingle(node, mode)
+                                            } catch (cancelled: CancellationException) {
+                                                throw cancelled
+                                            } catch (_: Exception) {
+                                                LatencyResult(node.id, 0, clock(), failed = true)
+                                            }
+                                            synchronized(lock) { collected[result.nodeId] = result }
+                                            pendingFlush.add(result)
+                                        }
+                                    }
+                                }.joinAll()
+                            }
+                        }
+                    } finally {
+                        writer.cancel()
+                    }
+                }
+            }
+        } finally {
+            flushPending()
         }
         return synchronized(lock) { LinkedHashMap(collected) }
     }
@@ -1641,17 +1703,21 @@ class DesktopModel(
         }
     }
 
-    private suspend fun measureServers(nodes: List<ProxyNode>) = coroutineScope {
+    private suspend fun measureServers(
+        nodes: List<ProxyNode>,
+        initialCompleted: Int = 0,
+        totalCount: Int = nodes.size,
+    ) = coroutineScope {
         val pending = java.util.concurrent.ConcurrentLinkedQueue<LatencyResult>()
         val completed = AtomicInteger(0)
-        val total = nodes.size
+        val total = totalCount.coerceAtLeast(nodes.size)
         fun flush() {
             val batch = buildList { while (true) add(pending.poll() ?: break) }
             if (batch.isNotEmpty()) {
                 val ids = profiles.allNodes.mapTo(HashSet()) { it.id }
                 profiles.recordLatencies(batch.filter { it.nodeId in ids })
             }
-            pingProgress.value = completed.get().coerceAtMost(total) to total
+            pingProgress.value = (initialCompleted + completed.get()).coerceAtMost(total) to total
         }
         val writer = launch { while (isActive) { delay(250); flush() } }
         val mode = settings.value.pingMode

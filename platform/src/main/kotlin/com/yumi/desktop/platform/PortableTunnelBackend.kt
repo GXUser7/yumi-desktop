@@ -4,6 +4,7 @@ import com.sun.jna.platform.win32.Kernel32
 import com.sun.jna.platform.win32.Shell32
 import com.sun.jna.platform.win32.ShellAPI
 import com.sun.jna.platform.win32.WinUser
+import com.yumi.desktop.model.ProbeResultItem
 import com.yumi.desktop.model.ServiceRequest
 import com.yumi.desktop.model.ServiceStatus
 import java.io.File
@@ -49,7 +50,7 @@ class PortableTunnelBackend(
     private val ownerProvider: (File) -> String? = { DesktopPlatform.currentUserOwner(it) },
     private val elevatedCheck: () -> Boolean = { DesktopPlatform.isProcessElevated() },
     private val disconnectedGeoUpdater: ((File, File) -> String?)? = null,
-) : TunnelBackend {
+) : StreamingProbeBackend {
     private val lifecycleLock = Mutex()
     private val random = SecureRandom()
     private val geoUpdateRunning = AtomicBoolean(false)
@@ -109,6 +110,31 @@ class PortableTunnelBackend(
                 }
             }
             if (request.command == "status") return idleStatus()
+        }
+        return reply
+    }
+
+    override suspend fun probeStream(
+        request: ServiceRequest,
+        onItem: (ProbeResultItem) -> Unit,
+    ): ServiceStatus {
+        val exe = serviceExeProvider()
+        if (exe == null) {
+            return ServiceStatus(state = "unavailable", error = "service_missing", mode = "portable")
+        }
+        val current = activeBackend ?: return idleStatus()
+        if (current !is StreamingProbeBackend) {
+            return ServiceStatus(state = "failed", error = "unknown_command", mode = "portable")
+        }
+        val reply = current.probeStream(request, onItem)
+        if (reply.state == "unavailable" && helperProcess?.isAlive == false) {
+            lifecycleLock.withLock {
+                if (activeBackend === current) {
+                    activeBackend = null
+                    helperProcess = null
+                    activeMode = ""
+                }
+            }
         }
         return reply
     }

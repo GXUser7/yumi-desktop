@@ -67,6 +67,14 @@ type ProbeResultItem struct {
     Millis int    `json:"millis"`
 }
 
+type ProbeStreamFrame struct {
+    Version int              `json:"version"`
+    Item    *ProbeResultItem `json:"item,omitempty"`
+    Done    bool             `json:"done,omitempty"`
+    Error   string           `json:"error,omitempty"`
+    Detail  string           `json:"detail,omitempty"`
+}
+
 type Options struct {
     MTU int `json:"mtu"`
     IPv6 bool `json:"ipv6"`
@@ -185,7 +193,7 @@ func decodeRequest(data []byte) (Request, error) {
     switch r.Command {
     case "status", "disconnect", "geo_update", "adapters", "shutdown", "logs":
         return r, nil
-    case "probe":
+    case "probe", "probe_stream":
         if err := validateProbeSpec(r.Probe); err != nil { return r, err }
         return r, nil
     case "connect":
@@ -516,7 +524,7 @@ func validateOutbound(out obj) error {
     return validateTree(out, 0)
 }
 
-var allowedFields = strings.Fields(`tag protocol settings streamSettings vnext address port users id flow encryption security alterId servers password method version secretKey peers endpoint allowedIPs publicKey preSharedKey reserved mtu user pass network tlsSettings realitySettings serverName alpn fingerprint pinnedPeerCertSha256 verifyPeerCertByName echConfigList mldsa65Verify shortId spiderX wsSettings grpcSettings httpupgradeSettings xhttpSettings splithttpSettings kcpSettings tcpSettings rawSettings hysteriaSettings sockopt auth congestion up down finalmask udp quicParams brutalUp brutalDown type header seed tti uplinkCapacity downlinkCapacity congestion readBufferSize writeBufferSize path host headers serviceName multiMode authority idle_timeout health_check_timeout permit_without_stream mode extra downloadSettings xPaddingBytes noGRPCHeader noSSEHeader scMaxEachPostBytes scMinPostsIntervalMs scMaxBufferedPosts scStreamUpServerSecs scMaxConcurrentStreams xmux maxConcurrency maxConnections cMaxReuseTimes hMaxRequestTimes hMaxReuseTimes hMaxReusableSecs hKeepAlivePeriod udpHop ports interval obfs salamanderPassword udphop`) 
+var allowedFields = strings.Fields(`tag protocol settings streamSettings vnext address port users id flow encryption security alterId servers password method version secretKey peers endpoint allowedIPs publicKey preSharedKey reserved mtu user pass network tlsSettings realitySettings serverName alpn fingerprint pinnedPeerCertSha256 verifyPeerCertByName echConfigList mldsa65Verify shortId spiderX wsSettings grpcSettings httpupgradeSettings xhttpSettings splithttpSettings kcpSettings tcpSettings rawSettings hysteriaSettings sockopt auth congestion up down finalmask udp quicParams brutalUp brutalDown type header seed tti uplinkCapacity downlinkCapacity congestion readBufferSize writeBufferSize path host headers serviceName multiMode authority idle_timeout health_check_timeout permit_without_stream mode extra downloadSettings xPaddingBytes xPaddingObfsMode xPaddingKey xPaddingHeader xPaddingPlacement xPaddingMethod uplinkHTTPMethod sessionIDPlacement sessionIDKey sessionIDTable sessionIDLength seqPlacement seqKey uplinkDataPlacement uplinkDataKey uplinkChunkSize serverMaxHeaderBytes noGRPCHeader noSSEHeader scMaxEachPostBytes scMinPostsIntervalMs scMaxBufferedPosts scStreamUpServerSecs scMaxConcurrentStreams xmux maxConcurrency maxConnections cMaxReuseTimes hMaxRequestTimes hMaxReuseTimes hMaxReusableSecs hKeepAlivePeriod udpHop ports interval obfs salamanderPassword udphop`) 
 
 func validateTree(value any, depth int) error {
     if depth > 12 { return errors.New("invalid_outbound") }

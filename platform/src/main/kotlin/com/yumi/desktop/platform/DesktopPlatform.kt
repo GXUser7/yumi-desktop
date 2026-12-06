@@ -55,6 +55,13 @@ interface TunnelBackend {
     suspend fun request(request: ServiceRequest): ServiceStatus
 }
 
+interface StreamingProbeBackend : TunnelBackend {
+    suspend fun probeStream(
+        request: ServiceRequest,
+        onItem: (ProbeResultItem) -> Unit,
+    ): ServiceStatus
+}
+
 /*
 Both backends speak the same wire: one UTF-8 JSON request frame, one reply frame, each headed by a
 big-endian 32-bit length, one exchange per connection, a megabyte cap both ways. The service
@@ -86,11 +93,14 @@ private fun readFrame(read: (ByteBuffer) -> Int): ByteArray {
 private fun decodeReply(reply: ByteArray): ServiceStatus =
     tunnelJson.decodeFromString<ServiceStatus>(reply.decodeToString()).also { require(it.version == 1) }
 
+private fun decodeStreamFrame(reply: ByteArray): ProbeStreamFrame =
+    tunnelJson.decodeFromString<ProbeStreamFrame>(reply.decodeToString()).also { require(it.version == 1) }
+
 class WindowsTunnelBackend internal constructor(
     private val pipeName: String = DesktopPlatform.PIPE_NAME,
     private val timeoutMillis: Long = 15_000L,
     private val expectedOwnerSids: Set<String> = setOf(DesktopPlatform.LOCAL_SYSTEM_SID),
-) : TunnelBackend {
+) : StreamingProbeBackend {
     internal constructor(
         pipeName: String,
         timeoutMillis: Long,
@@ -196,6 +206,123 @@ class WindowsTunnelBackend internal constructor(
         return reply ?: ServiceStatus(state = "unavailable", error = "service_unavailable")
     }
 
+    override suspend fun probeStream(
+        request: ServiceRequest,
+        onItem: (ProbeResultItem) -> Unit,
+    ): ServiceStatus {
+        if (!DesktopPlatform.isWindows) {
+            return ServiceStatus(state = "unavailable", error = "platform_not_supported")
+        }
+        val handleLock = Any()
+        var pipeHandle: WinNT.HANDLE? = null
+        val cancelled = AtomicBoolean(false)
+        val ioStarted = AtomicBoolean(false)
+        val ioFinished = AtomicBoolean(false)
+        val lastOpenError = AtomicInteger(0)
+
+        fun abortPipe() {
+            synchronized(handleLock) {
+                val handle = pipeHandle
+                if (handle != null && handle != WinBase.INVALID_HANDLE_VALUE) {
+                    Kernel32Extra.INSTANCE.CancelIoEx(handle, null)
+                }
+            }
+        }
+
+        val reply = withTimeoutOrNull(effectiveRequestTimeout(request, timeoutMillis)) {
+            suspendCancellableCoroutine { cont ->
+                cont.invokeOnCancellation {
+                    cancelled.set(true)
+                    abortPipe()
+                    if (ioStarted.get() && !ioFinished.get()) {
+                        thread(isDaemon = true, name = "yumi-pipe-stream-cancel") {
+                            var attempts = 0
+                            while (!ioFinished.get() && attempts++ < 50) {
+                                abortPipe()
+                                try {
+                                    Thread.sleep(10)
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                    ioStarted.set(true)
+                    try {
+                        if (cancelled.get()) {
+                            throw CancellationException("Windows pipe probe stream cancelled")
+                        }
+                        val handle = DesktopPlatform.openVerifiedPipe(pipeName, expectedOwnerSids, lastOpenError)
+                        synchronized(handleLock) {
+                            if (cancelled.get()) {
+                                Kernel32.INSTANCE.CloseHandle(handle)
+                                throw CancellationException("Windows pipe probe stream cancelled")
+                            }
+                            pipeHandle = handle
+                        }
+                        val bytes = tunnelJson.encodeToString(request).toByteArray(Charsets.UTF_8)
+                        require(bytes.size in 1..MAX_FRAME)
+                        val frame = ByteBuffer.allocate(4 + bytes.size).putInt(bytes.size).put(bytes).array()
+                        writeAll(handle, frame, cancelled)
+                        while (true) {
+                            val head = readExact(handle, 4, cancelled)
+                            val size = ByteBuffer.wrap(head).int
+                            require(size in 1..MAX_FRAME)
+                            val body = readExact(handle, size, cancelled)
+                            val event = decodeStreamFrame(body)
+                            event.item?.let { item ->
+                                if (!cancelled.get()) onItem(item)
+                            }
+                            if (event.error != null) {
+                                if (cont.isActive) {
+                                    cont.resume(ServiceStatus(state = "failed", error = event.error, detail = event.detail))
+                                }
+                                return@dispatch
+                            }
+                            if (event.done) {
+                                if (cont.isActive) cont.resume(ServiceStatus(state = "ok"))
+                                return@dispatch
+                            }
+                            if (event.item == null) {
+                                if (cont.isActive) cont.resume(ServiceStatus(state = "unavailable", error = "service_unavailable"))
+                                return@dispatch
+                            }
+                        }
+                    } catch (cancelledError: CancellationException) {
+                        if (cont.isActive) cont.resumeWithException(cancelledError)
+                    } catch (_: SecurityException) {
+                        if (cont.isActive) cont.resume(ServiceStatus(state = "unavailable", error = "service_denied"))
+                    } catch (_: Exception) {
+                        if (cont.isActive) {
+                            val openErr = lastOpenError.get()
+                            val code = if (openErr != 0) {
+                                DesktopPlatform.classifyWindowsPipeOpenError(openErr)
+                            } else {
+                                DesktopPlatform.diagnoseWindowsPipe(pipeName, expectedOwnerSids)
+                            }
+                            cont.resume(ServiceStatus(state = "unavailable", error = code))
+                        }
+                    } catch (fatal: Throwable) {
+                        if (cont.isActive) cont.resumeWithException(fatal)
+                    } finally {
+                        ioFinished.set(true)
+                        val toClose = synchronized(handleLock) {
+                            val handle = pipeHandle
+                            pipeHandle = null
+                            handle
+                        }
+                        if (toClose != null && toClose != WinBase.INVALID_HANDLE_VALUE) {
+                            Kernel32.INSTANCE.CloseHandle(toClose)
+                        }
+                    }
+                }
+            }
+        }
+        return reply ?: ServiceStatus(state = "unavailable", error = "service_unavailable")
+    }
+
     private fun writeAll(handle: WinNT.HANDLE, data: ByteArray, cancelled: AtomicBoolean) {
         var offset = 0
         val written = IntByReference()
@@ -244,7 +371,7 @@ class WindowsTunnelBackend internal constructor(
 class UnixTunnelBackend(
     private val socketPath: Path = Path.of(DesktopPlatform.SOCKET_PATH),
     private val timeoutMillis: Long = 15_000,
-) : TunnelBackend {
+) : StreamingProbeBackend {
     override suspend fun request(request: ServiceRequest): ServiceStatus = withTimeoutOrNull(effectiveRequestTimeout(request, timeoutMillis)) {
         val job = coroutineContext[Job]
         runInterruptible(Dispatchers.IO) {
@@ -272,6 +399,58 @@ class UnixTunnelBackend(
                 ServiceStatus(state = "unavailable", error = DesktopPlatform.diagnoseUnixSocket(socketPath))
             } catch (error: Exception) {
                 // The socket either is not there or cannot be opened; inspect POSIX state without locale strings.
+                val statusError = if (error is java.nio.file.AccessDeniedException) {
+                    "service_denied"
+                } else {
+                    DesktopPlatform.diagnoseUnixSocket(socketPath)
+                }
+                ServiceStatus(state = "unavailable", error = statusError)
+            }
+        }
+    } ?: ServiceStatus(state = "unavailable", error = "service_unavailable")
+
+    override suspend fun probeStream(
+        request: ServiceRequest,
+        onItem: (ProbeResultItem) -> Unit,
+    ): ServiceStatus = withTimeoutOrNull(effectiveRequestTimeout(request, timeoutMillis)) {
+        val job = coroutineContext[Job]
+        runInterruptible(Dispatchers.IO) {
+            try {
+                val address = UnixDomainSocketAddress.of(socketPath)
+                if (!Files.exists(address.path)) {
+                    return@runInterruptible ServiceStatus(state = "unavailable", error = "service_missing")
+                }
+                if (!Files.isReadable(address.path) || !Files.isWritable(address.path)) {
+                    return@runInterruptible ServiceStatus(state = "unavailable", error = "service_denied")
+                }
+                SocketChannel.open(StandardProtocolFamily.UNIX).use { channel ->
+                    channel.connect(address)
+                    val bytes = tunnelJson.encodeToString(request).toByteArray(Charsets.UTF_8)
+                    require(bytes.size in 1..MAX_FRAME)
+                    val frame = frameOf(bytes)
+                    while (frame.hasRemaining()) channel.write(frame)
+                    var terminal: ServiceStatus? = null
+                    while (terminal == null) {
+                        val reply = readFrame { buffer -> channel.read(buffer) }
+                        val event = decodeStreamFrame(reply)
+                        event.item?.let { item ->
+                            if (job?.isActive != false) onItem(item)
+                        }
+                        terminal = when {
+                            event.error != null -> ServiceStatus(state = "failed", error = event.error, detail = event.detail)
+                            event.done -> ServiceStatus(state = "ok")
+                            event.item == null -> ServiceStatus(state = "unavailable", error = "service_unavailable")
+                            else -> null
+                        }
+                    }
+                    terminal
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (interrupted: ClosedByInterruptException) {
+                if (job?.isActive == false) throw CancellationException("Unix tunnel probe stream cancelled", interrupted)
+                ServiceStatus(state = "unavailable", error = DesktopPlatform.diagnoseUnixSocket(socketPath))
+            } catch (error: Exception) {
                 val statusError = if (error is java.nio.file.AccessDeniedException) {
                     "service_denied"
                 } else {
@@ -574,19 +753,31 @@ object DesktopPlatform {
         expectedOwnerSids: Set<String>,
         lastErrorOut: AtomicInteger? = null,
     ): WinNT.HANDLE {
-        val handle = Kernel32.INSTANCE.CreateFile(
-            pipeName,
-            WinNT.GENERIC_READ or WinNT.GENERIC_WRITE,
-            0,
-            null,
-            WinNT.OPEN_EXISTING,
-            SECURITY_SQOS_PRESENT or SECURITY_ANONYMOUS,
-            null,
-        )
+        var handle: WinNT.HANDLE? = null
+        var lastErr = 0
+        for (attempt in 0 until 25) {
+            handle = Kernel32.INSTANCE.CreateFile(
+                pipeName,
+                WinNT.GENERIC_READ or WinNT.GENERIC_WRITE,
+                0,
+                null,
+                WinNT.OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT or SECURITY_ANONYMOUS,
+                null,
+            )
+            if (handle != null && handle != WinBase.INVALID_HANDLE_VALUE) break
+            lastErr = Kernel32.INSTANCE.GetLastError()
+            if (lastErr != ERROR_PIPE_BUSY || attempt == 24) break
+            try {
+                Thread.sleep(20)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+        }
         if (handle == null || handle == WinBase.INVALID_HANDLE_VALUE) {
-            val err = Kernel32.INSTANCE.GetLastError()
-            lastErrorOut?.set(err)
-            throw java.io.IOException("CreateFile failed for pipe ($err)")
+            lastErrorOut?.set(lastErr)
+            throw java.io.IOException("CreateFile failed for pipe ($lastErr)")
         }
         val ownerSid = readObjectOwnerSid(handle)
         if (ownerSid == null || ownerSid !in expectedOwnerSids) {
@@ -971,6 +1162,7 @@ object DesktopPlatform {
     private const val ERROR_FILE_NOT_FOUND = 2
     private const val ERROR_PATH_NOT_FOUND = 3
     private const val ERROR_ACCESS_DENIED = 5
+    private const val ERROR_PIPE_BUSY = 231
     private const val ERROR_CANCELLED = 1223
     private const val SECURITY_SQOS_PRESENT = 0x00100000
     private const val SECURITY_ANONYMOUS = 0x00000000
@@ -997,7 +1189,7 @@ private interface Dwm : Library {
 
 
 internal fun effectiveRequestTimeout(request: ServiceRequest, defaultMillis: Long): Long =
-    if (request.command == "probe") {
+    if (request.command == "probe" || request.command == "probe_stream") {
         val probe = request.probe
         val perNode = probe?.timeoutMillis?.toLong()?.coerceAtLeast(500L) ?: 5_000L
         val targets = probe?.targets?.size?.coerceAtLeast(1) ?: 1

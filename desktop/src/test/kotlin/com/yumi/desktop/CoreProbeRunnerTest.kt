@@ -14,11 +14,15 @@ import com.yumi.desktop.model.ServiceStatus
 import com.yumi.desktop.platform.TunnelBackend
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
@@ -258,5 +262,115 @@ class CoreProbeRunnerTest {
             scope.cancel()
             directory.deleteRecursively()
         }
+    }
+
+    @Test fun streamingIpcSendsLargeBatchWithout24NodeWallAndPreservesPartialResultsOnCancel() = runBlocking {
+        val spec = dummySpec(60).copy(concurrency = 48)
+        val seenBatchSizes = CopyOnWriteArrayList<Int>()
+        val results = LinkedHashMap<String, Int?>()
+        val fastDone = CompletableDeferred<Unit>()
+
+        withTimeoutOrNull(400) {
+            runCoreProbeStream(
+                spec = spec,
+                streamIpc = { req, onItem ->
+                    val targets = req.probe!!.targets
+                    seenBatchSizes.add(targets.size)
+                    // Emit first 10 alive immediately, then hang as if the remaining 50 are slow/dead.
+                    targets.take(10).forEachIndexed { idx, target ->
+                        onItem(ProbeResultItem(target.id, 20 + idx))
+                    }
+                    fastDone.complete(Unit)
+                    awaitCancellation()
+                },
+                requestIpc = { error("batched IPC must not be called when streamIpc works") },
+                cliStreamRunner = null,
+                cliRunner = null,
+                onResult = { id, ms -> results[id] = ms },
+            )
+        }
+
+        assertTrue(fastDone.isCompleted)
+        assertEquals(listOf(60), seenBatchSizes.toList(), "60 targets must run in one streaming wave, not 24-node chunks")
+        assertEquals(10, results.size, "only the 10 streamed targets should be recorded on cancel; unprobed must not be marked dead")
+        assertTrue(results.values.all { it != null && it >= 20 })
+    }
+
+    @Test fun streamingIpcBisectsValidationErrorsAndFallsBackOnUnknownCommandOrPortableIdle() = runBlocking {
+        // 1. Bisect validation error in streamIpc without failing healthy siblings.
+        val spec1 = dummySpec(10)
+        val poisonId = "node-7"
+        val res1 = LinkedHashMap<String, Int?>()
+        runCoreProbeStream(
+            spec = spec1,
+            streamIpc = { req, onItem ->
+                val targets = req.probe!!.targets
+                if (targets.any { it.id == poisonId }) {
+                    ServiceStatus(state = "failed", error = "forbidden_field")
+                } else {
+                    targets.forEach { onItem(ProbeResultItem(it.id, 31)) }
+                    ServiceStatus(state = "ok")
+                }
+            },
+            requestIpc = { error("fallback not expected") },
+            cliStreamRunner = null,
+            cliRunner = null,
+            onResult = { id, ms -> res1[id] = ms },
+        )
+        assertEquals(10, res1.size)
+        assertNull(res1[poisonId])
+        assertEquals(9, res1.values.count { it == 31 })
+
+        // 2. Older service returning unknown_command for probe_stream falls back cleanly to batched probe IPC.
+        val spec2 = dummySpec(30)
+        var streamCalls = 0
+        var batchedCalls = 0
+        val res2 = LinkedHashMap<String, Int?>()
+        runCoreProbeStream(
+            spec = spec2,
+            streamIpc = { _, _ ->
+                streamCalls++
+                ServiceStatus(state = "failed", error = "unknown_command")
+            },
+            requestIpc = { req ->
+                batchedCalls++
+                ServiceStatus(
+                    state = "disconnected",
+                    probeResults = req.probe!!.targets.map { ProbeResultItem(it.id, 44) },
+                )
+            },
+            cliStreamRunner = null,
+            cliRunner = null,
+            onResult = { id, ms -> res2[id] = ms },
+        )
+        assertEquals(1, streamCalls)
+        assertEquals(2, batchedCalls, "30 targets split into 24+6 on legacy batched IPC fallback")
+        assertEquals(30, res2.size)
+        assertTrue(res2.values.all { it == 44 })
+
+        // 3. Portable idleStatus (disconnected, error = null) switches straight to streaming CLI without retrying IPC.
+        val spec3 = dummySpec(300)
+        var portableStreamIpcCalls = 0
+        var cliStreamCalls = 0
+        val res3 = LinkedHashMap<String, Int?>()
+        runCoreProbeStream(
+            spec = spec3,
+            streamIpc = { _, _ ->
+                portableStreamIpcCalls++
+                ServiceStatus(state = "disconnected", mode = "portable")
+            },
+            requestIpc = { error("batched IPC must be skipped when portable backend is idle") },
+            cliStreamRunner = { chunk, onItem ->
+                cliStreamCalls++
+                chunk.targets.forEach { onItem(ProbeResultItem(it.id, 52)) }
+                ProbeStreamOutcome.Completed
+            },
+            cliRunner = null,
+            onResult = { id, ms -> res3[id] = ms },
+        )
+        assertEquals(1, portableStreamIpcCalls, "portable idle IPC must not be retried on every batch")
+        assertEquals(2, cliStreamCalls, "300 targets split into 256+44 streaming CLI calls")
+        assertEquals(300, res3.size)
+        assertTrue(res3.values.all { it == 52 })
     }
 }

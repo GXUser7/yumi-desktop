@@ -57,6 +57,14 @@ import kotlinx.serialization.json.*
     val millis: Int,
 )
 
+@Serializable data class ProbeStreamFrame(
+    val version: Int = 1,
+    val item: ProbeResultItem? = null,
+    val done: Boolean = false,
+    val error: String? = null,
+    val detail: String? = null,
+)
+
 @Serializable data class TunnelOptions(
     val mtu: Int = 1500,
     val ipv6: Boolean = false,

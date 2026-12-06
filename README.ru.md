@@ -51,8 +51,9 @@
 
 | | |
 |:-:|:-:|
-| <img src="docs/screenshots/connect.png" width="420"> | <img src="docs/screenshots/routing.png" width="420"> |
-| <img src="docs/screenshots/servers.png" width="420"> | <img src="docs/screenshots/settings.png" width="420"> |
+| <img src="docs/screenshots/connect-v2.png" width="420" alt="Экран подключения"><br><sub>Подключение</sub> | <img src="docs/screenshots/servers-v2.png" width="420" alt="Список серверов"><br><sub>Серверы</sub> |
+| <img src="docs/screenshots/subscriptions-v2.png" width="420" alt="Подписки"><br><sub>Подписки</sub> | <img src="docs/screenshots/routing-v2.png" width="420" alt="Туннелирование и правила"><br><sub>Туннелирование</sub> |
+| <img src="docs/screenshots/speed-v2.png" width="420" alt="Спидометр"><br><sub>Спидометр</sub> | <img src="docs/screenshots/settings-v2.png" width="420" alt="Настройки в режиме «Налегке»"><br><sub>Настройки</sub> |
 
 Скриншоты сняты с флагом `--ui-demo`, который подставляет тестовые серверы и запускает все экраны
 поверх заглушки службы, имитирующей подключение.

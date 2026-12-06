@@ -45,8 +45,9 @@ glass over them, and dragging the window knocks them about on springs.
 
 | | |
 |:-:|:-:|
-| <img src="docs/screenshots/connect.png" width="420"> | <img src="docs/screenshots/routing.png" width="420"> |
-| <img src="docs/screenshots/servers.png" width="420"> | <img src="docs/screenshots/settings.png" width="420"> |
+| <img src="docs/screenshots/connect-v2.png" width="420" alt="Connect screen"><br><sub>Connect</sub> | <img src="docs/screenshots/servers-v2.png" width="420" alt="Servers list"><br><sub>Servers</sub> |
+| <img src="docs/screenshots/subscriptions-v2.png" width="420" alt="Subscriptions"><br><sub>Subscriptions</sub> | <img src="docs/screenshots/routing-v2.png" width="420" alt="Split tunnelling and routing"><br><sub>Routing</sub> |
+| <img src="docs/screenshots/speed-v2.png" width="420" alt="Speed test"><br><sub>Speed test</sub> | <img src="docs/screenshots/settings-v2.png" width="420" alt="Settings in Breeze mode"><br><sub>Settings</sub> |
 
 Taken with `--ui-demo`, which seeds made-up servers and runs every screen against a stand-in for the
 service that pretends to connect.

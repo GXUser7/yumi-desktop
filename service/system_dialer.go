@@ -355,7 +355,7 @@ func makeProbeControl(sockopt *internet.SocketConfig) func(network, address stri
 		if iface != nil && !isLoopbackDialTarget(address) {
 			var bindErr error
 			if err := c.Control(func(fd uintptr) {
-				bindErr = bindBootstrapSocket(fd, network, iface)
+				bindErr = bindBootstrapSocket(fd, network, address, iface)
 			}); err != nil {
 				return err
 			}
@@ -406,8 +406,12 @@ func (d *yumiDesktopSystemDialer) Dial(
 				srcAddr = &net.UDPAddr{IP: net.IPv4zero, Port: 0}
 			}
 		}
+		listenNetwork := "udp4"
+		if uaddr, ok := srcAddr.(*net.UDPAddr); ok && uaddr.IP != nil && uaddr.IP.To4() == nil {
+			listenNetwork = "udp6"
+		}
 		lc := net.ListenConfig{Control: ctl}
-		packetConn, err := lc.ListenPacket(dialCtx, srcAddr.Network(), srcAddr.String())
+		packetConn, err := lc.ListenPacket(dialCtx, listenNetwork, srcAddr.String())
 		if err != nil {
 			return nil, err
 		}

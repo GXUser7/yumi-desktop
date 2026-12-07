@@ -534,7 +534,7 @@ func bootstrapDialer(outboundIface, server string) net.Dialer {
 	d.Control = func(network, address string, c syscall.RawConn) error {
 		var bindErr error
 		if err := c.Control(func(fd uintptr) {
-			bindErr = bindBootstrapSocket(fd, network, iface)
+			bindErr = bindBootstrapSocket(fd, network, address, iface)
 		}); err != nil {
 			return err
 		}

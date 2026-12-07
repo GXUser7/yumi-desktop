@@ -8,7 +8,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func bindBootstrapSocket(fd uintptr, _ string, iface *net.Interface) error {
+func bindBootstrapSocket(fd uintptr, _, _ string, iface *net.Interface) error {
 	if iface == nil || iface.Name == "" {
 		return nil
 	}

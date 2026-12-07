@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -1087,4 +1089,54 @@ func TestCloseWriteDispatcherPropagatesTCPFINWithoutWaitingForUplinkOnly(t *test
 			t.Fatal("DispatchLink did not finish after half-close completion")
 		}
 	})
+}
+
+func TestProbeSystemDialerUDPBindsIPv4Interface(t *testing.T) {
+	ifaceName, err := outboundInterface("")
+	if err != nil || ifaceName == "" {
+		t.Skipf("no active default outbound interface available (%v)", err)
+	}
+	iface, err := net.InterfaceByName(ifaceName)
+	if err != nil {
+		t.Skipf("cannot resolve interface %q: %v", ifaceName, err)
+	}
+
+	// Regression: on Windows Go's net.ListenPacket("udp", "0.0.0.0:0") creates a dual-stack
+	// socket and passes network="udp6" to Control; yumiDesktopSystemDialer must use explicit
+	// "udp4" and bindBootstrapSocket must inspect address so IPv4 UDP probes (Hysteria2/TUIC)
+	// bound to an outbound interface never fail with WSAEINVAL.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ps := newProbeCallState(ctx, cancel)
+	defer ps.closeAll()
+	pctx := withProbeCallState(ctx, ps)
+
+	dialer := &yumiDesktopSystemDialer{base: &internet.DefaultSystemDialer{}}
+	dest := xnet.UDPDestination(xnet.ParseAddress("198.51.100.1"), xnet.Port(443))
+	conn, err := dialer.Dial(pctx, nil, dest, &internet.SocketConfig{Interface: ifaceName})
+	if err != nil {
+		t.Fatalf("UDP probe dial with Interface=%q failed: %v", ifaceName, err)
+	}
+	defer conn.Close()
+	if _, ok := conn.(*internet.PacketConnWrapper); !ok {
+		t.Fatalf("expected *internet.PacketConnWrapper, got %T", conn)
+	}
+
+	// Also verify bindBootstrapSocket directly when invoked through dual-stack ListenPacket("udp", "0.0.0.0:0").
+	lc := net.ListenConfig{
+		Control: func(network, address string, c syscall.RawConn) error {
+			var bindErr error
+			if err := c.Control(func(fd uintptr) {
+				bindErr = bindBootstrapSocket(fd, network, address, iface)
+			}); err != nil {
+				return err
+			}
+			return bindErr
+		},
+	}
+	pc, err := lc.ListenPacket(ctx, "udp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("dual-stack ListenPacket with bindBootstrapSocket failed on %q: %v", ifaceName, err)
+	}
+	_ = pc.Close()
 }

@@ -69,7 +69,7 @@ fun seedDemo(directory: File, nodeCount: Int = 6) {
     try {
         val settings = SettingsRepository(directory, scope)
         settings.update {
-            it.copy(deviceId = "demo", mtu = 1500, routingMode = RoutingMode.Global, autoFailover = false, subscriptionAutoUpdate = false, visualizer = Visualizer.Planet, language = AppLanguage.Russian)
+            it.copy(deviceId = "demo", mtu = 1500, routingMode = RoutingMode.Global, autoFailover = false, subscriptionAutoUpdate = false, subscriptionUpdateOnStart = false, visualizer = Visualizer.Planet, language = AppLanguage.Russian)
         }
         val desktop = JsonStore(File(directory, "desktop.json"), DesktopSettings.serializer(), DesktopSettings(), scope)
         desktop.update {

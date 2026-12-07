@@ -130,7 +130,7 @@ class AutoSelectAndFailoverTest {
         val modelScope = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]))
         try {
             SettingsRepository(dir, modelScope).update {
-                settingsInit(it.copy(deviceId = "test", subscriptionAutoUpdate = false))
+                settingsInit(it.copy(deviceId = "test", subscriptionAutoUpdate = false, subscriptionUpdateOnStart = false))
             }
             val profiles = ProfileRepository(dir, modelScope)
             subscriptions.forEach { profiles.addSubscription(it) }
@@ -626,6 +626,7 @@ class AutoSelectAndFailoverTest {
                 it.copy(
                     deviceId = "test",
                     subscriptionAutoUpdate = false,
+                    subscriptionUpdateOnStart = false,
                     pingMode = PingMode.UrlTest,
                     resolveServerAddress = false,
                     autoSelectFastest = true,

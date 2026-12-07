@@ -57,6 +57,7 @@ import com.mydrop.vpn.ui.theme.MonoStyle
 import com.mydrop.vpn.ui.theme.MyDropSemanticColors
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.text.Collator
 import java.util.Locale
 
 /* ── Pure helpers built directly on v1.1.0 ServerFilter / WorldMap ────────────────────────── */
@@ -113,6 +114,38 @@ internal object ServerListHelpers {
         val locale = if (russian) Locale.forLanguageTag("ru") else Locale.ENGLISH
         val resolved = Locale.Builder().setRegion(upper).build().getDisplayCountry(locale)
         return if (resolved.isBlank() || resolved.equals(upper, ignoreCase = true)) upper else resolved
+    }
+
+    /** Sorts country buckets alphabetically in the active locale (А–Я in Russian, A–Z in English), keeping Other last. */
+    fun sortCountriesAlphabetically(buckets: List<CountryBucket>, russian: Boolean): List<CountryBucket> {
+        val locale = if (russian) Locale.forLanguageTag("ru") else Locale.ENGLISH
+        val collator = Collator.getInstance(locale)
+        return buckets.sortedWith { a, b ->
+            val nullOrder = (a.code == null).compareTo(b.code == null)
+            if (nullOrder != 0) return@sortedWith nullOrder
+            val nameOrder = collator.compare(a.displayName, b.displayName)
+            if (nameOrder != 0) return@sortedWith nameOrder
+            (a.code.orEmpty()).compareTo(b.code.orEmpty(), ignoreCase = true)
+        }
+    }
+
+    /** Matches a country bucket against an ISO code, active localized name, Russian name, or English name. */
+    fun matchesCountrySearch(
+        bucket: CountryBucket,
+        query: String,
+        europeLabel: String,
+        otherLabel: String,
+    ): Boolean {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return true
+        val code = bucket.code
+        if (code != null && code.contains(trimmed, ignoreCase = true)) return true
+        if (bucket.displayName.contains(trimmed, ignoreCase = true)) return true
+        if (code == null) return false
+        val ruName = countryDisplayName(code, russian = true, europeLabel = europeLabel, otherLabel = otherLabel)
+        if (ruName.contains(trimmed, ignoreCase = true)) return true
+        val enName = countryDisplayName(code, russian = false, europeLabel = europeLabel, otherLabel = otherLabel)
+        return enName.contains(trimmed, ignoreCase = true)
     }
 
     /** Strips leading emoji / punctuation so alphabetical Name sorting compares actual text cleanly. */

@@ -8,10 +8,17 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import com.mydrop.vpn.core.model.*
+import com.mydrop.vpn.data.ProfileRepository
+import com.mydrop.vpn.data.SettingsRepository
+import com.mydrop.vpn.shared.R
+import com.yumi.desktop.model.ServiceRequest
 import com.yumi.desktop.model.ServiceStatus
+import com.yumi.desktop.platform.PortableEnvironment
+import com.yumi.desktop.platform.TunnelBackend
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import java.nio.file.Files
@@ -303,6 +310,64 @@ class SubscriptionsScreenTest {
                 val card2 = onNodeWithTag("sub-card-${sub2.id}").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
                 assertTrue(card2.top >= card1.bottom, "Narrow 860dp window must stack cards in 1 column")
                 assertEquals(card1.left, card2.left, 2f)
+            }
+        } finally {
+            runBlocking { model.close() }
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun startupRefreshUpdatesUiTimestampToJustImmediatelyInPortableModeWithPeriodicOff() {
+        val directory = Files.createTempDirectory("yumi-subs-startup-ui-").toFile()
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            SettingsRepository(directory, seedScope).update {
+                it.copy(
+                    deviceId = "subs-startup",
+                    language = AppLanguage.Russian,
+                    subscriptionAutoUpdate = false,
+                    subscriptionUpdateOnStart = true,
+                )
+            }
+            val twoMinAgo = System.currentTimeMillis() - 125_000L
+            val sub = Subscription("sub-start", "Quattro VPN", "https://example.com/sub", enabled = true, lastUpdatedEpochMillis = twoMinAgo)
+            ProfileRepository(directory, seedScope).addSubscription(sub)
+        } finally {
+            seedScope.cancel()
+        }
+
+        val backend = object : TunnelBackend {
+            override suspend fun request(request: ServiceRequest) = ServiceStatus(state = "disconnected", geoReady = true)
+        }
+        val model = DesktopModel(
+            backend = backend,
+            directory = directory,
+            portable = PortableEnvironment(enabled = true, rootDirectory = directory, dataDirectory = directory),
+            fetchSubscription = { s ->
+                SubscriptionUpdate.Success(s, listOf(sampleNode("🇩🇪 Berlin", "198.51.100.1", s.id)), 1, 0)
+            },
+        )
+        try {
+            runComposeUiTest {
+                setContent {
+                    CompositionLocalProvider(
+                        LocalAnimationsActive provides false,
+                        LocalBackdropDispatcher provides Dispatchers.Unconfined,
+                    ) {
+                        YumiTheme(model.settings.value, model.desktop.value.palette) {
+                            Box(Modifier.requiredSize(960.dp, 680.dp)) {
+                                SubscriptionsScreen(m = model, onAdd = {}, onPair = {})
+                            }
+                        }
+                    }
+                }
+
+                val expected = model.strings.get(R.string.subscriptions_updated_at, model.strings.get(R.string.time_just_now))
+                waitUntil(timeoutMillis = 3_000) {
+                    val ts = model.profiles.state.value.subscriptions.firstOrNull { it.id == "sub-start" }?.lastUpdatedEpochMillis
+                    ts != null && System.currentTimeMillis() - ts < 60_000L
+                }
+                onNodeWithTag("sub-updated-sub-start").assertIsDisplayed().assertTextEquals(expected)
             }
         } finally {
             runBlocking { model.close() }

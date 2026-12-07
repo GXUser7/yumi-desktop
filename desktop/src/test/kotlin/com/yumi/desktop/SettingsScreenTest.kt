@@ -72,6 +72,17 @@ class SettingsScreenTest {
                 waitUntil { model.desktop.value.minimizeToTrayOnClose }
                 onNodeWithTag("settings-close-tray").assertIsSelected()
 
+                // Periodic auto-update and update-on-start toggles stay independent in Advanced mode.
+                onNodeWithTag("settings-auto-update-on-start-switch").performScrollTo().performClick()
+                waitUntil { model.settings.value.subscriptionUpdateOnStart }
+                assertFalse(model.settings.value.subscriptionAutoUpdate)
+                assertTrue(model.settings.value.subscriptionUpdateOnStart)
+                onNodeWithTag("settings-auto-update-switch").performScrollTo().performClick()
+                waitUntil { model.settings.value.subscriptionAutoUpdate }
+                onNodeWithTag("settings-auto-update-switch").performScrollTo().performClick()
+                waitUntil { !model.settings.value.subscriptionAutoUpdate }
+                assertTrue(model.settings.value.subscriptionUpdateOnStart, "Disabling periodic auto-update must not turn off update-on-start")
+
                 // Toggle Server replacement (Failover) ON -> reveals DependentGroup (failover servers + return home).
                 onNodeWithTag("settings-failover-switch").performScrollTo().performClick()
                 waitUntil { model.settings.value.autoFailover }

@@ -12,6 +12,7 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -74,7 +75,15 @@ internal fun ServersFilterBar(
     val scroll = rememberScrollState()
     var sortMenuOpen by remember { mutableStateOf(false) }
     var countryMenuOpen by remember { mutableStateOf(false) }
+    var countryQuery by remember { mutableStateOf("") }
     var sourceMenuOpen by remember { mutableStateOf(false) }
+
+    val russian = m.strings.russian
+    val europeLabel = m.strings.get(R.string.servers_country_europe)
+    val otherLabel = m.strings.get(R.string.servers_country_other)
+    val sortedCountries = remember(subscriptionCountries, russian) {
+        ServerListHelpers.sortCountriesAlphabetically(subscriptionCountries, russian)
+    }
 
     val sort = settings.serverSort
     val sortLabel = m.strings.get(sort.labelRes)
@@ -190,8 +199,11 @@ internal fun ServersFilterBar(
                 )
                 DropdownMenu(
                     expanded = countryMenuOpen,
-                    onDismissRequest = { countryMenuOpen = false },
-                    modifier = Modifier.widthIn(min = 264.dp, max = 320.dp).heightIn(max = 420.dp),
+                    onDismissRequest = {
+                        countryMenuOpen = false
+                        countryQuery = ""
+                    },
+                    modifier = Modifier.widthIn(min = 276.dp, max = 330.dp).heightIn(max = 460.dp),
                     shape = RoundedCornerShape(18.dp),
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                 ) {
@@ -218,11 +230,12 @@ internal fun ServersFilterBar(
                         } else null,
                         onClick = {
                             countryMenuOpen = false
+                            countryQuery = ""
                             onToggleGroupByCountry()
                         },
                     )
 
-                    if (subscriptionCountries.isNotEmpty()) {
+                    if (sortedCountries.isNotEmpty()) {
                         HorizontalDivider(
                             Modifier.padding(vertical = 4.dp),
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
@@ -250,67 +263,131 @@ internal fun ServersFilterBar(
                             )
                         }
 
-                        // Clear country selection ("All countries")
-                        DropdownMenuItem(
-                            modifier = Modifier.testTag("servers-country-all"),
-                            text = {
-                                Text(
-                                    m.strings.get(R.string.servers_filter_countries_all),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (activeCountries.isEmpty()) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (activeCountries.isEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                )
-                            },
-                            trailingIcon = if (activeCountries.isEmpty()) {
-                                { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) }
+                        // Country search input (matches localized name, Russian/English name, and ISO code)
+                        GlassField(
+                            value = countryQuery,
+                            onValueChange = { countryQuery = it },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                                .testTag("country-filter-search"),
+                            placeholder = m.strings.get(R.string.servers_filter_country_search_placeholder),
+                            leading = Icons.Rounded.Search,
+                            singleLineHeight = 36.dp,
+                            textStyle = MaterialTheme.typography.bodySmall,
+                            trailing = if (countryQuery.isNotEmpty()) {
+                                {
+                                    PanelIconButton(
+                                        icon = Icons.Rounded.Close,
+                                        contentDescription = m.strings.get(R.string.action_clear),
+                                        modifier = Modifier.testTag("country-filter-search-clear"),
+                                        size = 24.dp,
+                                    ) { countryQuery = "" }
+                                }
                             } else null,
-                            onClick = {
-                                onClearCountries()
-                                countryMenuOpen = false
-                            },
                         )
 
-                        val semantic = LocalSemanticColors.current
-                        subscriptionCountries.forEach { bucket ->
-                            val code = bucket.code ?: return@forEach
-                            val chosen = code in activeCountries
-                            val line = if (bucket.flag.isNotEmpty()) "${bucket.flag} ${bucket.displayName}" else bucket.displayName
+                        val trimmedQuery = countryQuery.trim()
+                        val filteredCountries = remember(sortedCountries, trimmedQuery, europeLabel, otherLabel) {
+                            if (trimmedQuery.isEmpty()) {
+                                sortedCountries
+                            } else {
+                                sortedCountries.filter {
+                                    ServerListHelpers.matchesCountrySearch(it, trimmedQuery, europeLabel, otherLabel)
+                                }
+                            }
+                        }
+
+                        if (trimmedQuery.isEmpty()) {
+                            // Clear country selection ("All countries")
                             DropdownMenuItem(
-                                modifier = Modifier.testTag("filter-country-$code"),
+                                modifier = Modifier.testTag("servers-country-all"),
                                 text = {
-                                    Row(
-                                        Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Text(
-                                            rememberEmojiText(line, 14.sp),
-                                            Modifier.weight(1f),
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
-                                            color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        if (bucket.bestLatencyMs != null) {
-                                            Text(
-                                                m.strings.get(R.string.servers_latency_value, bucket.bestLatencyMs),
-                                                style = MonoStyle.copy(fontSize = 11.sp),
-                                                color = latencyColor(bucket.bestLatencyMs, semantic),
-                                            )
-                                        }
-                                        Text(
-                                            bucket.count.toString(),
-                                            style = MonoStyle.copy(fontSize = 11.sp),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                        if (chosen) {
-                                            Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
-                                        }
-                                    }
+                                    Text(
+                                        m.strings.get(R.string.servers_filter_countries_all),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (activeCountries.isEmpty()) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (activeCountries.isEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    )
                                 },
-                                onClick = { onToggleCountry(code) },
+                                trailingIcon = if (activeCountries.isEmpty()) {
+                                    { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) }
+                                } else null,
+                                onClick = {
+                                    onClearCountries()
+                                    countryMenuOpen = false
+                                    countryQuery = ""
+                                },
                             )
+                            Text(
+                                m.strings.get(R.string.servers_filter_all_countries_az),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        val semantic = LocalSemanticColors.current
+                        val countryListScroll = rememberScrollState()
+                        if (filteredCountries.isEmpty()) {
+                            Text(
+                                m.strings.get(R.string.servers_filter_country_not_found, trimmedQuery),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                                    .testTag("country-filter-empty"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 260.dp)
+                                    .verticalScroll(countryListScroll),
+                            ) {
+                                filteredCountries.forEach { bucket ->
+                                    val code = bucket.code ?: return@forEach
+                                    val chosen = code in activeCountries
+                                    val line = if (bucket.flag.isNotEmpty()) "${bucket.flag} ${bucket.displayName}" else bucket.displayName
+                                    DropdownMenuItem(
+                                        modifier = Modifier.testTag("filter-country-$code"),
+                                        text = {
+                                            Row(
+                                                Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Text(
+                                                    rememberEmojiText(line, 14.sp),
+                                                    Modifier.weight(1f),
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                                    color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                if (bucket.bestLatencyMs != null) {
+                                                    Text(
+                                                        m.strings.get(R.string.servers_latency_value, bucket.bestLatencyMs),
+                                                        style = MonoStyle.copy(fontSize = 11.sp),
+                                                        color = latencyColor(bucket.bestLatencyMs, semantic),
+                                                    )
+                                                }
+                                                Text(
+                                                    bucket.count.toString(),
+                                                    style = MonoStyle.copy(fontSize = 11.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                                if (chosen) {
+                                                    Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                                }
+                                            }
+                                        },
+                                        onClick = { onToggleCountry(code) },
+                                    )
+                                }
+                            }
                         }
                     }
                 }

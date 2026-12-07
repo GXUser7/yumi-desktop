@@ -86,7 +86,7 @@ class FeaturesAndSettingsTest {
         val modelScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             SettingsRepository(dir, modelScope).update {
-                it.copy(deviceId = "test", subscriptionAutoUpdate = false, pingMode = PingMode.UrlTest)
+                it.copy(deviceId = "test", subscriptionAutoUpdate = false, subscriptionUpdateOnStart = false, pingMode = PingMode.UrlTest)
             }
             val deVless = ProxyNode(
                 "", "${WorldMap.flagOf("DE")} Berlin", "de.example.com", 443,

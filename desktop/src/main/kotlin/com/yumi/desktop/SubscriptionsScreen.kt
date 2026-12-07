@@ -1113,6 +1113,7 @@ private fun SubscriptionCard(
                 )
                 Text(
                     m.strings.get(R.string.subscriptions_updated_at, m.strings.relativeTime(sub.lastUpdatedEpochMillis)),
+                    modifier = Modifier.testTag("sub-updated-${sub.id}"),
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,

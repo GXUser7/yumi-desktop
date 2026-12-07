@@ -1,14 +1,19 @@
 package com.yumi.desktop
 
+import com.mydrop.vpn.core.format.Elapsed
+import com.mydrop.vpn.core.format.elapsedSince
 import com.mydrop.vpn.core.model.*
 import com.mydrop.vpn.data.*
 import com.yumi.desktop.model.*
+import com.yumi.desktop.platform.PortableEnvironment
 import com.yumi.desktop.platform.TunnelBackend
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.test.*
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.*
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -184,6 +189,113 @@ class StartupConnectionTest {
             try {
                 advanceTimeBy(4_500); runCurrent()
                 assertEquals(listOf(node.id), backend.connects.map { it.nodeId })
+            } finally { model.close() }
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun startupRefreshRunsImmediatelyEvenWhenPeriodicAutoUpdateIsOffAndLastUpdateWasRecent() = runTest {
+        for (portableEnabled in listOf(false, true)) {
+            val directory = Files.createTempDirectory("yumi-startup-onstart-").toFile()
+            val modelScope = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]))
+            try {
+                SettingsRepository(directory, modelScope).update {
+                    it.copy(
+                        deviceId = "test",
+                        subscriptionAutoUpdate = false,
+                        subscriptionUpdateOnStart = true,
+                        subscriptionUpdateMinutes = 30,
+                    )
+                }
+                val beforeLaunch = System.currentTimeMillis()
+                // Previously skipped by STARTUP_FLOOR_MILLIS (2 min), leaving UI stuck on "2 min ago".
+                val recentMillis = beforeLaunch - 90_000L
+                val veryRecentMillis = beforeLaunch - 10_000L
+                val enabledRecent = Subscription("sub-1", "Recent", "https://example.com/sub1", enabled = true, lastUpdatedEpochMillis = recentMillis)
+                val enabledVeryRecent = Subscription("sub-2", "VeryRecent", "https://example.com/sub2", enabled = true, lastUpdatedEpochMillis = veryRecentMillis)
+                val disabledSub = Subscription("sub-3", "Disabled", "https://example.com/sub3", enabled = false, lastUpdatedEpochMillis = 0L)
+                val profiles = ProfileRepository(directory, modelScope)
+                profiles.addSubscription(enabledRecent)
+                profiles.addSubscription(enabledVeryRecent)
+                profiles.addSubscription(disabledSub)
+
+                val refreshedIds = CopyOnWriteArrayList<String>()
+                var fakeNow = beforeLaunch
+                val portableEnv = if (portableEnabled) {
+                    PortableEnvironment(enabled = true, rootDirectory = directory, dataDirectory = directory)
+                } else {
+                    PortableEnvironment(enabled = false, rootDirectory = null, dataDirectory = null)
+                }
+                val model = DesktopModel(
+                    backend = Backend(),
+                    directory = directory,
+                    scope = modelScope,
+                    portable = portableEnv,
+                    clock = { fakeNow },
+                    fetchSubscription = { sub ->
+                        refreshedIds += sub.id
+                        val node = ProxyNode("", "Fresh ${sub.id}", "192.0.2.20", 443, ProxySettings.Vless("11111111-2222-3333-4444-555555555555"), subscriptionId = sub.id).identified()
+                        SubscriptionUpdate.Success(sub, listOf(node), 1, 0)
+                    },
+                )
+                try {
+                    runCurrent()
+                    assertEquals(
+                        listOf("sub-1", "sub-2"),
+                        refreshedIds,
+                        "portable=$portableEnabled: startup refresh must run immediately for all enabled subscriptions even when periodic subscriptionAutoUpdate=false and last update < 2 min ago",
+                    )
+                    val updatedSubs = model.profiles.state.value.subscriptions.associateBy { it.id }
+                    for (id in listOf("sub-1", "sub-2")) {
+                        val updatedAt = updatedSubs[id]?.lastUpdatedEpochMillis
+                        assertNotNull(updatedAt)
+                        assertTrue(updatedAt >= beforeLaunch, "Expected updated timestamp >= launch time for $id")
+                        assertEquals(Elapsed.JustNow, elapsedSince(updatedAt))
+                    }
+                    assertEquals(0L, updatedSubs["sub-3"]?.lastUpdatedEpochMillis, "Disabled subscription must not refresh")
+
+                    // With subscriptionAutoUpdate=false, advancing past 2 hours must NOT trigger periodic refreshes.
+                    fakeNow += 2 * 3_600_000L
+                    advanceTimeBy(2 * 3_600_000L); runCurrent()
+                    assertEquals(2, refreshedIds.size, "Periodic refresh must stay off when subscriptionAutoUpdate=false")
+                } finally { model.close() }
+            } finally { directory.deleteRecursively() }
+        }
+    }
+
+    @Test fun periodicAutoUpdateWorksIndependentlyWhenUpdateOnStartIsDisabled() = runTest {
+        val directory = Files.createTempDirectory("yumi-periodic-only-").toFile()
+        try {
+            SettingsRepository(directory, backgroundScope).update {
+                it.copy(
+                    deviceId = "test",
+                    subscriptionAutoUpdate = true,
+                    subscriptionUpdateOnStart = false,
+                    subscriptionUpdateMinutes = 30,
+                )
+            }
+            val startNow = System.currentTimeMillis()
+            val staleSub = Subscription("sub-stale", "Stale", "https://example.com/stale", enabled = true, lastUpdatedEpochMillis = startNow - 40 * 60_000L)
+            ProfileRepository(directory, backgroundScope).addSubscription(staleSub)
+
+            val refreshedIds = CopyOnWriteArrayList<String>()
+            var fakeNow = startNow
+            val model = DesktopModel(
+                backend = Backend(),
+                directory = directory,
+                scope = backgroundScope,
+                clock = { fakeNow },
+                fetchSubscription = { sub ->
+                    refreshedIds += sub.id
+                    SubscriptionUpdate.Success(sub, emptyList(), 0, 0)
+                },
+            )
+            try {
+                runCurrent()
+                assertTrue(refreshedIds.isEmpty(), "subscriptionUpdateOnStart=false must not refresh immediately on launch")
+
+                fakeNow += 60_000L
+                advanceTimeBy(60_000L); runCurrent()
+                assertEquals(listOf("sub-stale"), refreshedIds, "Periodic refresh must still fire when subscriptionAutoUpdate=true")
             } finally { model.close() }
         } finally { directory.deleteRecursively() }
     }

@@ -37,6 +37,7 @@ class DesktopModel(
     private val clock: () -> Long = System::currentTimeMillis,
     private val monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     private val sweepBudgetMillis: Long = AUTO_SELECT_SWEEP_BUDGET_MILLIS,
+    private val fetchSubscription: (suspend (Subscription) -> SubscriptionUpdate)? = null,
 ) {
     val isPortable get() = portable.enabled
     val canInstallService get() = serviceInstaller != null
@@ -213,8 +214,10 @@ class DesktopModel(
         val normalized = desktop.value.normalizedApplications()
         if (normalized != desktop.value) desktop.update { normalized }
         // Once on launch, before any waiting, so startup auto-connect uses an up-to-date server list.
-        startupRefresh = if (settings.value.subscriptionAutoUpdate && settings.value.subscriptionUpdateOnStart) {
-            scope.launch { refreshDue(startup = true) }
+        // Deliberately independent of periodic subscriptionAutoUpdate: disabling the timed schedule
+        // must not disable update-on-start, and launching refreshes enabled subscriptions immediately.
+        startupRefresh = if (settings.value.subscriptionUpdateOnStart && backend !is DemoBackend) {
+            scope.launch { refreshOnStartup() }
         } else null
         statusJob = scope.launch {
             var trafficAccumMs = STEADY_STATUS_POLL_MILLIS
@@ -1262,7 +1265,7 @@ class DesktopModel(
 
     suspend fun refresh(subscription: Subscription, notifyOnFailure: Boolean = false) = subscriptions.withLock {
         withBusy {
-            when (val result = subscriptionService.fetch(subscription)) {
+            when (val result = (fetchSubscription ?: subscriptionService::fetch).invoke(subscription)) {
                 is SubscriptionUpdate.Success -> if (profiles.state.value.subscriptions.any { it.id == subscription.id }) {
                     profiles.applySubscriptionUpdate(
                         subscriptionId = subscription.id,
@@ -1450,17 +1453,21 @@ class DesktopModel(
         } finally { serviceInstalling.value = false }
     }
 
+    /** Refreshes every enabled subscription immediately on launch without a staleness floor. */
+    private suspend fun refreshOnStartup() {
+        profiles.state.value.subscriptions
+            .filter { it.enabled }
+            .forEach { refresh(it) }
+    }
+
     /**
-     * Everything enabled that has gone longer than the chosen interval without answering.
+     * Everything enabled that has gone longer than the chosen periodic interval without answering.
      *
-     * Measured against each subscription's own `lastUpdatedEpochMillis`, which is persisted — so
-     * closing and reopening the window four times an hour still amounts to one refresh per
-     * interval rather than four.
+     * Measured against each subscription's persisted `lastUpdatedEpochMillis`.
      */
-    private suspend fun refreshDue(startup: Boolean = false) {
-        val due = if (startup) STARTUP_FLOOR_MILLIS
-        else settings.value.subscriptionUpdateMinutes.coerceAtLeast(10) * 60_000L
-        val now = System.currentTimeMillis()
+    private suspend fun refreshDue() {
+        val due = settings.value.subscriptionUpdateMinutes.coerceAtLeast(10) * 60_000L
+        val now = clock()
         profiles.state.value.subscriptions
             .filter { it.enabled && now - (it.lastUpdatedEpochMillis ?: 0L) >= due }
             .forEach { refresh(it) }
@@ -1862,8 +1869,6 @@ class DesktopModel(
         const val GEO_STATUS_POLL_MILLIS = 250L
         const val STEADY_STATUS_POLL_MILLIS = 1_000L
         const val CONNECTION_CHECK_MILLIS = 15_000L
-        /** How stale a list has to be for opening the window to be a reason to refresh it. */
-        const val STARTUP_FLOOR_MILLIS = 2 * 60_000L
         /** Freshness window for cached latency when picking the fastest server before connect. */
         const val AUTO_SELECT_FRESH_WINDOW_MILLIS = 30 * 60_000L
         /** Time budget for the pre-connect ping sweep when cached latencies are missing or stale. */

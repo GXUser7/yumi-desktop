@@ -88,6 +88,111 @@ class ServersScreenTest {
         assertEquals("Germany", ServerListHelpers.countryDisplayName("DE", russian = false, europeLabel = "Europe", otherLabel = "Other"))
     }
 
+    @Test fun countryAlphabeticalSortingAndSearchMatchLocalizedNamesAndIsoCodes() {
+        val nodes = listOf(
+            sampleNode("🇹🇷 Turkey 1", "198.51.100.1"),
+            sampleNode("🇹🇷 Turkey 2", "198.51.100.2"),
+            sampleNode("🇹🇷 Turkey 3", "198.51.100.3"),
+            sampleNode("🇩🇪 Germany 1", "198.51.100.4"),
+            sampleNode("🇩🇪 Germany 2", "198.51.100.5"),
+            sampleNode("🇦🇹 Austria 1", "198.51.100.6"),
+            sampleNode("🇫🇮 Finland 1", "198.51.100.7"),
+            sampleNode("🇺🇸 USA 1", "198.51.100.8"),
+        )
+        // Russian А–Я: Австрия (AT), Германия (DE), США (US), Турция (TR), Финляндия (FI)
+        val ruBuckets = ServerListHelpers.summarizeCountries(nodes, emptyMap(), russian = true, europeLabel = "Европа", otherLabel = "Другие", subscriptionOnly = true)
+        assertEquals("TR", ruBuckets.first().code, "summarizeCountries keeps count-descending order for grouped list")
+        val ruSorted = ServerListHelpers.sortCountriesAlphabetically(ruBuckets, russian = true)
+        assertEquals(listOf("AT", "DE", "US", "TR", "FI"), ruSorted.map { it.code })
+
+        // English A–Z: Austria (AT), Finland (FI), Germany (DE), Turkey (TR), United States (US)
+        val enBuckets = ServerListHelpers.summarizeCountries(nodes, emptyMap(), russian = false, europeLabel = "Europe", otherLabel = "Other", subscriptionOnly = true)
+        val enSorted = ServerListHelpers.sortCountriesAlphabetically(enBuckets, russian = false)
+        assertEquals(listOf("AT", "FI", "DE", "TR", "US"), enSorted.map { it.code })
+
+        // Search matches Russian name, English name, and ISO code regardless of UI locale
+        val deRu = ruSorted.first { it.code == "DE" }
+        assertTrue(ServerListHelpers.matchesCountrySearch(deRu, "герм", "Европа", "Другие"))
+        assertTrue(ServerListHelpers.matchesCountrySearch(deRu, "Germany", "Европа", "Другие"))
+        assertTrue(ServerListHelpers.matchesCountrySearch(deRu, "de", "Европа", "Другие"))
+        assertFalse(ServerListHelpers.matchesCountrySearch(deRu, "japan", "Европа", "Другие"))
+    }
+
+    @Test fun countryFilterDropdownShowsSearchBarAndAlphabeticalOrderInRuAndEn() {
+        val directory = Files.createTempDirectory("yumi-country-filter-ui-").toFile()
+        val model = DesktopModel(DemoBackend(), directory)
+        model.settings.update {
+            it.copy(deviceId = "country-ui", subscriptionAutoUpdate = false, subscriptionUpdateOnStart = false, language = AppLanguage.Russian)
+        }
+        val sub = model.profiles.upsertSubscriptionSource("Quattro VPN", "https://example.com/sub", null, emptyMap())
+        // Deliberately give Turkey more servers than Germany and Austria so count order != alphabetical order.
+        val tr1 = sampleNode("🇹🇷 Стамбул 1", "198.51.100.1", Protocol.VLESS, subId = sub.id)
+        val tr2 = sampleNode("🇹🇷 Стамбул 2", "198.51.100.2", Protocol.VLESS, subId = sub.id)
+        val tr3 = sampleNode("🇹🇷 Стамбул 3", "198.51.100.3", Protocol.VLESS, subId = sub.id)
+        val de1 = sampleNode("🇩🇪 Берлин 1", "198.51.100.4", Protocol.VLESS, subId = sub.id)
+        val de2 = sampleNode("🇩🇪 Берлин 2", "198.51.100.5", Protocol.VLESS, subId = sub.id)
+        val at1 = sampleNode("🇦🇹 Вена 1", "198.51.100.6", Protocol.VLESS, subId = sub.id)
+        val fi1 = sampleNode("🇫🇮 Хельсинки 1", "198.51.100.7", Protocol.VLESS, subId = sub.id)
+        model.profiles.applySubscriptionUpdate(sub.id, listOf(tr1, tr2, tr3, de1, de2, at1, fi1), null, "Quattro VPN", null)
+
+        try {
+            runComposeUiTest {
+                setContent {
+                    CompositionLocalProvider(
+                        LocalAnimationsActive provides false,
+                        LocalBackdropDispatcher provides Dispatchers.Unconfined,
+                    ) {
+                        Box(Modifier.requiredSize(1080.dp, 720.dp)) {
+                            YumiApp(model, Page.Servers)
+                        }
+                    }
+                }
+
+                // Open country filter dropdown in Russian: Австрия -> Германия -> Турция -> Финляндия (А–Я)
+                onNodeWithTag("country-filter-toggle").performClick()
+                onNodeWithTag("country-filter-search").assertIsDisplayed()
+                val atTop = onNodeWithTag("filter-country-AT").fetchSemanticsNode().boundsInRoot.top
+                val deTop = onNodeWithTag("filter-country-DE").fetchSemanticsNode().boundsInRoot.top
+                val trTop = onNodeWithTag("filter-country-TR").fetchSemanticsNode().boundsInRoot.top
+                val fiTop = onNodeWithTag("filter-country-FI").fetchSemanticsNode().boundsInRoot.top
+                assertTrue(atTop < deTop && deTop < trTop && trTop < fiTop, "Russian country filter must sort А–Я: AT=$atTop DE=$deTop TR=$trTop FI=$fiTop")
+
+                // Search by partial Russian name filters to Germany only, and Exclude mode works on the match
+                val searchInput = onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("country-filter-search")))
+                searchInput.performTextInput("Герм")
+                onNodeWithTag("filter-country-DE").assertIsDisplayed()
+                onNodeWithTag("filter-country-TR").assertDoesNotExist()
+                onNodeWithTag("filter-country-AT").assertDoesNotExist()
+                onNodeWithTag("country-mode-exclude").performClick()
+                onNodeWithTag("filter-country-DE").performClick()
+                assertEquals(setOf("DE"), model.settings.value.serverFilterCountries)
+                assertEquals(CountryFilterMode.Exclude, model.settings.value.serverFilterCountryMode)
+
+                // Clear search restores full list; searching by ISO code works; unmatched query shows empty message
+                onNodeWithTag("country-filter-search-clear").performClick()
+                onNodeWithTag("filter-country-FI").assertIsDisplayed()
+                searchInput.performTextInput("fi")
+                onNodeWithTag("filter-country-FI").assertIsDisplayed()
+                onNodeWithTag("filter-country-DE").assertDoesNotExist()
+                onNodeWithTag("country-filter-search-clear").performClick()
+                searchInput.performTextInput("zzzzz")
+                onNodeWithTag("country-filter-empty").assertIsDisplayed()
+                onNodeWithTag("country-filter-search-clear").performClick()
+
+                // Switch to English: Austria -> Finland -> Germany -> Turkey (A–Z)
+                runOnIdle { model.settings.update { it.copy(language = AppLanguage.English) } }
+                val enAtTop = onNodeWithTag("filter-country-AT").fetchSemanticsNode().boundsInRoot.top
+                val enFiTop = onNodeWithTag("filter-country-FI").fetchSemanticsNode().boundsInRoot.top
+                val enDeTop = onNodeWithTag("filter-country-DE").fetchSemanticsNode().boundsInRoot.top
+                val enTrTop = onNodeWithTag("filter-country-TR").fetchSemanticsNode().boundsInRoot.top
+                assertTrue(enAtTop < enFiTop && enFiTop < enDeTop && enDeTop < enTrTop, "English country filter must sort A–Z: AT=$enAtTop FI=$enFiTop DE=$enDeTop TR=$enTrTop")
+            }
+        } finally {
+            runBlocking { model.close() }
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun parseBadgesSeparatesAutoGroupInsecureFlagAndTechTags() {
         val autoNode = sampleNode("🇳🇱 LTE Авто", "198.51.100.1", Protocol.VLESS, groupSize = 9)
         val parsedAuto = ServerListHelpers.parseBadges(autoNode)

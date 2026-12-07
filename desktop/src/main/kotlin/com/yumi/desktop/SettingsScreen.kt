@@ -755,6 +755,7 @@ private fun BehaviorCard(
             subtitle = s.get(R.string.settings_auto_update_subtitle),
             checked = settings.subscriptionAutoUpdate,
             recommended = true,
+            switchTag = "settings-auto-update-switch",
             onCheckedChange = { enabled -> m.changeSettings({ it.copy(subscriptionAutoUpdate = enabled) }) },
         )
         SettingsSwitchRow(
@@ -762,6 +763,7 @@ private fun BehaviorCard(
             subtitle = s.get(R.string.settings_auto_update_on_start_subtitle),
             checked = settings.subscriptionUpdateOnStart,
             recommended = true,
+            switchTag = "settings-auto-update-on-start-switch",
             onCheckedChange = { enabled -> m.changeSettings({ it.copy(subscriptionUpdateOnStart = enabled) }) },
         )
 

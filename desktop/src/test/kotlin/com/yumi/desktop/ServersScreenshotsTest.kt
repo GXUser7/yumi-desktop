@@ -262,6 +262,7 @@ class ServersScreenshotsTest {
         theme: ThemeMode,
         language: AppLanguage,
         outFile: File?,
+        openCountryPopover: Boolean = false,
         configure: (DesktopModel) -> Unit = {},
     ) {
         val directory = Files.createTempDirectory("yumi-servers-shot-").toFile()
@@ -287,6 +288,7 @@ class ServersScreenshotsTest {
             CompositionLocalProvider(
                 LocalAnimationsActive provides true,
                 LocalBackdropDispatcher provides Dispatchers.Unconfined,
+                LocalInitialCountryMenuOpen provides openCountryPopover,
             ) {
                 Box(Modifier.requiredSize(width.dp, height.dp)) {
                     YumiApp(model, Page.Servers)
@@ -295,7 +297,7 @@ class ServersScreenshotsTest {
         }
         try {
             var time = 0L
-            repeat(12) {
+            repeat(if (openCountryPopover) 18 else 12) {
                 Snapshot.sendApplyNotifications()
                 scene.render(time).close()
                 time += 16_666_667L
@@ -358,6 +360,15 @@ class ServersScreenshotsTest {
                 theme = ThemeMode.Dark,
                 language = AppLanguage.Russian,
                 outFile = File(dir, "servers-$stage-narrow-860.png"),
+            )
+            renderSceneToPng(
+                width = 1080,
+                height = 720,
+                theme = ThemeMode.Dark,
+                language = AppLanguage.Russian,
+                outFile = File(dir, "servers-$stage-country-popover.png"),
+                openCountryPopover = true,
+                configure = { model -> model.toggleCountryFilter("NL") },
             )
         }
     }

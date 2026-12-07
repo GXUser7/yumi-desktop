@@ -915,6 +915,7 @@ const val speedtest_waiting_samples = 995
 const val servers_filter_country_sort_count = 996
 const val servers_filter_country_sort_az = 997
 const val servers_filter_country_sort_latency = 998
+const val servers_jump_selected_action = 999
 }
 object plurals {
 const val servers = 10000

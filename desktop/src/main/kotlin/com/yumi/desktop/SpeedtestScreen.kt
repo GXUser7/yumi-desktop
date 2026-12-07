@@ -26,7 +26,6 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -49,10 +48,8 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -657,7 +654,7 @@ private fun SpeedtestHeaderIsland(
                         onClick = onPrimaryAction,
                     )
                 }
-                SpeedPathPill(
+                SpeedPathReadout(
                     m = m,
                     routeUsesVpn = routeUsesVpn,
                     serverName = serverName,
@@ -669,7 +666,7 @@ private fun SpeedtestHeaderIsland(
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Kicker(kicker, color = if (routeUsesVpn) scheme.primary else scheme.onSurfaceVariant)
@@ -681,12 +678,12 @@ private fun SpeedtestHeaderIsland(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                SpeedPathPill(
+                SpeedPathReadout(
                     m = m,
                     routeUsesVpn = routeUsesVpn,
                     serverName = serverName,
                     isSwitching = isSwitching,
-                    maxWidth = if (narrow) 230.dp else 320.dp,
+                    maxWidth = if (narrow) 320.dp else 460.dp,
                 )
                 SpeedActionButton(
                     m = m,
@@ -701,7 +698,7 @@ private fun SpeedtestHeaderIsland(
 }
 
 @Composable
-private fun SpeedPathPill(
+private fun SpeedPathReadout(
     m: DesktopModel,
     routeUsesVpn: Boolean,
     serverName: String?,
@@ -712,38 +709,10 @@ private fun SpeedPathPill(
     val s = m.strings
     val scheme = MaterialTheme.colorScheme
     val semantic = LocalSemanticColors.current
-    val light = isLightTheme()
-
-    val container by animateColorAsState(
-        when {
-            isSwitching -> scheme.secondaryContainer.copy(alpha = if (light) 0.85f else 0.65f)
-            routeUsesVpn -> scheme.primaryContainer.copy(alpha = if (light) 0.84f else 0.64f)
-            else -> scheme.onSurface.copy(alpha = if (light) 0.06f else 0.08f)
-        },
-        colorTween(),
-        label = "speed-path-bg",
-    )
-    val contentColor = when {
-        isSwitching -> scheme.onSecondaryContainer
-        routeUsesVpn -> scheme.onPrimaryContainer
-        else -> scheme.onSurface
-    }
-    val dotColor = when {
-        isSwitching -> semantic.connecting
-        routeUsesVpn -> semantic.connected
-        else -> scheme.outline
-    }
     val tooltipText = s.get(
         if (routeUsesVpn) R.string.speedtest_path_pill_tooltip_vpn
         else R.string.speedtest_path_pill_tooltip_direct,
     )
-    val label = when {
-        isSwitching -> AnnotatedString(s.get(R.string.speedtest_path_switching))
-        routeUsesVpn && !serverName.isNullOrBlank() ->
-            rememberEmojiText("${s.get(R.string.speedtest_path_vpn_prefix)} · $serverName", 13.sp)
-        routeUsesVpn -> AnnotatedString(s.get(R.string.speed_through_tunnel))
-        else -> AnnotatedString(s.get(R.string.speedtest_path_direct))
-    }
 
     YumiTooltipArea(
         text = tooltipText,
@@ -754,27 +723,73 @@ private fun SpeedPathPill(
             modifier
                 .testTag("speed-path-pill")
                 .semantics(mergeDescendants = true) {}
-                .widthIn(max = maxWidth)
-                .clip(PillShape)
-                .background(container)
-                .padding(horizontal = 13.dp, vertical = 7.dp),
+                .widthIn(max = maxWidth),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            StateDot(dotColor, size = 7.dp)
-            Icon(
-                imageVector = if (routeUsesVpn) Icons.Rounded.Shield else Icons.Rounded.Public,
-                contentDescription = null,
-                modifier = Modifier.size(15.dp),
-                tint = if (routeUsesVpn || isSwitching) contentColor else scheme.onSurfaceVariant,
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = contentColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            when {
+                isSwitching -> {
+                    LoadingIndicator(Modifier.size(14.dp), color = semantic.connecting)
+                    Text(
+                        text = s.get(R.string.speedtest_path_switching),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = semantic.connecting,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                routeUsesVpn && !serverName.isNullOrBlank() -> {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = scheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "${s.get(R.string.speedtest_path_vpn_prefix)} ·",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = rememberEmojiText(serverName, 13.5.sp),
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = scheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                routeUsesVpn -> {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = scheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = s.get(R.string.speed_through_tunnel),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = scheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                else -> {
+                    Icon(
+                        imageVector = Icons.Rounded.Public,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = scheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = s.get(R.string.speedtest_path_direct),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
 }
@@ -953,127 +968,227 @@ private fun PhasePipelineHeader(
     val scheme = MaterialTheme.colorScheme
     val semantic = LocalSemanticColors.current
 
-    Row(
-        Modifier.fillMaxWidth().testTag("speed-phase-header"),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        if (compact) {
-            PhaseStatusBadge(m, speed.phase)
-        } else {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                PhaseStepChip(
-                    label = s.get(R.string.speedtest_phase_ping_badge),
-                    state = when (speed.phase) {
-                        SpeedPhase.Latency -> StepState.Active
-                        SpeedPhase.Download, SpeedPhase.Upload, SpeedPhase.Done -> StepState.Done
-                        SpeedPhase.Failed -> if (speed.latencyMillis > 0) StepState.Done else StepState.Error
-                        SpeedPhase.Idle -> StepState.Pending
-                    },
-                    activeColor = semantic.connecting,
-                )
-                PhaseStepChip(
-                    label = s.get(R.string.speedtest_phase_download_badge),
-                    state = when (speed.phase) {
-                        SpeedPhase.Download -> StepState.Active
-                        SpeedPhase.Upload, SpeedPhase.Done -> StepState.Done
-                        SpeedPhase.Failed -> if (speed.downloadBytesPerSecond > 0) StepState.Done else StepState.Pending
-                        else -> StepState.Pending
-                    },
-                    activeColor = semantic.download,
-                )
-                PhaseStepChip(
-                    label = s.get(R.string.speedtest_phase_upload_badge),
-                    state = when (speed.phase) {
-                        SpeedPhase.Upload -> StepState.Active
-                        SpeedPhase.Done -> StepState.Done
-                        SpeedPhase.Failed -> if (speed.downloadBytesPerSecond > 0) StepState.Error else StepState.Pending
-                        else -> StepState.Pending
-                    },
-                    activeColor = semantic.upload,
-                )
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (compact) 0.dp else 10.dp)) {
+        Row(
+            Modifier.fillMaxWidth().testTag("speed-phase-header"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (compact) {
+                PhaseStatusBadge(m, speed.phase)
+            } else {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PhaseStepItem(
+                        stepNumber = "1",
+                        label = s.get(R.string.speedtest_phase_ping_badge),
+                        state = when (speed.phase) {
+                            SpeedPhase.Latency -> StepState.Active
+                            SpeedPhase.Download, SpeedPhase.Upload, SpeedPhase.Done -> StepState.Done
+                            SpeedPhase.Failed -> if (speed.latencyMillis > 0) StepState.Done else StepState.Error
+                            SpeedPhase.Idle -> StepState.Pending
+                        },
+                        activeColor = semantic.connecting,
+                        activeContentColor = scheme.onSecondary,
+                    )
+                    Text(
+                        "→",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.onSurfaceVariant.copy(alpha = 0.45f),
+                    )
+                    PhaseStepItem(
+                        stepNumber = "2",
+                        label = s.get(R.string.speedtest_phase_download_badge),
+                        state = when (speed.phase) {
+                            SpeedPhase.Download -> StepState.Active
+                            SpeedPhase.Upload, SpeedPhase.Done -> StepState.Done
+                            SpeedPhase.Failed -> if (speed.downloadBytesPerSecond > 0) StepState.Done else StepState.Pending
+                            else -> StepState.Pending
+                        },
+                        activeColor = semantic.download,
+                        activeContentColor = scheme.onPrimary,
+                    )
+                    Text(
+                        "→",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.onSurfaceVariant.copy(alpha = 0.45f),
+                    )
+                    PhaseStepItem(
+                        stepNumber = "3",
+                        label = s.get(R.string.speedtest_phase_upload_badge),
+                        state = when (speed.phase) {
+                            SpeedPhase.Upload -> StepState.Active
+                            SpeedPhase.Done -> StepState.Done
+                            SpeedPhase.Failed -> if (speed.downloadBytesPerSecond > 0) StepState.Error else StepState.Pending
+                            else -> StepState.Pending
+                        },
+                        activeColor = semantic.upload,
+                        activeContentColor = scheme.onTertiary,
+                    )
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            when (speed.phase) {
+                SpeedPhase.Download, SpeedPhase.Upload -> {
+                    Text(
+                        "${(speed.phaseProgress.coerceIn(0f, 1f) * 100f).roundToInt()}%",
+                        Modifier.testTag("speed-phase-status"),
+                        style = MonoStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                        color = accent,
+                        maxLines = 1,
+                    )
+                }
+                SpeedPhase.Latency -> if (!compact) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        LoadingIndicator(Modifier.size(13.dp), color = semantic.connecting)
+                        Text(
+                            s.get(R.string.speedtest_phase_ping_badge),
+                            Modifier.testTag("speed-phase-status"),
+                            style = MonoStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                            color = semantic.connecting,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                SpeedPhase.Done -> {
+                    val peak = maxOf(SpeedtestHelpers.peakDownloadBytes(speed), SpeedtestHelpers.peakUploadBytes(speed))
+                    val doneReadout = if (peak > 0L) {
+                        s.get(R.string.speedtest_peak_value, s.megabits(peak).toString())
+                    } else {
+                        s.get(R.string.speed_phase_done)
+                    }
+                    Text(
+                        doneReadout,
+                        Modifier.testTag("speed-phase-status"),
+                        style = MonoStyle.copy(fontSize = 11.5.sp),
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+                SpeedPhase.Failed -> if (!compact) {
+                    Row(
+                        Modifier
+                            .testTag("speed-phase-status")
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(scheme.errorContainer.copy(alpha = 0.78f))
+                            .padding(horizontal = 9.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(13.dp), tint = scheme.onErrorContainer)
+                        Text(
+                            s.get(R.string.speedtest_phase_error_badge),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = scheme.onErrorContainer,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                SpeedPhase.Idle -> {
+                    Text(
+                        s.get(R.string.speedtest_context_streams_value, SPEEDTEST_STREAMS),
+                        Modifier.testTag("speed-phase-status"),
+                        style = MonoStyle.copy(fontSize = 11.5.sp),
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
             }
         }
-        Spacer(Modifier.weight(1f))
-        val trailingBadge = when {
-            speed.phase == SpeedPhase.Download || speed.phase == SpeedPhase.Upload ->
-                "${(speed.phaseProgress.coerceIn(0f, 1f) * 100f).roundToInt()}%"
-            speed.phase == SpeedPhase.Done -> {
-                val peak = maxOf(SpeedtestHelpers.peakDownloadBytes(speed), SpeedtestHelpers.peakUploadBytes(speed))
-                if (peak > 0L) s.get(R.string.speedtest_peak_value, s.megabits(peak).toString()) else s.get(R.string.speedtest_phase_done_badge)
-            }
-            speed.phase == SpeedPhase.Failed -> s.get(R.string.speedtest_phase_error_badge)
-            speed.phase == SpeedPhase.Latency -> s.get(R.string.speedtest_phase_ping_badge)
-            else -> s.get(R.string.speedtest_phase_idle_badge)
+        if (!compact) {
+            HorizontalDivider(color = scheme.onSurface.copy(alpha = 0.09f))
         }
-        val badgeColor = when (speed.phase) {
-            SpeedPhase.Failed -> scheme.error
-            SpeedPhase.Download, SpeedPhase.Upload -> accent
-            else -> scheme.onSurfaceVariant
-        }
-        Text(
-            trailingBadge,
-            Modifier
-                .testTag("speed-phase-status")
-                .clip(PillShape)
-                .background(
-                    when (speed.phase) {
-                        SpeedPhase.Failed -> scheme.errorContainer.copy(alpha = 0.72f)
-                        SpeedPhase.Download, SpeedPhase.Upload -> accent.copy(alpha = 0.14f)
-                        else -> scheme.onSurface.copy(alpha = 0.06f)
-                    },
-                )
-                .padding(horizontal = 10.dp, vertical = 4.dp),
-            style = MonoStyle.copy(fontSize = 11.5.sp),
-            color = if (speed.phase == SpeedPhase.Failed) scheme.onErrorContainer else badgeColor,
-            maxLines = 1,
-        )
     }
 }
 
 private enum class StepState { Pending, Active, Done, Error }
 
 @Composable
-private fun PhaseStepChip(label: String, state: StepState, activeColor: Color) {
+private fun PhaseStepItem(
+    stepNumber: String,
+    label: String,
+    state: StepState,
+    activeColor: Color,
+    activeContentColor: Color,
+) {
     val scheme = MaterialTheme.colorScheme
-    val bg by animateColorAsState(
+    val badgeBg by animateColorAsState(
         when (state) {
-            StepState.Active -> activeColor.copy(alpha = 0.18f)
-            StepState.Done -> scheme.onSurface.copy(alpha = 0.08f)
-            StepState.Error -> scheme.errorContainer.copy(alpha = 0.75f)
-            StepState.Pending -> scheme.onSurface.copy(alpha = 0.045f)
+            StepState.Active -> activeColor
+            StepState.Done -> scheme.primaryContainer
+            StepState.Error -> scheme.errorContainer
+            StepState.Pending -> scheme.onSurface.copy(alpha = 0.07f)
         },
         colorTween(),
-        label = "step-bg",
+        label = "step-badge-bg",
     )
-    val fg by animateColorAsState(
+    val badgeFg by animateColorAsState(
+        when (state) {
+            StepState.Active -> activeContentColor
+            StepState.Done -> scheme.onPrimaryContainer
+            StepState.Error -> scheme.onErrorContainer
+            StepState.Pending -> scheme.onSurfaceVariant
+        },
+        colorTween(),
+        label = "step-badge-fg",
+    )
+    val labelFg by animateColorAsState(
         when (state) {
             StepState.Active -> activeColor
             StepState.Done -> scheme.onSurface
-            StepState.Error -> scheme.onErrorContainer
-            StepState.Pending -> scheme.onSurfaceVariant.copy(alpha = 0.7f)
+            StepState.Error -> scheme.error
+            StepState.Pending -> scheme.onSurfaceVariant
         },
         colorTween(),
-        label = "step-fg",
+        label = "step-label-fg",
     )
-    Row(
-        Modifier
-            .clip(PillShape)
-            .background(bg)
-            .padding(horizontal = 10.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    Column(
+        modifier = Modifier.width(IntrinsicSize.Max),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        when (state) {
-            StepState.Active -> StateDot(activeColor, size = 6.dp)
-            StepState.Done -> Icon(Icons.Rounded.Check, null, Modifier.size(13.dp), tint = activeColor)
-            StepState.Error -> Icon(Icons.Rounded.PriorityHigh, null, Modifier.size(13.dp), tint = scheme.onErrorContainer)
-            StepState.Pending -> Box(Modifier.size(5.dp).clip(CircleShape).background(scheme.outline.copy(alpha = 0.5f)))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Box(
+                Modifier
+                    .size(20.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(badgeBg),
+                contentAlignment = Alignment.Center,
+            ) {
+                when (state) {
+                    StepState.Done -> Icon(Icons.Rounded.Check, null, Modifier.size(12.dp), tint = badgeFg)
+                    StepState.Error -> Icon(Icons.Rounded.PriorityHigh, null, Modifier.size(12.dp), tint = badgeFg)
+                    else -> Text(
+                        stepNumber,
+                        style = MonoStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                        color = badgeFg,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (state == StepState.Active) FontWeight.Bold else FontWeight.SemiBold,
+                ),
+                color = labelFg,
+                maxLines = 1,
+            )
         }
-        Text(label, style = MaterialTheme.typography.labelMedium, color = fg, maxLines = 1)
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(2.dp)
+                .clip(RoundedCornerShape(1.dp))
+                .background(if (state == StepState.Active) activeColor else Color.Transparent),
+        )
     }
 }
 
@@ -1081,30 +1196,48 @@ private fun PhaseStepChip(label: String, state: StepState, activeColor: Color) {
 private fun PhaseStatusBadge(m: DesktopModel, phase: SpeedPhase) {
     val scheme = MaterialTheme.colorScheme
     val semantic = LocalSemanticColors.current
-    val (bg, fg, dot) = when (phase) {
-        SpeedPhase.Idle -> Triple(scheme.onSurface.copy(alpha = 0.07f), scheme.onSurfaceVariant, scheme.outline)
-        SpeedPhase.Latency -> Triple(semantic.connecting.copy(alpha = 0.18f), semantic.connecting, semantic.connecting)
-        SpeedPhase.Download -> Triple(semantic.download.copy(alpha = 0.18f), semantic.download, semantic.download)
-        SpeedPhase.Upload -> Triple(semantic.upload.copy(alpha = 0.18f), semantic.upload, semantic.upload)
-        SpeedPhase.Done -> Triple(scheme.primaryContainer.copy(alpha = 0.65f), scheme.onPrimaryContainer, semantic.connected)
-        SpeedPhase.Failed -> Triple(scheme.errorContainer.copy(alpha = 0.8f), scheme.onErrorContainer, scheme.error)
-    }
-    Row(
-        Modifier
-            .testTag("speed-phase-badge")
-            .clip(PillShape)
-            .background(bg)
-            .padding(horizontal = 10.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        StateDot(dot, size = 6.dp)
-        Text(
-            m.strings.get(SpeedtestHelpers.phaseBadgeRes(phase)),
-            style = MaterialTheme.typography.labelMedium,
-            color = fg,
-            maxLines = 1,
-        )
+    // Exception-Based UI: stay silent on Idle and Done (never render "• Готов" or "• Готово").
+    when (phase) {
+        SpeedPhase.Idle, SpeedPhase.Done -> Unit
+        SpeedPhase.Latency, SpeedPhase.Download, SpeedPhase.Upload -> {
+            val activeAccent = when (phase) {
+                SpeedPhase.Latency -> semantic.connecting
+                SpeedPhase.Download -> semantic.download
+                else -> semantic.upload
+            }
+            Row(
+                Modifier.testTag("speed-phase-badge"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                LoadingIndicator(Modifier.size(13.dp), color = activeAccent)
+                Text(
+                    m.strings.get(SpeedtestHelpers.phaseBadgeRes(phase)),
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = activeAccent,
+                    maxLines = 1,
+                )
+            }
+        }
+        SpeedPhase.Failed -> {
+            Row(
+                Modifier
+                    .testTag("speed-phase-badge")
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(scheme.errorContainer.copy(alpha = 0.82f))
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(13.dp), tint = scheme.onErrorContainer)
+                Text(
+                    m.strings.get(R.string.speedtest_phase_error_badge),
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = scheme.onErrorContainer,
+                    maxLines = 1,
+                )
+            }
+        }
     }
 }
 
@@ -1177,15 +1310,6 @@ private fun SpeedometerDialWithReadout(
                         color = scheme.onSurfaceVariant,
                         maxLines = 1,
                     )
-                    if (side >= 225.dp) {
-                        Text(
-                            s.get(R.string.speed_phase_idle),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = scheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
                 }
                 SpeedPhase.Latency -> {
                     val valueText = if (speed.latencyMillis > 0) speed.latencyMillis.toString() else "…"
@@ -1770,8 +1894,8 @@ private fun SpeedWaveformPanel(
 
 @Composable
 private fun WaveformLegendDot(label: String, color: Color, emphasized: Boolean) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Box(Modifier.size(6.dp).clip(CircleShape).background(color.copy(alpha = if (emphasized) 1f else 0.55f)))
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Box(Modifier.size(width = 10.dp, height = 2.5.dp).clip(RoundedCornerShape(2.dp)).background(color.copy(alpha = if (emphasized) 1f else 0.55f)))
         Text(
             label,
             style = MonoStyle.copy(fontSize = 11.sp),
@@ -1989,11 +2113,7 @@ private fun PingMetricCard(
                 if (hasPing) {
                     Text(
                         s.get(SpeedtestHelpers.latencyQualityRes(speed.latencyMillis)),
-                        Modifier
-                            .clip(PillShape)
-                            .background(pingColor.copy(alpha = 0.16f))
-                            .padding(horizontal = 9.dp, vertical = 3.dp),
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = pingColor,
                         maxLines = 1,
                     )
@@ -2013,11 +2133,7 @@ private fun PingMetricCard(
                 if (hasPing) {
                     Text(
                         s.get(SpeedtestHelpers.latencyQualityRes(speed.latencyMillis)),
-                        Modifier
-                            .clip(PillShape)
-                            .background(pingColor.copy(alpha = 0.16f))
-                            .padding(horizontal = 9.dp, vertical = 3.dp),
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = pingColor,
                         maxLines = 1,
                     )
@@ -2147,31 +2263,21 @@ private fun ThroughputMetricCard(
             MetricBadgeIcon(icon, accent, size = if (compact) 28.dp else 34.dp)
             Kicker(title, Modifier.weight(1f))
             when {
-                isLive -> {
-                    Row(
-                        Modifier
-                            .clip(PillShape)
-                            .background(accent.copy(alpha = 0.16f))
-                            .padding(horizontal = 9.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        StateDot(accent, size = 6.dp)
-                        Text(s.get(R.string.speedtest_live_label), style = MaterialTheme.typography.labelSmall, color = accent, maxLines = 1)
-                    }
-                }
                 peak != null -> {
+                    val peakText = if (compact) {
+                        "${s.get(R.string.speedtest_peak_short)} ${peak.value}"
+                    } else {
+                        s.get(R.string.speedtest_peak_value, peak.toString())
+                    }
                     Text(
-                        "${s.get(R.string.speedtest_peak_short)} ${peak.value}",
-                        Modifier
-                            .clip(PillShape)
-                            .background(scheme.onSurface.copy(alpha = 0.07f))
-                            .padding(horizontal = 9.dp, vertical = 3.dp),
-                        style = MonoStyle.copy(fontSize = 11.sp),
-                        color = scheme.onSurfaceVariant,
+                        peakText,
+                        style = MonoStyle.copy(fontSize = 11.5.sp),
+                        color = if (isLive) accent else scheme.onSurfaceVariant,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+                isLive -> LoadingIndicator(Modifier.size(13.dp), color = accent)
             }
         }
 
@@ -2202,8 +2308,10 @@ private fun ThroughputMetricCard(
                     hasValue -> s.get(R.string.speedtest_avg_label)
                     else -> s.get(R.string.unit_megabits_per_second)
                 },
-                style = MaterialTheme.typography.labelSmall,
-                color = scheme.onSurfaceVariant,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = if (isLive) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                color = if (isLive) accent else scheme.onSurfaceVariant,
                 maxLines = 1,
             )
         }
@@ -2330,13 +2438,15 @@ private fun ContextOrErrorCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                SpeedTonalPillButton(
-                    text = s.get(R.string.action_retry),
+                SquareToolbarButton(
                     icon = Icons.Rounded.Refresh,
-                    enabled = controlsEnabled,
-                    compact = compact,
-                    modifier = Modifier.testTag("speed-error-retry"),
+                    contentDescription = s.get(R.string.action_retry),
                     onClick = onRetry,
+                    modifier = Modifier.testTag("speed-error-retry"),
+                    label = s.get(R.string.action_retry),
+                    size = if (compact) 36.dp else 40.dp,
+                    tonal = true,
+                    enabled = controlsEnabled,
                 )
             }
         }
@@ -2434,46 +2544,6 @@ private fun ContextOrErrorCard(
 }
 
 @Composable
-private fun SpeedTonalPillButton(
-    text: String,
-    icon: ImageVector,
-    enabled: Boolean = true,
-    compact: Boolean = false,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val light = isLightTheme()
-    val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-    val container by animateColorAsState(
-        when {
-            !enabled -> scheme.onSurface.copy(alpha = 0.05f)
-            hovered -> scheme.primaryContainer.copy(alpha = if (light) 0.96f else 0.85f)
-            else -> scheme.primaryContainer.copy(alpha = if (light) 0.80f else 0.64f)
-        },
-        colorTween(),
-        label = "speed-tonal-bg",
-    )
-    val content = if (enabled) scheme.onPrimaryContainer else scheme.onSurfaceVariant.copy(alpha = 0.5f)
-    Row(
-        modifier
-            .height(if (compact) 36.dp else 40.dp)
-            .pressMorph(interaction, enabled)
-            .clip(PillShape)
-            .background(container)
-            .hoverable(interaction)
-            .clickable(interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = if (compact) 12.dp else 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp),
-    ) {
-        Icon(icon, null, Modifier.size(if (compact) 16.dp else 17.dp), tint = content)
-        Text(text, style = MaterialTheme.typography.labelLarge, color = content, maxLines = 1)
-    }
-}
-
-@Composable
 private fun CopyAndResetControls(
     m: DesktopModel,
     copied: Boolean,
@@ -2482,9 +2552,9 @@ private fun CopyAndResetControls(
     onReset: () -> Unit,
 ) {
     val s = m.strings
-    val scheme = MaterialTheme.colorScheme
+    val buttonHeight = if (compact) 34.dp else 38.dp
     Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         YumiTooltipArea(
@@ -2497,12 +2567,14 @@ private fun CopyAndResetControls(
                 transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
                 label = "copy-state",
             ) { isCopied ->
-                SpeedTonalPillButton(
-                    text = s.get(if (isCopied) R.string.speedtest_copied else R.string.speedtest_copy_result),
+                ConnectedGroupButton(
+                    label = s.get(if (isCopied) R.string.speedtest_copied else R.string.speedtest_copy_result),
                     icon = if (isCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                    compact = compact,
-                    modifier = Modifier.testTag("speed-copy-button"),
+                    shape = connectedSegmentShape(index = 0, count = 2, outer = 12.dp, inner = 4.dp),
                     onClick = onCopy,
+                    modifier = Modifier.testTag("speed-copy-button"),
+                    tonal = true,
+                    height = buttonHeight,
                 )
             }
         }
@@ -2511,15 +2583,14 @@ private fun CopyAndResetControls(
             position = TooltipPosition.AboveCenter,
             gap = 8.dp,
         ) {
-            PanelIconButton(
+            ConnectedGroupButton(
+                label = null,
                 icon = Icons.Rounded.RestartAlt,
-                contentDescription = s.get(R.string.speedtest_reset),
-                modifier = Modifier
-                    .testTag("speed-reset-button")
-                    .clip(CircleShape)
-                    .background(scheme.onSurface.copy(alpha = 0.07f)),
-                size = if (compact) 36.dp else 40.dp,
+                shape = connectedSegmentShape(index = 1, count = 2, outer = 12.dp, inner = 4.dp),
                 onClick = onReset,
+                modifier = Modifier.testTag("speed-reset-button"),
+                height = buttonHeight,
+                contentDescription = s.get(R.string.speedtest_reset),
             )
         }
     }

@@ -636,17 +636,18 @@ class ServersScreenTest {
                     }
                 }
 
-                // Initially Atlanta is both selected and connected.
+                // Initially Atlanta is both selected and connected: row highlight + check indicator
+                // communicate the healthy active state with zero redundant "• Подключён" badge.
                 onNodeWithTag("server-card-${atlanta.id}").assertIsSelected()
                 onNodeWithTag("server-card-${finland.id}").assertIsNotSelected()
                 onNodeWithTag("server-selected-indicator-${atlanta.id}", useUnmergedTree = true).assertIsDisplayed()
-                onNodeWithTag("server-connected-badge-${atlanta.id}", useUnmergedTree = true).assertIsDisplayed()
+                onNodeWithTag("server-connected-badge-${atlanta.id}", useUnmergedTree = true).assertDoesNotExist()
                 onNodeWithTag("server-unselected-indicator-${finland.id}", useUnmergedTree = true).assertIsDisplayed()
                 assertEquals(1, onAllNodes(selectedIndicators, useUnmergedTree = true).fetchSemanticsNodes().size)
 
                 // User selects Finland while Atlanta remains connected (e.g. pending/rejected hot-swap):
-                // ONLY Finland may show the selected checkmark & selected state; Atlanta keeps its
-                // connected pill with an unchecked radio ring and zero duplicate checkmark.
+                // ONLY Finland may show the selected checkmark & selected state; Atlanta surfaces its
+                // quiet live-tunnel text label with an unchecked radio ring and zero duplicate checkmark.
                 runOnIdle {
                     model.profiles.selectNode(finland.id)
                 }
@@ -758,6 +759,7 @@ class ServersScreenTest {
                     }
                 }
                 val pillNode = onNodeWithTag("servers-selected-pill").assertIsDisplayed()
+                pillNode.assertTextContains("Показать текущий")
                 val pillBounds = pillNode.fetchSemanticsNode().boundsInRoot
                 val fastestBounds = onNodeWithTag("fastest-server").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
                 val pingBounds = onNodeWithTag("ping-servers").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
@@ -791,6 +793,91 @@ class ServersScreenTest {
                         "Selected-server tooltip must not overlap $name (tooltip=$tooltipBounds, $name=$rect)",
                     )
                 }
+            }
+        } finally {
+            runBlocking { model.close() }
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun calmM3eJumpActionFilterChipsAndExceptionOnlyBadgesWorkInRuAndEn() {
+        val directory = Files.createTempDirectory("yumi-servers-calm-m3e-").toFile()
+        val model = DesktopModel(DemoBackend(), directory)
+        model.settings.update {
+            it.copy(deviceId = "calm-m3e", subscriptionAutoUpdate = false, subscriptionUpdateOnStart = false, language = AppLanguage.Russian)
+        }
+        val sub = model.profiles.upsertSubscriptionSource("Quattro VPN", "https://example.com/sub", null, emptyMap())
+        val healthy = sampleNode("🇳🇱 Нидерланды #2", "198.51.100.61", Protocol.VLESS, subId = sub.id, groupSize = 6)
+        val insecure = sampleNode("🇹🇷 Стамбул TLS", "198.51.100.62", Protocol.HYSTERIA2, subId = sub.id, insecureTls = true)
+        model.profiles.applySubscriptionUpdate(sub.id, listOf(healthy, insecure), null, "Quattro VPN", null)
+        model.profiles.selectNode(healthy.id)
+        model.profiles.recordLatencies(
+            listOf(
+                LatencyResult(healthy.id, 42, 1L),
+                LatencyResult(insecure.id, 0, 1L, failed = true),
+            ),
+        )
+        model.status.value = ServiceStatus(state = "connected", nodeId = healthy.id, connectedAt = 100L, geoReady = true)
+        model.activeNode.value = healthy
+        model.activeLatency.value = LatencyResult(healthy.id, 42, 1L)
+
+        try {
+            runComposeUiTest {
+                setContent {
+                    CompositionLocalProvider(
+                        LocalAnimationsActive provides false,
+                        LocalBackdropDispatcher provides Dispatchers.Unconfined,
+                    ) {
+                        Box(Modifier.requiredSize(1080.dp, 720.dp)) {
+                            YumiApp(model, Page.Servers)
+                        }
+                    }
+                }
+
+                // Explicit jump action label in Russian (never a cryptic server-name-only pill)
+                onNodeWithTag("servers-selected-pill").assertIsDisplayed().assertTextContains("Показать текущий")
+
+                // Flat reachable count renders cleanly without slop badge duplication
+                onNodeWithTag("servers-reachable-count").assertIsDisplayed().assertTextContains("1 доступно")
+
+                // Healthy selected+connected row omits redundant "Подключён" badge; exception-only
+                // "без проверки TLS" badge appears strictly on the insecure node.
+                onNodeWithTag("server-connected-badge-${healthy.id}", useUnmergedTree = true).assertDoesNotExist()
+                onNodeWithTag("server-insecure-badge-${healthy.id}", useUnmergedTree = true).assertDoesNotExist()
+                onNodeWithTag("server-insecure-badge-${insecure.id}", useUnmergedTree = true)
+                    .assertIsDisplayed()
+                    .assertTextEquals("без проверки TLS")
+                onNode(
+                    hasText("42 мс") and hasAnyAncestor(hasTestTag("server-latency-${healthy.id}")),
+                    useUnmergedTree = true,
+                ).assertIsDisplayed()
+                onNode(
+                    hasText("нет") and hasAnyAncestor(hasTestTag("server-latency-${insecure.id}")),
+                    useUnmergedTree = true,
+                ).assertIsDisplayed()
+
+                // M3FilterChip selection semantics toggle cleanly, and clicking "Показать текущий"
+                // when the selected server is filtered out resets filters to reveal it.
+                onNodeWithTag("filter-protocol-HYSTERIA2").assertIsNotSelected().performClick()
+                onNodeWithTag("filter-protocol-HYSTERIA2").assertIsSelected()
+                onNodeWithTag("server-card-${healthy.id}").assertDoesNotExist()
+                onNodeWithTag("servers-selected-pill").performClick()
+                onNodeWithTag("server-card-${healthy.id}").assertIsDisplayed()
+                onNodeWithTag("filter-protocol-HYSTERIA2").assertIsNotSelected()
+
+                // Country popover SegmentedTrack controls expose clean RadioButton selection semantics.
+                onNodeWithTag("country-filter-toggle").performClick()
+                onNodeWithTag("country-mode-include").assertIsSelected()
+                onNodeWithTag("country-mode-exclude").assertIsNotSelected().performClick()
+                onNodeWithTag("country-mode-exclude").assertIsSelected()
+                onNodeWithTag("country-sort-bycount").assertIsSelected()
+                onNodeWithTag("country-sort-latency").assertIsNotSelected().performClick()
+                onNodeWithTag("country-sort-latency").assertIsSelected()
+                onNodeWithTag("servers-country-all").performClick()
+
+                // Explicit jump action label localizes cleanly to English ("Show current").
+                runOnIdle { model.settings.update { it.copy(language = AppLanguage.English) } }
+                onNodeWithTag("servers-selected-pill").assertIsDisplayed().assertTextContains("Show current")
             }
         } finally {
             runBlocking { model.close() }

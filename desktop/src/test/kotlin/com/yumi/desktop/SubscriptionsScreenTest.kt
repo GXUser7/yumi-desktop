@@ -234,6 +234,12 @@ class SubscriptionsScreenTest {
                 assertEquals(card1Bounds.top, card2Bounds.top, 2f, "Wide Subscriptions screen must use 2 columns")
                 assertTrue(card2Bounds.left > card1Bounds.right, "Second card must sit in the second column")
 
+                // Anti-slop: zero duplicate counter pills in header, zero positive "Активна" status slop on enabled cards.
+                onNodeWithTag("subs-summary-sources").assertDoesNotExist()
+                onNodeWithTag("subs-summary-servers").assertDoesNotExist()
+                onNodeWithText(model.strings.get(R.string.subscriptions_status_active)).assertDoesNotExist()
+                onNodeWithTag("sub-paused-${sub1.id}").assertDoesNotExist()
+
                 // Verify rich card metadata & controls exist.
                 onNodeWithTag("sub-host-${sub1.id}").assertIsDisplayed()
                 onNodeWithTag("sub-quota-bar-${sub1.id}").assertIsDisplayed()
@@ -243,21 +249,28 @@ class SubscriptionsScreenTest {
                 onNodeWithTag("sub-account-${sub1.id}").assertIsDisplayed()
                 onNodeWithTag("sub-support-${sub1.id}").assertIsDisplayed()
                 onNodeWithTag("sub-error-${sub2.id}").assertIsDisplayed()
+                onNodeWithTag("sub-retry-${sub2.id}").assertIsDisplayed()
                 onNodeWithTag("subs-summary-errors").assertIsDisplayed()
 
                 // Copy link button copies exact subscription URL.
                 onNodeWithTag("sub-copy-${sub1.id}").assertIsDisplayed().performClick()
                 assertEquals(listOf("https://www.quattrovpn.example/sub/primary"), copiedUrls)
 
-                // Toggle M3 Switch disables and re-enables subscription.
+                // Toggle M3 Switch disables (shows muted "Отключена" exception label) and re-enables (back to silence).
                 onNodeWithTag("sub-toggle-${sub1.id}").performClick()
                 waitUntil(timeoutMillis = 3_000) {
                     model.profiles.state.value.subscriptions.first { it.id == sub1.id }.enabled.not()
                 }
+                onNodeWithTag("sub-paused-${sub1.id}")
+                    .assertIsDisplayed()
+                    .assertTextEquals(model.strings.get(R.string.subscriptions_status_paused))
+
                 onNodeWithTag("sub-toggle-${sub1.id}").performClick()
                 waitUntil(timeoutMillis = 3_000) {
                     model.profiles.state.value.subscriptions.first { it.id == sub1.id }.enabled
                 }
+                onNodeWithTag("sub-paused-${sub1.id}").assertDoesNotExist()
+                onNodeWithText(model.strings.get(R.string.subscriptions_status_active)).assertDoesNotExist()
 
                 // Billing action opens BillingDialog state.
                 onNodeWithTag("sub-billing-${sub1.id}").performClick()

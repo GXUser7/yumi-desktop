@@ -21,6 +21,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -33,6 +36,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -475,11 +482,508 @@ fun Plate(text: String, modifier: Modifier = Modifier, loud: Boolean = false) {
     )
 }
 
-/** A dot of state that keeps its colour moving with the state. */
+/**
+ * A live-state dot that keeps its colour moving with the state.
+ *
+ * **Anti-slop rule (Exception-Based UI):** NEVER use [StateDot] for normal, healthy, or static
+ * positive states (e.g. "Active", "Ready", "Available", "Connected" on healthy rows, or header
+ * counters). Reserve strictly for the single global tunnel indicator or genuine transient/error
+ * states where an icon or progress indicator is not clearer.
+ */
 @Composable
 fun StateDot(color: Color, size: Dp = 9.dp) {
     val animated by animateColorAsState(color, colorTween(), label = "dot")
     Box(Modifier.size(size).clip(CircleShape).background(animated))
+}
+
+/* ── Material 3 Expressive Shape Grammar Primitives ("Calm M3E") ─────────────────────────── */
+
+private val M3FilterChipShape = RoundedCornerShape(8.dp)
+private val SegmentedTrackShape = RoundedCornerShape(12.dp)
+private val SegmentedTrackItemShape = RoundedCornerShape(9.dp)
+
+/**
+ * Shape for a horizontal segment in a Material 3 Expressive Connected Button Group:
+ * outer corners use [outer] (default 16 dp) and inner seam corners use [inner] (default 4 dp).
+ * When [count] <= 1, returns a uniform [outer] rounded rectangle.
+ */
+internal fun connectedSegmentShape(
+    index: Int,
+    count: Int,
+    outer: Dp = 16.dp,
+    inner: Dp = 4.dp,
+): RoundedCornerShape = when {
+    count <= 1 -> RoundedCornerShape(outer)
+    index <= 0 -> RoundedCornerShape(topStart = outer, bottomStart = outer, topEnd = inner, bottomEnd = inner)
+    index >= count - 1 -> RoundedCornerShape(topStart = inner, bottomStart = inner, topEnd = outer, bottomEnd = outer)
+    else -> RoundedCornerShape(inner)
+}
+
+/**
+ * Shape for a vertical zone in a Material 3 Expressive Segmented Container:
+ * outer edges use [outer] (default 24 dp) and inner seams use [inner] (default 6 dp).
+ */
+internal fun connectedVerticalShape(
+    index: Int,
+    count: Int,
+    outer: Dp = 24.dp,
+    inner: Dp = 6.dp,
+): RoundedCornerShape = when {
+    count <= 1 -> RoundedCornerShape(outer)
+    index <= 0 -> RoundedCornerShape(topStart = outer, topEnd = outer, bottomStart = inner, bottomEnd = inner)
+    index >= count - 1 -> RoundedCornerShape(topStart = inner, topEnd = inner, bottomStart = outer, bottomEnd = outer)
+    else -> RoundedCornerShape(inner)
+}
+
+/**
+ * Official Material 3 Filter Chip (`8.dp` rounded rectangle — never `PillShape`).
+ *
+ * Uses a subtle `outlineVariant` 1 dp border ONLY when unselected, switching to a borderless
+ * `primaryContainer` tonal fill with a leading [Icons.Rounded.Check] when selected.
+ */
+@Composable
+internal fun M3FilterChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    leadingIcon: ImageVector? = null,
+    showSelectedCheck: Boolean = true,
+    enabled: Boolean = true,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val scheme = MaterialTheme.colorScheme
+    val light = isLightTheme()
+    val container by animateColorAsState(
+        when {
+            !enabled && selected -> scheme.primaryContainer.copy(alpha = 0.45f)
+            !enabled -> Color.Transparent
+            selected && hovered -> lerp(scheme.primaryContainer, scheme.primary, if (light) 0.10f else 0.14f)
+            selected -> scheme.primaryContainer
+            hovered -> scheme.onSurface.copy(alpha = if (light) 0.06f else 0.09f)
+            else -> Color.Transparent
+        },
+        colorTween(),
+        label = "m3-filter-chip-bg",
+    )
+    val content by animateColorAsState(
+        when {
+            !enabled -> scheme.onSurface.copy(alpha = 0.38f)
+            selected -> scheme.onPrimaryContainer
+            hovered -> scheme.onSurface
+            else -> scheme.onSurfaceVariant
+        },
+        colorTween(),
+        label = "m3-filter-chip-fg",
+    )
+    val outline by animateColorAsState(
+        when {
+            selected -> Color.Transparent
+            !enabled -> scheme.outlineVariant.copy(alpha = if (light) 0.36f else 0.26f)
+            hovered -> scheme.outlineVariant.copy(alpha = if (light) 0.70f else 0.56f)
+            else -> scheme.outlineVariant.copy(alpha = if (light) 0.78f else 0.62f)
+        },
+        colorTween(),
+        label = "m3-filter-chip-outline",
+    )
+    val iconToShow = if (selected && showSelectedCheck) Icons.Rounded.Check else leadingIcon
+
+    Row(
+        modifier
+            .defaultMinSize(minHeight = 32.dp)
+            .semantics { this.selected = selected }
+            .pressMorph(interaction, enabled)
+            .clip(M3FilterChipShape)
+            .background(container)
+            .then(if (!selected) Modifier.border(BorderStroke(1.dp, outline), M3FilterChipShape) else Modifier)
+            .hoverable(interaction, enabled = enabled)
+            .clickable(interaction, indication = null, enabled = enabled, role = Role.Checkbox, onClick = onClick)
+            .padding(
+                start = if (iconToShow != null) 9.dp else 12.dp,
+                end = 12.dp,
+                top = 4.dp,
+                bottom = 4.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (iconToShow != null) {
+            Icon(iconToShow, null, Modifier.size(15.dp), tint = content)
+        }
+        Text(
+            label,
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = content,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * Recessed Material 3 Expressive segmented track (`12.dp` outer / `3.dp` inset padding) housing
+ * mutually exclusive [SegmentedTrackItem] segments (`9.dp` concentric radius).
+ */
+@Composable
+internal fun SegmentedTrack(
+    modifier: Modifier = Modifier,
+    containerColor: Color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (isLightTheme()) 0.055f else 0.075f),
+    content: @Composable RowScope.() -> Unit,
+) {
+    Row(
+        modifier
+            .clip(SegmentedTrackShape)
+            .background(containerColor)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        content = content,
+    )
+}
+
+/**
+ * A single segment inside [SegmentedTrack] (`9.dp` concentric radius, smooth [colorTween] + [pressMorph]).
+ */
+@Composable
+internal fun RowScope.SegmentedTrackItem(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    weight: Float? = 1f,
+    horizontalPadding: Dp = 10.dp,
+    verticalPadding: Dp = 6.dp,
+    selectedContainerColor: Color = MaterialTheme.colorScheme.primary,
+    selectedContentColor: Color = MaterialTheme.colorScheme.onPrimary,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val scheme = MaterialTheme.colorScheme
+    val light = isLightTheme()
+    val container by animateColorAsState(
+        when {
+            selected -> selectedContainerColor
+            hovered -> scheme.onSurface.copy(alpha = if (light) 0.06f else 0.08f)
+            else -> Color.Transparent
+        },
+        colorTween(),
+        label = "segmented-track-bg",
+    )
+    val content by animateColorAsState(
+        when {
+            selected -> selectedContentColor
+            hovered -> scheme.onSurface
+            else -> scheme.onSurfaceVariant
+        },
+        colorTween(),
+        label = "segmented-track-fg",
+    )
+    val weightedModifier = if (weight != null) modifier.weight(weight) else modifier
+
+    Box(
+        weightedModifier
+            .semantics { this.selected = selected }
+            .pressMorph(interaction)
+            .clip(SegmentedTrackItemShape)
+            .background(container)
+            .hoverable(interaction)
+            .clickable(interaction, indication = null, role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = horizontalPadding, vertical = verticalPadding),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            color = content,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * Material 3 Expressive Square Toolbar Button (`12.dp` resting corner with spring press-morph).
+ * Visually distinguishes utility and secondary toolbar actions from full-pill primary CTAs.
+ */
+@Composable
+internal fun SquareToolbarButton(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    label: String? = null,
+    size: Dp = 36.dp,
+    tonal: Boolean = false,
+    destructive: Boolean = false,
+    enabled: Boolean = true,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val scheme = MaterialTheme.colorScheme
+    val light = isLightTheme()
+    val corner by animateDpAsState(
+        if (pressed && enabled) 15.dp else 12.dp,
+        Springs.press(),
+        label = "square-toolbar-corner",
+    )
+    val shape = RoundedCornerShape(corner)
+    val container by animateColorAsState(
+        when {
+            !enabled -> scheme.onSurface.copy(alpha = if (light) 0.04f else 0.05f)
+            destructive && hovered -> scheme.errorContainer
+            destructive && tonal -> scheme.errorContainer.copy(alpha = if (light) 0.88f else 0.76f)
+            destructive -> scheme.onSurface.copy(alpha = if (light) 0.06f else 0.085f)
+            tonal && hovered -> lerp(scheme.primaryContainer, scheme.primary, if (light) 0.10f else 0.14f)
+            tonal -> scheme.primaryContainer
+            hovered -> scheme.onSurface.copy(alpha = if (light) 0.11f else 0.14f)
+            else -> scheme.onSurface.copy(alpha = if (light) 0.065f else 0.085f)
+        },
+        colorTween(),
+        label = "square-toolbar-bg",
+    )
+    val content by animateColorAsState(
+        when {
+            !enabled -> scheme.onSurface.copy(alpha = 0.38f)
+            destructive && (hovered || tonal) -> scheme.onErrorContainer
+            destructive -> scheme.error
+            tonal -> scheme.onPrimaryContainer
+            hovered -> scheme.onSurface
+            else -> if (label != null) scheme.onSurface else scheme.onSurfaceVariant
+        },
+        colorTween(),
+        label = "square-toolbar-fg",
+    )
+
+    if (label == null) {
+        Box(
+            modifier
+                .size(size)
+                .pressMorph(interaction, enabled)
+                .clip(shape)
+                .background(container)
+                .hoverable(interaction, enabled = enabled)
+                .clickable(interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription, Modifier.size(if (size < 34.dp) 17.dp else 19.dp), tint = content)
+        }
+    } else {
+        Row(
+            modifier
+                .defaultMinSize(minHeight = size)
+                .pressMorph(interaction, enabled)
+                .clip(shape)
+                .background(container)
+                .hoverable(interaction, enabled = enabled)
+                .clickable(interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
+                .padding(horizontal = 13.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Icon(
+                icon,
+                if (contentDescription != label) contentDescription else null,
+                Modifier.size(17.dp),
+                tint = content,
+            )
+            Text(
+                label,
+                style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                color = content,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Segment button for a `2.dp`-spaced Material 3 Expressive Connected Button Group.
+ * Pass [shape] from [connectedSegmentShape] so outer edges round cleanly while inner seams tighten.
+ */
+@Composable
+internal fun ConnectedGroupButton(
+    label: String?,
+    icon: ImageVector?,
+    shape: RoundedCornerShape,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    tonal: Boolean = false,
+    selected: Boolean = false,
+    destructive: Boolean = false,
+    enabled: Boolean = true,
+    height: Dp = 36.dp,
+    contentDescription: String? = label,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val scheme = MaterialTheme.colorScheme
+    val light = isLightTheme()
+    val active = selected || tonal
+    val container by animateColorAsState(
+        when {
+            !enabled -> scheme.onSurface.copy(alpha = if (light) 0.04f else 0.05f)
+            destructive && hovered -> scheme.errorContainer
+            destructive && active -> scheme.errorContainer.copy(alpha = if (light) 0.88f else 0.78f)
+            destructive -> scheme.onSurface.copy(alpha = if (light) 0.06f else 0.085f)
+            active && hovered -> lerp(scheme.primaryContainer, scheme.primary, if (light) 0.10f else 0.14f)
+            active -> scheme.primaryContainer
+            hovered -> scheme.onSurface.copy(alpha = if (light) 0.11f else 0.14f)
+            else -> scheme.onSurface.copy(alpha = if (light) 0.06f else 0.085f)
+        },
+        colorTween(),
+        label = "connected-group-bg",
+    )
+    val content by animateColorAsState(
+        when {
+            !enabled -> scheme.onSurface.copy(alpha = 0.38f)
+            destructive && (hovered || active) -> scheme.onErrorContainer
+            destructive -> scheme.onSurfaceVariant
+            active -> scheme.onPrimaryContainer
+            hovered -> scheme.onSurface
+            else -> if (label != null) scheme.onSurface else scheme.onSurfaceVariant
+        },
+        colorTween(),
+        label = "connected-group-fg",
+    )
+    val iconOnly = label == null
+
+    Row(
+        modifier
+            .height(height)
+            .then(if (iconOnly) Modifier.defaultMinSize(minWidth = height) else Modifier)
+            .semantics {
+                if (selected) this.selected = true
+                if (icon == null && label == null && contentDescription != null) {
+                    this.contentDescription = contentDescription
+                }
+            }
+            .pressMorph(interaction, enabled)
+            .clip(shape)
+            .background(container)
+            .hoverable(interaction, enabled = enabled)
+            .clickable(interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(
+                horizontal = when {
+                    iconOnly -> 8.dp
+                    icon != null -> 12.dp
+                    else -> 14.dp
+                },
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+    ) {
+        if (icon != null) {
+            Icon(
+                icon,
+                if (label == null || contentDescription != label) contentDescription else null,
+                Modifier.size(if (height <= 32.dp) 16.dp else 18.dp),
+                tint = content,
+            )
+        }
+        if (label != null) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontSize = if (height >= 38.dp) 13.sp else 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                color = content,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Crisp `10.dp` dropdown trigger with a trailing chevron — visually distinct from `8.dp` outlined
+ * [M3FilterChip]s and full-pill primary CTAs. Accepts [shape] (e.g. [connectedSegmentShape] with
+ * `outer = 10.dp, inner = 4.dp`) when paired inside a connected selector group.
+ */
+@Composable
+internal fun DropdownTriggerButton(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    leadingIcon: ImageVector? = null,
+    emojiText: Boolean = false,
+    shape: RoundedCornerShape = RoundedCornerShape(10.dp),
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val scheme = MaterialTheme.colorScheme
+    val light = isLightTheme()
+    val container by animateColorAsState(
+        when {
+            selected && hovered -> lerp(scheme.primaryContainer, scheme.primary, if (light) 0.10f else 0.14f)
+            selected -> scheme.primaryContainer
+            hovered -> scheme.onSurface.copy(alpha = if (light) 0.11f else 0.14f)
+            else -> scheme.onSurface.copy(alpha = if (light) 0.065f else 0.09f)
+        },
+        colorTween(),
+        label = "dropdown-trigger-bg",
+    )
+    val content by animateColorAsState(
+        if (selected) scheme.onPrimaryContainer else scheme.onSurface,
+        colorTween(),
+        label = "dropdown-trigger-fg",
+    )
+    val chevronTint by animateColorAsState(
+        when {
+            selected -> scheme.onPrimaryContainer
+            hovered -> scheme.onSurface
+            else -> scheme.onSurfaceVariant
+        },
+        colorTween(),
+        label = "dropdown-trigger-chevron",
+    )
+
+    Row(
+        modifier
+            .defaultMinSize(minHeight = 32.dp)
+            .semantics { this.selected = selected }
+            .pressMorph(interaction)
+            .clip(shape)
+            .background(container)
+            .hoverable(interaction)
+            .clickable(interaction, indication = null, role = Role.Button, onClick = onClick)
+            .padding(
+                start = if (leadingIcon != null) 9.dp else 11.dp,
+                end = 7.dp,
+                top = 4.dp,
+                bottom = 4.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (leadingIcon != null) {
+            Icon(leadingIcon, null, Modifier.size(15.dp), tint = content)
+        }
+        if (emojiText) {
+            Text(
+                rememberEmojiText(label, 12.5.sp),
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = content,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = content,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Icon(Icons.Rounded.ArrowDropDown, null, Modifier.size(16.dp), tint = chevronTint)
+    }
 }
 
 /**

@@ -1,7 +1,6 @@
 package com.yumi.desktop
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
@@ -9,7 +8,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -19,7 +17,6 @@ import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.AltRoute
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -45,6 +42,7 @@ import com.mydrop.vpn.core.model.Subscription
 import com.mydrop.vpn.core.model.SubscriptionUserInfo
 import com.mydrop.vpn.shared.R
 import com.mydrop.vpn.ui.components.rememberEmojiText
+import com.mydrop.vpn.ui.theme.KickerStyle
 import com.mydrop.vpn.ui.theme.LocalSemanticColors
 import com.mydrop.vpn.ui.theme.MonoStyle
 import kotlinx.coroutines.delay
@@ -347,7 +345,7 @@ internal fun SubscriptionsScreen(
     }
 }
 
-/* ── Unified Compact Header Island ────────────────────────────────────────────────────────── */
+/* ── Unified Calm M3E Header Island ───────────────────────────────────────────────────────── */
 
 @Composable
 private fun SubscriptionsHeaderIsland(
@@ -365,8 +363,7 @@ private fun SubscriptionsHeaderIsland(
     onAdd: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val semantic = LocalSemanticColors.current
-    val light = isLightTheme()
+    val pausedSubs = (totalSubs - enabledSubs).coerceAtLeast(0)
 
     val kickerText = when {
         refreshProgress != null && refreshProgress.second > 0 ->
@@ -376,33 +373,29 @@ private fun SubscriptionsHeaderIsland(
         totalSubs == 0 ->
             m.strings.get(R.string.subscriptions_kicker_empty)
         else ->
-            m.strings.get(
-                R.string.subscriptions_kicker_active,
-                enabledSubs,
-                totalSubs,
-                m.strings.plural(R.plurals.servers, visibleServersCount),
-            )
+            buildList {
+                add(m.strings.plural(R.plurals.sources, totalSubs))
+                add(m.strings.plural(R.plurals.servers, visibleServersCount))
+                if (pausedSubs > 0) {
+                    add("${m.strings.get(R.string.routing_list_paused)}: $pausedSubs")
+                }
+            }.joinToString(" · ")
     }
 
-    val headerModifier = if (compact) {
-        Modifier
-            .fillMaxWidth()
-            .testTag("page-header")
-            .glass(PanelShape, glassTint())
-            .padding(horizontal = 14.dp, vertical = 12.dp)
-    } else {
-        Modifier
-            .fillMaxWidth()
-            .height(RegularPageHeaderHeight)
-            .testTag("page-header")
-            .glass(PanelShape, glassTint())
-            .padding(horizontal = 20.dp, vertical = 14.dp)
-    }
-    val controlHeight = if (compact) 40.dp else 44.dp
+    val headerModifier = Modifier
+        .fillMaxWidth()
+        .testTag("page-header")
+        .glass(PanelShape, glassTint())
+        .padding(
+            horizontal = if (compact) 16.dp else 22.dp,
+            vertical = if (compact) 12.dp else 16.dp,
+        )
+    val controlHeight = if (compact) 40.dp else 42.dp
 
     BoxWithConstraints(headerModifier) {
-        val narrow = compact || maxWidth < 680.dp
-        val iconOnlySecondary = maxWidth < 560.dp
+        val stackActions = compact || maxWidth < 740.dp
+        val iconOnlyRefresh = stackActions && maxWidth < 520.dp
+        val iconOnlyPair = stackActions && maxWidth < 420.dp
         val titleStyle = when {
             compact -> MaterialTheme.typography.displaySmall.copy(fontSize = 22.sp, lineHeight = 26.sp)
             maxWidth < 760.dp -> MaterialTheme.typography.displaySmall.copy(fontSize = 26.sp, lineHeight = 30.sp)
@@ -414,232 +407,123 @@ private fun SubscriptionsHeaderIsland(
             m.strings.get(R.string.subscriptions_subtitle)
         }
 
-        Column(
-            Modifier.fillMaxWidth().then(if (!compact) Modifier.fillMaxHeight() else Modifier),
-            verticalArrangement = if (compact) Arrangement.spacedBy(10.dp) else Arrangement.SpaceBetween,
-        ) {
-            // Row 1: Kicker + Title + calm subtitle on left, crisp summary pills on right
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        val titleBlock: @Composable (Modifier) -> Unit = { blockModifier ->
+            Column(blockModifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = if (anyRefreshing) Modifier.testTag("subs-refresh-status") else Modifier,
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (anyRefreshing) {
+                        LoadingIndicator(Modifier.size(13.dp), color = scheme.primary)
+                    }
                     Kicker(
-                        kickerText,
+                        text = kickerText,
+                        modifier = Modifier.weight(1f, fill = false),
                         color = if (anyRefreshing) scheme.primary else scheme.onSurfaceVariant,
                     )
+                    if (!anyRefreshing && errorCount > 0) {
+                        Text(
+                            "·",
+                            style = KickerStyle,
+                            color = scheme.onSurfaceVariant.copy(alpha = 0.50f),
+                            maxLines = 1,
+                        )
+                        Kicker(
+                            text = m.strings.get(R.string.subscriptions_errors_count, errorCount),
+                            modifier = Modifier.testTag("subs-summary-errors"),
+                            color = scheme.error,
+                        )
+                    }
+                }
+                Text(
+                    m.strings.get(R.string.subscriptions_title),
+                    Modifier.testTag("page-title"),
+                    style = titleStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!compact) {
                     Text(
-                        m.strings.get(R.string.subscriptions_title),
-                        Modifier.testTag("page-title"),
-                        style = titleStyle,
+                        subtitleLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (!compact) {
-                        Text(
-                            subtitleLine,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = scheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                if (!narrow && totalSubs > 0) {
-                    Row(
-                        Modifier.padding(top = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        HeaderSummaryPill(
-                            text = m.strings.plural(R.plurals.sources, totalSubs),
-                            dotColor = if (enabledSubs > 0) semantic.connected else scheme.outline,
-                            container = scheme.onSurface.copy(alpha = if (light) 0.06f else 0.08f),
-                            contentColor = scheme.onSurface,
-                            modifier = Modifier.testTag("subs-summary-sources"),
-                        )
-                        if (visibleServersCount > 0) {
-                            HeaderSummaryPill(
-                                text = m.strings.plural(R.plurals.servers, visibleServersCount),
-                                icon = Icons.Rounded.Dns,
-                                container = scheme.primaryContainer.copy(alpha = if (light) 0.78f else 0.58f),
-                                contentColor = scheme.onPrimaryContainer,
-                                modifier = Modifier.testTag("subs-summary-servers"),
-                            )
-                        }
-                        if (errorCount > 0) {
-                            HeaderSummaryPill(
-                                text = m.strings.get(R.string.subscriptions_errors_count, errorCount),
-                                icon = Icons.Rounded.CloudOff,
-                                container = scheme.errorContainer.copy(alpha = if (light) 0.85f else 0.62f),
-                                contentColor = scheme.onErrorContainer,
-                                modifier = Modifier.testTag("subs-summary-errors"),
-                            )
-                        }
-                    }
                 }
             }
+        }
 
-            // Row 2: Live refresh status (when busy) on left + unified action controls on right
+        val actionsBlock: @Composable () -> Unit = {
             Row(
-                Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (anyRefreshing && !narrow) {
-                    Row(
-                        Modifier
-                            .weight(1f)
-                            .testTag("subs-refresh-status"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        LoadingIndicator(Modifier.size(16.dp), color = scheme.primary)
-                        Text(
-                            kickerText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = scheme.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                } else {
-                    Spacer(Modifier.weight(1f))
+                YumiTooltipArea(
+                    text = m.strings.get(R.string.subscriptions_refresh_all),
+                    position = TooltipPosition.BelowEndAligned,
+                ) {
+                    SquareToolbarButton(
+                        icon = Icons.Rounded.Refresh,
+                        contentDescription = m.strings.get(R.string.subscriptions_refresh_all),
+                        onClick = onRefreshAll,
+                        modifier = Modifier.testTag("subs-refresh-all"),
+                        label = if (iconOnlyRefresh) null else m.strings.get(R.string.subscriptions_refresh_all),
+                        size = controlHeight,
+                        tonal = false,
+                        enabled = enabledSubs > 0 && !anyRefreshing,
+                    )
                 }
 
-                // Refresh All
-                HeaderTonalActionButton(
-                    label = m.strings.get(R.string.subscriptions_refresh_all),
-                    tooltip = m.strings.get(R.string.subscriptions_refresh_all),
-                    icon = Icons.Rounded.Refresh,
-                    height = controlHeight,
-                    iconOnly = narrow,
-                    busy = anyRefreshing,
-                    enabled = enabledSubs > 0 && !anyRefreshing,
-                    prominent = false,
-                    modifier = Modifier.testTag("subs-refresh-all"),
-                    onClick = onRefreshAll,
-                )
+                YumiTooltipArea(
+                    text = m.strings.get(R.string.subscriptions_from_phone_tooltip),
+                    position = TooltipPosition.BelowEndAligned,
+                ) {
+                    SquareToolbarButton(
+                        icon = Icons.Rounded.QrCodeScanner,
+                        contentDescription = m.strings.get(R.string.subscriptions_from_phone),
+                        onClick = onPair,
+                        modifier = Modifier.testTag("subs-pair-phone"),
+                        label = if (iconOnlyPair) null else m.strings.get(R.string.subscriptions_from_phone),
+                        size = controlHeight,
+                        tonal = true,
+                    )
+                }
 
-                // Pair / Transfer from phone
-                HeaderTonalActionButton(
-                    label = m.strings.get(R.string.subscriptions_from_phone),
-                    tooltip = m.strings.get(R.string.subscriptions_from_phone_tooltip),
-                    icon = Icons.Rounded.QrCodeScanner,
-                    height = controlHeight,
-                    iconOnly = iconOnlySecondary,
-                    busy = false,
-                    enabled = true,
-                    prominent = true,
-                    modifier = Modifier.testTag("subs-pair-phone"),
-                    onClick = onPair,
-                )
-
-                // Primary + Add
                 HeaderPrimaryActionButton(
                     label = m.strings.get(R.string.action_add),
                     icon = Icons.Rounded.Add,
                     height = controlHeight,
-                    compact = narrow,
+                    compact = stackActions,
                     modifier = Modifier.testTag("subs-add"),
                     onClick = onAdd,
                 )
             }
         }
-    }
-}
 
-@Composable
-private fun HeaderSummaryPill(
-    text: String,
-    container: Color,
-    contentColor: Color,
-    modifier: Modifier = Modifier,
-    dotColor: Color? = null,
-    icon: ImageVector? = null,
-) {
-    Row(
-        modifier
-            .clip(PillShape)
-            .background(container)
-            .padding(horizontal = 11.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        if (dotColor != null) StateDot(dotColor, 7.dp)
-        if (icon != null) Icon(icon, null, Modifier.size(14.dp), tint = contentColor)
-        Text(
-            text,
-            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-            color = contentColor,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun HeaderTonalActionButton(
-    label: String,
-    tooltip: String,
-    icon: ImageVector,
-    height: Dp,
-    iconOnly: Boolean,
-    busy: Boolean,
-    enabled: Boolean,
-    prominent: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val light = isLightTheme()
-    val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-
-    val bg by animateColorAsState(
-        when {
-            !enabled && !busy -> scheme.onSurface.copy(alpha = 0.05f)
-            prominent && hovered -> scheme.primaryContainer.copy(alpha = if (light) 0.96f else 0.84f)
-            prominent -> scheme.primaryContainer.copy(alpha = if (light) 0.78f else 0.62f)
-            hovered -> scheme.onSurface.copy(alpha = if (light) 0.12f else 0.14f)
-            else -> scheme.onSurface.copy(alpha = if (light) 0.07f else 0.09f)
-        },
-        colorTween(),
-        label = "sub-header-tonal-bg",
-    )
-    val fg = when {
-        busy -> scheme.primary
-        !enabled -> scheme.onSurfaceVariant.copy(alpha = 0.45f)
-        prominent -> scheme.onPrimaryContainer
-        else -> scheme.onSurface
-    }
-
-    YumiTooltipArea(
-        text = tooltip,
-        position = TooltipPosition.BelowEndAligned,
-    ) {
-        Row(
-            modifier
-                .height(height)
-                .then(if (iconOnly) Modifier.width(height) else Modifier)
-                .semantics { contentDescription = label }
-                .pressMorph(interaction, enabled)
-                .clip(PillShape)
-                .background(bg)
-                .hoverable(interaction)
-                .clickable(interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
-                .padding(horizontal = if (iconOnly) 0.dp else 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
-        ) {
-            if (busy) {
-                LoadingIndicator(Modifier.size(16.dp), color = fg)
-            } else {
-                Icon(icon, null, Modifier.size(17.dp), tint = fg)
+        if (stackActions) {
+            Column(
+                Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                titleBlock(Modifier.fillMaxWidth())
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    actionsBlock()
+                }
             }
-            if (!iconOnly) {
-                Text(label, style = MaterialTheme.typography.labelLarge, color = fg, maxLines = 1)
+        } else {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                titleBlock(Modifier.weight(1f))
+                actionsBlock()
             }
         }
     }
@@ -656,17 +540,21 @@ private fun HeaderPrimaryActionButton(
 ) {
     val scheme = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val corner by animateDpAsState(if (pressed) 22.dp else 16.dp, Springs.press(), label = "sub-add-corner")
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        if (hovered) scheme.primary.copy(alpha = 0.92f) else scheme.primary,
+        colorTween(),
+        label = "sub-add-bg",
+    )
     Row(
         modifier
             .height(height)
             .pressMorph(interaction)
-            .clip(RoundedCornerShape(corner))
-            .background(scheme.primary)
+            .clip(PillShape)
+            .background(bg)
             .hoverable(interaction)
             .clickable(interaction, indication = null, role = Role.Button, onClick = onClick)
-            .padding(horizontal = if (compact) 14.dp else 18.dp),
+            .padding(horizontal = if (compact) 15.dp else 18.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
@@ -724,55 +612,28 @@ private fun SubscriptionsEmptyState(
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                AccentButton(
-                    m.strings.get(R.string.subscriptions_add_link),
-                    Modifier.testTag("subs-empty-add"),
+                HeaderPrimaryActionButton(
+                    label = m.strings.get(R.string.subscriptions_add_link),
                     icon = Icons.Rounded.Add,
+                    height = 48.dp,
+                    compact = false,
+                    modifier = Modifier.testTag("subs-empty-add"),
                     onClick = onAdd,
                 )
-                val pairInteraction = remember { MutableInteractionSource() }
-                val pairHovered by pairInteraction.collectIsHoveredAsState()
-                val pairBg by animateColorAsState(
-                    scheme.primaryContainer.copy(
-                        alpha = if (isLightTheme()) {
-                            if (pairHovered) 0.96f else 0.80f
-                        } else {
-                            if (pairHovered) 0.84f else 0.64f
-                        },
-                    ),
-                    colorTween(),
-                    label = "subs-empty-pair-bg",
+                SquareToolbarButton(
+                    icon = Icons.Rounded.QrCodeScanner,
+                    contentDescription = m.strings.get(R.string.subscriptions_transfer_from_phone),
+                    onClick = onPair,
+                    modifier = Modifier.testTag("subs-empty-pair"),
+                    label = m.strings.get(R.string.subscriptions_transfer_from_phone),
+                    size = 48.dp,
+                    tonal = true,
                 )
-                Row(
-                    Modifier
-                        .height(48.dp)
-                        .testTag("subs-empty-pair")
-                        .pressMorph(pairInteraction)
-                        .clip(PillShape)
-                        .background(pairBg)
-                        .hoverable(pairInteraction)
-                        .clickable(pairInteraction, indication = null, role = Role.Button, onClick = onPair)
-                        .padding(horizontal = 20.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(Icons.Rounded.QrCodeScanner, null, Modifier.size(18.dp), tint = scheme.onPrimaryContainer)
-                    Text(
-                        m.strings.get(R.string.subscriptions_transfer_from_phone),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = scheme.onPrimaryContainer,
-                        maxLines = 1,
-                    )
-                }
             }
             if (manualServersCount > 0) {
                 Text(
                     m.strings.get(R.string.subscriptions_manual_count, manualServersCount),
-                    Modifier
-                        .clip(PillShape)
-                        .background(scheme.onSurface.copy(alpha = 0.06f))
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    style = MonoStyle.copy(fontSize = 11.5.sp),
+                    style = MonoStyle.copy(fontSize = 12.sp),
                     color = scheme.onSurfaceVariant,
                 )
             }
@@ -780,7 +641,7 @@ private fun SubscriptionsEmptyState(
     }
 }
 
-/* ── Redesigned Subscription Card ─────────────────────────────────────────────────────────── */
+/* ── Calm M3E 2-Zone Segmented Subscription Card ──────────────────────────────────────────── */
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -804,7 +665,10 @@ private fun SubscriptionCard(
     val host = remember(sub.url) { SubscriptionHelpers.extractHost(sub.url) }
     val quota = remember(sub.userInfo) { SubscriptionHelpers.evaluateQuota(sub.userInfo) }
     val hasError = sub.lastError != null
-    val contentAlpha by animateFloatAsState(if (sub.enabled) 1f else 0.58f, colorTween(), label = "sub-content-alpha")
+    val hasProviderRouting = remember(sub.providerRouting) {
+        sub.providerRouting?.profiles?.values?.any { !it.isEmpty } == true
+    }
+    val contentAlpha by animateFloatAsState(if (sub.enabled) 1f else 0.68f, colorTween(), label = "sub-content-alpha")
 
     var copied by remember(sub.id) { mutableStateOf(false) }
     LaunchedEffect(copied) {
@@ -814,80 +678,260 @@ private fun SubscriptionCard(
         }
     }
 
-    val statusDotColor = when {
-        !sub.enabled -> scheme.outline
-        hasError || quota?.isExpired == true -> scheme.error
-        quota?.severity == QuotaSeverity.Warning || quota?.severity == QuotaSeverity.Critical -> semantic.latencyMedium
-        else -> semantic.connected
-    }
-    val statusText = when {
-        !sub.enabled -> m.strings.get(R.string.subscriptions_status_paused)
-        hasError -> m.strings.get(R.string.subscriptions_status_error)
-        else -> m.strings.get(R.string.subscriptions_status_active)
-    }
-    val statusTextColor = when {
-        !sub.enabled -> scheme.onSurfaceVariant
-        hasError -> scheme.error
-        else -> scheme.onSurfaceVariant
-    }
+    val zoneCount = if (hasError) 3 else 2
+    val topShape = connectedVerticalShape(index = 0, count = zoneCount, outer = 24.dp, inner = 6.dp)
+    val bottomShape = connectedVerticalShape(index = zoneCount - 1, count = zoneCount, outer = 24.dp, inner = 6.dp)
 
-    GlassPanel(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("sub-card-${sub.id}"),
-        shape = TileShape,
-        padding = PaddingValues(if (compact) 15.dp else 18.dp),
-        spacing = 12.dp,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        // 1. Header: Title + Status/Host meta on left, clean M3 Switch on right
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        // Zone 0 (Top): Identity + Quota + Flat Metadata — zero nested boxes, zero positive status slop
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .glass(topShape, glassTint())
+                .padding(
+                    horizontal = if (compact) 16.dp else 20.dp,
+                    vertical = if (compact) 14.dp else 16.dp,
+                ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // 1. Identity row: Title + quiet inline host/paused subtitle left, M3 Switch right
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .graphicsLayer { alpha = contentAlpha },
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        rememberEmojiText(displayTitle, 16.sp),
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 16.sp,
+                            lineHeight = 21.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = scheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (host != null || !sub.enabled) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (host != null) {
+                                Text(
+                                    host,
+                                    Modifier
+                                        .testTag("sub-host-${sub.id}")
+                                        .weight(1f, fill = false),
+                                    style = MonoStyle.copy(fontSize = 12.sp),
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (!sub.enabled) {
+                                if (host != null) {
+                                    Text(
+                                        "·",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = scheme.onSurfaceVariant.copy(alpha = 0.50f),
+                                        maxLines = 1,
+                                    )
+                                }
+                                Text(
+                                    m.strings.get(R.string.subscriptions_status_paused),
+                                    Modifier.testTag("sub-paused-${sub.id}"),
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Switch(
+                    checked = sub.enabled,
+                    onCheckedChange = { m.setSubscriptionEnabled(sub.id, it) },
+                    modifier = Modifier.testTag("sub-toggle-${sub.id}"),
+                )
+            }
+
+            // 2. Traffic & Expiry directly in top zone (flat, zero nested box, exception-only expiry badge)
             Column(
                 Modifier
-                    .weight(1f)
+                    .fillMaxWidth()
                     .graphicsLayer { alpha = contentAlpha },
-                verticalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    rememberEmojiText(displayTitle, 16.sp),
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontSize = 16.sp,
-                        lineHeight = 21.sp,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    color = scheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
+                if (quota != null) {
+                    val info = sub.userInfo!!
                     Row(
+                        Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        StateDot(statusDotColor, size = 7.dp)
-                        Text(
-                            statusText,
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = statusTextColor,
-                            maxLines = 1,
-                        )
+                        if (quota.usedFraction != null) {
+                            Row(
+                                Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    m.strings.get(
+                                        R.string.subscriptions_used_of,
+                                        m.strings.bytes(info.usedBytes ?: 0L).toString(),
+                                        m.strings.bytes(info.totalBytes ?: 0L).toString(),
+                                    ),
+                                    Modifier.weight(1f, fill = false),
+                                    style = MonoStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                                    color = scheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                quota.percent?.let { pct ->
+                                    val pctColor = when (quota.severity) {
+                                        QuotaSeverity.Expired, QuotaSeverity.Critical -> scheme.error
+                                        QuotaSeverity.Warning -> semantic.latencyMedium
+                                        QuotaSeverity.Normal -> scheme.onSurfaceVariant
+                                    }
+                                    Text(
+                                        "·",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = scheme.onSurfaceVariant.copy(alpha = 0.50f),
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        m.strings.get(R.string.subscriptions_quota_percent, pct),
+                                        style = MonoStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                                        color = pctColor,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        } else {
+                            Row(
+                                Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.AllInclusive,
+                                    null,
+                                    Modifier.size(16.dp),
+                                    tint = scheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    m.strings.get(R.string.subscriptions_unlimited_traffic),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = scheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
+                        if (quota.daysLeft != null) {
+                            val expiryLabel = if (quota.isExpired) {
+                                m.strings.get(R.string.subscriptions_expired)
+                            } else {
+                                m.strings.get(R.string.subscriptions_days_left, quota.daysLeft)
+                            }
+                            val isExpiringSoon = !quota.isExpired && quota.daysLeft <= 7L
+                            if (quota.isExpired || isExpiringSoon) {
+                                val (badgeBg, badgeFg) = if (quota.isExpired) {
+                                    scheme.errorContainer.copy(alpha = if (light) 0.90f else 0.74f) to scheme.onErrorContainer
+                                } else {
+                                    semantic.latencyMedium.copy(alpha = if (light) 0.16f else 0.20f) to semantic.latencyMedium
+                                }
+                                Text(
+                                    expiryLabel,
+                                    Modifier
+                                        .testTag("sub-expiry-${sub.id}")
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(badgeBg)
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = badgeFg,
+                                    maxLines = 1,
+                                )
+                            } else {
+                                Text(
+                                    expiryLabel,
+                                    Modifier.testTag("sub-expiry-${sub.id}"),
+                                    style = MonoStyle.copy(fontSize = 12.sp),
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
-                    if (host != null) {
-                        Text(
-                            host,
+
+                    if (quota.usedFraction != null) {
+                        val animatedFraction by animateFloatAsState(
+                            quota.usedFraction.coerceIn(0f, 1f),
+                            Springs.settle(),
+                            label = "sub-quota-bar",
+                        )
+                        val barColor = when (quota.severity) {
+                            QuotaSeverity.Expired, QuotaSeverity.Critical -> scheme.error
+                            QuotaSeverity.Warning -> semantic.latencyMedium
+                            QuotaSeverity.Normal -> scheme.primary
+                        }
+                        Box(
                             Modifier
-                                .testTag("sub-host-${sub.id}")
-                                .weight(1f, fill = false)
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(scheme.onSurface.copy(alpha = if (light) 0.06f else 0.08f))
-                                .padding(horizontal = 7.dp, vertical = 2.dp),
-                            style = MonoStyle.copy(fontSize = 11.sp),
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .testTag("sub-quota-bar-${sub.id}")
+                                .clip(PillShape)
+                                .background(scheme.onSurface.copy(alpha = if (light) 0.09f else 0.12f)),
+                        ) {
+                            if (animatedFraction > 0f) {
+                                Box(
+                                    Modifier
+                                        .fillMaxHeight()
+                                        .fillMaxWidth(animatedFraction.coerceAtLeast(0.02f))
+                                        .clip(PillShape)
+                                        .background(barColor),
+                                )
+                            }
+                            if (animatedFraction < 0.96f) {
+                                Box(
+                                    Modifier
+                                        .align(Alignment.CenterEnd)
+                                        .padding(end = 1.5.dp)
+                                        .size(3.dp)
+                                        .clip(CircleShape)
+                                        .background(barColor.copy(alpha = 0.55f)),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.AllInclusive,
+                            null,
+                            Modifier.size(15.dp),
+                            tint = scheme.onSurfaceVariant.copy(alpha = 0.78f),
+                        )
+                        Text(
+                            m.strings.get(R.string.subscriptions_no_quota),
+                            style = MaterialTheme.typography.bodySmall,
                             color = scheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -896,272 +940,110 @@ private fun SubscriptionCard(
                 }
             }
 
-            Switch(
-                checked = sub.enabled,
-                onCheckedChange = { m.setSubscriptionEnabled(sub.id, it) },
-                modifier = Modifier.testTag("sub-toggle-${sub.id}"),
-            )
-        }
-
-        // 2. Quota & Expiry inner surface (tonal fill, zero 1dp border)
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .graphicsLayer { alpha = contentAlpha }
-                .clip(RoundedCornerShape(16.dp))
-                .background(scheme.onSurface.copy(alpha = if (light) 0.045f else 0.06f))
-                .padding(horizontal = 13.dp, vertical = 11.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (quota != null) {
-                val info = sub.userInfo!!
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (quota.usedFraction != null) {
-                        Row(
-                            Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                m.strings.get(
-                                    R.string.subscriptions_used_of,
-                                    m.strings.bytes(info.usedBytes ?: 0L).toString(),
-                                    m.strings.bytes(info.totalBytes ?: 0L).toString(),
-                                ),
-                                Modifier.weight(1f, fill = false),
-                                style = MonoStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
-                                color = scheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            quota.percent?.let { pct ->
-                                val pctColor = when (quota.severity) {
-                                    QuotaSeverity.Expired, QuotaSeverity.Critical -> scheme.error
-                                    QuotaSeverity.Warning -> semantic.latencyMedium
-                                    QuotaSeverity.Normal -> scheme.onSurfaceVariant
-                                }
-                                Text(
-                                    m.strings.get(R.string.subscriptions_quota_percent, pct),
-                                    style = MonoStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                                    color = pctColor,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    } else {
-                        Row(
-                            Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Icon(Icons.Rounded.AllInclusive, null, Modifier.size(15.dp), tint = scheme.primary)
-                            Text(
-                                m.strings.get(R.string.subscriptions_unlimited_traffic),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = scheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-
-                    if (quota.daysLeft != null) {
-                        val (expiryBg, expiryFg) = when {
-                            quota.isExpired ->
-                                scheme.errorContainer.copy(alpha = if (light) 0.90f else 0.72f) to scheme.onErrorContainer
-                            quota.daysLeft <= 7L ->
-                                semantic.latencyMedium.copy(alpha = if (light) 0.16f else 0.20f) to semantic.latencyMedium
-                            else ->
-                                scheme.onSurface.copy(alpha = if (light) 0.07f else 0.09f) to scheme.onSurfaceVariant
-                        }
-                        val expiryLabel = if (quota.isExpired) {
-                            m.strings.get(R.string.subscriptions_expired)
-                        } else {
-                            m.strings.get(R.string.subscriptions_days_left, quota.daysLeft)
-                        }
-                        Text(
-                            expiryLabel,
-                            Modifier
-                                .testTag("sub-expiry-${sub.id}")
-                                .clip(PillShape)
-                                .background(expiryBg)
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = expiryFg,
-                            maxLines = 1,
-                        )
-                    }
-                }
-
-                if (quota.usedFraction != null) {
-                    val animatedFraction by animateFloatAsState(
-                        quota.usedFraction.coerceIn(0f, 1f),
-                        Springs.settle(),
-                        label = "sub-quota-bar",
-                    )
-                    val barColor = when (quota.severity) {
-                        QuotaSeverity.Expired, QuotaSeverity.Critical -> scheme.error
-                        QuotaSeverity.Warning -> semantic.latencyMedium
-                        QuotaSeverity.Normal -> scheme.primary
-                    }
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .testTag("sub-quota-bar-${sub.id}")
-                            .clip(PillShape)
-                            .background(scheme.onSurface.copy(alpha = if (light) 0.09f else 0.12f)),
-                    ) {
-                        if (animatedFraction > 0f) {
-                            Box(
-                                Modifier
-                                    .fillMaxHeight()
-                                    .fillMaxWidth(animatedFraction.coerceAtLeast(0.02f))
-                                    .clip(PillShape)
-                                    .background(barColor),
-                            )
-                        }
-                    }
-                }
-            } else {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        Icons.Rounded.AllInclusive,
-                        null,
-                        Modifier.size(16.dp),
-                        tint = scheme.onSurfaceVariant.copy(alpha = 0.72f),
-                    )
-                    Text(
-                        m.strings.get(R.string.subscriptions_no_quota),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = scheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-
-        // 3. Optional Error Callout
-        if (hasError) {
+            // 3. Flat typographic metadata line (zero boxes/pills around server count or provider routing)
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .testTag("sub-error-${sub.id}")
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(scheme.errorContainer.copy(alpha = if (light) 0.80f else 0.56f))
-                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                    .graphicsLayer { alpha = contentAlpha },
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(Icons.Rounded.CloudOff, null, Modifier.size(16.dp), tint = scheme.onErrorContainer)
-                Text(
-                    sub.lastError!!.takeIf { it.isNotBlank() }
-                        ?: m.strings.get(R.string.subscriptions_refresh_failed_fallback),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = scheme.onErrorContainer,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        // 4. Stats Row: Server count + Relative last-updated + optional Provider Routing pill
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .graphicsLayer { alpha = contentAlpha },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                Modifier
-                    .testTag("sub-servers-${sub.id}")
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(scheme.onSurface.copy(alpha = if (light) 0.06f else 0.08f))
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Icon(Icons.Rounded.Dns, null, Modifier.size(13.dp), tint = scheme.onSurfaceVariant)
                 Text(
                     m.strings.plural(R.plurals.servers, sub.nodeIds.size),
-                    style = MonoStyle.copy(fontSize = 11.5.sp),
-                    color = scheme.onSurface,
+                    Modifier.testTag("sub-servers-${sub.id}"),
+                    style = MonoStyle.copy(fontSize = 12.sp),
+                    color = scheme.onSurfaceVariant,
                     maxLines = 1,
                 )
-            }
-
-            Row(
-                Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Icon(
-                    Icons.Rounded.Schedule,
-                    null,
-                    Modifier.size(13.dp),
-                    tint = scheme.onSurfaceVariant.copy(alpha = 0.78f),
+                Text(
+                    "·",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant.copy(alpha = 0.50f),
+                    maxLines = 1,
                 )
                 Text(
                     m.strings.get(R.string.subscriptions_updated_at, m.strings.relativeTime(sub.lastUpdatedEpochMillis)),
-                    modifier = Modifier.testTag("sub-updated-${sub.id}"),
+                    Modifier
+                        .testTag("sub-updated-${sub.id}")
+                        .weight(1f, fill = false),
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-            }
-
-            if (sub.providerRouting?.profiles?.values?.any { !it.isEmpty } == true) {
-                Row(
-                    Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(scheme.tertiaryContainer.copy(alpha = if (light) 0.80f else 0.56f))
-                        .padding(horizontal = 7.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Rounded.AltRoute,
-                        null,
-                        Modifier.size(12.dp),
-                        tint = scheme.onTertiaryContainer,
+                if (hasProviderRouting) {
+                    Text(
+                        "·",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant.copy(alpha = 0.50f),
+                        maxLines = 1,
                     )
                     Text(
                         m.strings.get(R.string.subscriptions_provider_routing_badge),
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                        color = scheme.onTertiaryContainer,
+                        Modifier.testTag("sub-routing-${sub.id}"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
                         maxLines = 1,
                     )
                 }
             }
         }
 
-        // 5. Actions Footer: Portal/Billing pills on left + Utility icon buttons on right
-        HorizontalDivider(color = scheme.onSurface.copy(alpha = 0.06f))
+        // Optional Middle Zone (Error Strip — only shown on actual error)
+        if (hasError) {
+            val errorShape = connectedVerticalShape(index = 1, count = zoneCount, outer = 24.dp, inner = 6.dp)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .testTag("sub-error-${sub.id}")
+                    .clip(errorShape)
+                    .background(scheme.errorContainer.copy(alpha = if (light) 0.88f else 0.72f))
+                    .padding(
+                        horizontal = if (compact) 14.dp else 18.dp,
+                        vertical = 10.dp,
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(Icons.Rounded.CloudOff, null, Modifier.size(16.dp), tint = scheme.onErrorContainer)
+                Text(
+                    sub.lastError!!.takeIf { it.isNotBlank() }
+                        ?: m.strings.get(R.string.subscriptions_refresh_failed_fallback),
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onErrorContainer,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                SubErrorRetryButton(
+                    label = m.strings.get(R.string.action_retry),
+                    enabled = !anyRefreshing,
+                    modifier = Modifier.testTag("sub-retry-${sub.id}"),
+                    onClick = onRefresh,
+                )
+            }
+        }
 
+        // Bottom Zone: Portal links left + M3E Connected Button Group (2dp gap, 16/4dp) right
         Row(
-            Modifier.fillMaxWidth(),
+            Modifier
+                .fillMaxWidth()
+                .glass(bottomShape, glassTint(PageGlassAlpha))
+                .padding(
+                    horizontal = if (compact) 14.dp else 16.dp,
+                    vertical = 10.dp,
+                ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             FlowRow(
                 Modifier.weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 if (sub.hasBillingAction) {
                     val urgentRenew = quota?.isExpired == true || hasError
-                    SubPortalPillButton(
+                    SubPortalActionButton(
                         label = m.strings.get(
                             if (urgentRenew) R.string.subscriptions_action_renew
                             else R.string.subscriptions_action_plans,
@@ -1174,9 +1056,9 @@ private fun SubscriptionCard(
                     )
                 }
                 if (sub.webPageUrl != null) {
-                    SubPortalPillButton(
+                    SubPortalActionButton(
                         label = m.strings.get(R.string.subscriptions_action_account),
-                        icon = Icons.Rounded.PersonOutline,
+                        icon = null,
                         accent = false,
                         prominent = false,
                         modifier = Modifier.testTag("sub-account-${sub.id}"),
@@ -1184,9 +1066,9 @@ private fun SubscriptionCard(
                     )
                 }
                 if (sub.supportUrl != null) {
-                    SubPortalPillButton(
+                    SubPortalActionButton(
                         label = m.strings.get(R.string.subscriptions_action_support),
-                        icon = Icons.Rounded.SupportAgent,
+                        icon = null,
                         accent = false,
                         prominent = false,
                         modifier = Modifier.testTag("sub-support-${sub.id}"),
@@ -1195,58 +1077,136 @@ private fun SubscriptionCard(
                 }
             }
 
+            val hasCopy = sub.url.isNotBlank()
+            val utilCount = if (hasCopy) 3 else 2
+            val refreshShape = connectedSegmentShape(index = 0, count = utilCount, outer = 16.dp, inner = 4.dp)
+            val refreshLabel = m.strings.get(R.string.subscriptions_refresh_one)
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                SubCardIconButton(
-                    icon = Icons.Rounded.Refresh,
-                    label = m.strings.get(R.string.subscriptions_refresh_one),
-                    busy = isRefreshingThis,
-                    enabled = !anyRefreshing,
-                    highlighted = false,
-                    destructive = false,
-                    modifier = Modifier.testTag("sub-refresh-${sub.id}"),
-                    onClick = onRefresh,
-                )
-
-                if (sub.url.isNotBlank()) {
-                    SubCardIconButton(
-                        icon = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                        label = m.strings.get(
-                            if (copied) R.string.subscriptions_link_copied
-                            else R.string.subscriptions_copy_link,
-                        ),
-                        busy = false,
-                        enabled = true,
-                        highlighted = copied,
-                        destructive = false,
-                        modifier = Modifier.testTag("sub-copy-${sub.id}"),
-                        onClick = {
-                            if (onCopyLink(sub.url)) copied = true
-                        },
-                    )
+                YumiTooltipArea(
+                    text = refreshLabel,
+                    position = TooltipPosition.AboveEndAligned,
+                ) {
+                    if (isRefreshingThis) {
+                        Box(
+                            Modifier
+                                .height(34.dp)
+                                .defaultMinSize(minWidth = 34.dp)
+                                .testTag("sub-refresh-${sub.id}")
+                                .semantics { contentDescription = refreshLabel }
+                                .clip(refreshShape)
+                                .background(scheme.onSurface.copy(alpha = if (light) 0.04f else 0.05f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LoadingIndicator(Modifier.size(15.dp), color = scheme.primary)
+                        }
+                    } else {
+                        ConnectedGroupButton(
+                            label = null,
+                            icon = Icons.Rounded.Refresh,
+                            shape = refreshShape,
+                            onClick = onRefresh,
+                            modifier = Modifier.testTag("sub-refresh-${sub.id}"),
+                            enabled = !anyRefreshing,
+                            height = 34.dp,
+                            contentDescription = refreshLabel,
+                        )
+                    }
                 }
 
-                SubCardIconButton(
-                    icon = Icons.Rounded.DeleteOutline,
-                    label = m.strings.get(R.string.subscriptions_delete),
-                    busy = false,
-                    enabled = true,
-                    highlighted = false,
-                    destructive = true,
-                    modifier = Modifier.testTag("sub-delete-${sub.id}"),
-                    onClick = onRemove,
-                )
+                if (hasCopy) {
+                    val copyShape = connectedSegmentShape(index = 1, count = utilCount, outer = 16.dp, inner = 4.dp)
+                    val copyLabel = m.strings.get(
+                        if (copied) R.string.subscriptions_link_copied
+                        else R.string.subscriptions_copy_link,
+                    )
+                    YumiTooltipArea(
+                        text = copyLabel,
+                        position = TooltipPosition.AboveEndAligned,
+                    ) {
+                        ConnectedGroupButton(
+                            label = null,
+                            icon = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                            shape = copyShape,
+                            onClick = {
+                                if (onCopyLink(sub.url)) copied = true
+                            },
+                            modifier = Modifier.testTag("sub-copy-${sub.id}"),
+                            selected = copied,
+                            height = 34.dp,
+                            contentDescription = copyLabel,
+                        )
+                    }
+                }
+
+                val deleteShape = connectedSegmentShape(index = utilCount - 1, count = utilCount, outer = 16.dp, inner = 4.dp)
+                val deleteLabel = m.strings.get(R.string.subscriptions_delete)
+                YumiTooltipArea(
+                    text = deleteLabel,
+                    position = TooltipPosition.AboveEndAligned,
+                ) {
+                    ConnectedGroupButton(
+                        label = null,
+                        icon = Icons.Rounded.DeleteOutline,
+                        shape = deleteShape,
+                        onClick = onRemove,
+                        modifier = Modifier.testTag("sub-delete-${sub.id}"),
+                        destructive = true,
+                        height = 34.dp,
+                        contentDescription = deleteLabel,
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun SubPortalPillButton(
+private fun SubErrorRetryButton(
     label: String,
-    icon: ImageVector,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        when {
+            !enabled -> scheme.onErrorContainer.copy(alpha = 0.08f)
+            hovered -> scheme.onErrorContainer.copy(alpha = 0.22f)
+            else -> scheme.onErrorContainer.copy(alpha = 0.13f)
+        },
+        colorTween(),
+        label = "sub-retry-bg",
+    )
+    Box(
+        modifier
+            .height(28.dp)
+            .pressMorph(interaction, enabled)
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .hoverable(interaction, enabled = enabled)
+            .clickable(interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = if (enabled) scheme.onErrorContainer else scheme.onErrorContainer.copy(alpha = 0.50f),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun SubPortalActionButton(
+    label: String,
+    icon: ImageVector?,
     accent: Boolean,
     prominent: Boolean,
     modifier: Modifier = Modifier,
@@ -1257,104 +1217,49 @@ private fun SubPortalPillButton(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
 
+    val shape = if (accent) RoundedCornerShape(10.dp) else RoundedCornerShape(8.dp)
     val bg by animateColorAsState(
         when {
+            accent && hovered -> scheme.primary.copy(alpha = 0.90f)
             accent -> scheme.primary
-            prominent && hovered -> scheme.primaryContainer.copy(alpha = if (light) 0.96f else 0.84f)
-            prominent -> scheme.primaryContainer.copy(alpha = if (light) 0.80f else 0.64f)
-            hovered -> scheme.onSurface.copy(alpha = if (light) 0.12f else 0.14f)
-            else -> scheme.onSurface.copy(alpha = if (light) 0.07f else 0.09f)
+            prominent && hovered -> scheme.onSurface.copy(alpha = if (light) 0.12f else 0.14f)
+            prominent -> scheme.onSurface.copy(alpha = if (light) 0.065f else 0.085f)
+            hovered -> scheme.onSurface.copy(alpha = if (light) 0.07f else 0.10f)
+            else -> Color.Transparent
         },
         colorTween(),
         label = "sub-portal-bg",
     )
-    val fg = when {
-        accent -> scheme.onPrimary
-        prominent -> scheme.onPrimaryContainer
-        else -> scheme.onSurface
-    }
+    val fg by animateColorAsState(
+        when {
+            accent -> scheme.onPrimary
+            prominent || hovered -> scheme.onSurface
+            else -> scheme.onSurfaceVariant
+        },
+        colorTween(),
+        label = "sub-portal-fg",
+    )
 
     Row(
         modifier
             .height(32.dp)
             .pressMorph(interaction)
-            .clip(PillShape)
+            .clip(shape)
             .background(bg)
             .hoverable(interaction)
             .clickable(interaction, indication = null, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = if (accent) 12.dp else if (prominent) 10.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Icon(icon, null, Modifier.size(14.dp), tint = fg)
+        if (icon != null) {
+            Icon(icon, null, Modifier.size(14.dp), tint = fg)
+        }
         Text(
             label,
-            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
             color = fg,
             maxLines = 1,
         )
-    }
-}
-
-@Composable
-private fun SubCardIconButton(
-    icon: ImageVector,
-    label: String,
-    busy: Boolean,
-    enabled: Boolean,
-    highlighted: Boolean,
-    destructive: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val light = isLightTheme()
-    val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-
-    val bg by animateColorAsState(
-        when {
-            highlighted -> scheme.primaryContainer.copy(alpha = if (light) 0.90f else 0.72f)
-            hovered && destructive -> scheme.errorContainer.copy(alpha = if (light) 0.90f else 0.74f)
-            hovered && enabled -> scheme.primaryContainer.copy(alpha = if (light) 0.88f else 0.70f)
-            else -> scheme.onSurface.copy(alpha = if (light) 0.06f else 0.08f)
-        },
-        colorTween(),
-        label = "sub-card-action-bg",
-    )
-    val fg by animateColorAsState(
-        when {
-            busy -> scheme.primary
-            highlighted -> scheme.onPrimaryContainer
-            !enabled -> scheme.onSurfaceVariant.copy(alpha = 0.42f)
-            hovered && destructive -> scheme.onErrorContainer
-            hovered -> scheme.onPrimaryContainer
-            else -> scheme.onSurfaceVariant
-        },
-        colorTween(),
-        label = "sub-card-action-fg",
-    )
-
-    YumiTooltipArea(
-        text = label,
-        position = TooltipPosition.AboveEndAligned,
-    ) {
-        Box(
-            modifier
-                .size(32.dp)
-                .semantics { contentDescription = label }
-                .pressMorph(interaction, enabled && !busy)
-                .clip(CircleShape)
-                .background(bg)
-                .hoverable(interaction)
-                .clickable(interaction, indication = null, enabled = enabled && !busy, role = Role.Button, onClick = onClick),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (busy) {
-                LoadingIndicator(Modifier.size(15.dp), color = fg)
-            } else {
-                Icon(icon, null, Modifier.size(16.dp), tint = fg)
-            }
-        }
     }
 }

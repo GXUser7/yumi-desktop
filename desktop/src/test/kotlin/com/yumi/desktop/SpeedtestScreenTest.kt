@@ -141,12 +141,14 @@ class SpeedtestScreenTest {
                         }
                     }
                 }
-                // Direct (disconnected) idle state
+                // Direct (disconnected) idle state (Exception-Based UI: no "Готов" slop badge)
                 onNodeWithTag("page-header").assertIsDisplayed()
                 onNodeWithTag("page-title").assertTextEquals("Спидометр")
                 onNodeWithTag("speed-path-pill").assertTextContains("Напрямую", substring = true)
                 onNodeWithTag("speed-readout-value").assertTextEquals("0")
                 onNodeWithTag("speed-action-button").assertIsEnabled().assertTextContains("Замерить")
+                onNodeWithTag("speed-phase-badge").assertDoesNotExist()
+                onNodeWithText("Готов", substring = true).assertDoesNotExist()
 
                 // Connected via VPN idle state
                 runOnIdle {
@@ -282,9 +284,11 @@ class SpeedtestScreenTest {
                     }
                 }
 
-                // Default dial focus is Download (312 Mbps)
+                // Default dial focus is Download (312 Mbps) — no "Готово" slop badge
                 onNodeWithTag("speed-readout-value").assertTextEquals("312")
                 onNodeWithTag("speed-action-button").assertTextContains("Ещё раз")
+                onNodeWithTag("speed-phase-badge").assertDoesNotExist()
+                onNodeWithText("Готово").assertDoesNotExist()
                 onNodeWithTag("speed-card-ping").assertTextContains("34", substring = true)
                 onNodeWithTag("speed-card-ping").assertTextContains("Отлично", substring = true)
                 onNodeWithTag("speed-card-download").assertIsSelected()
@@ -392,6 +396,7 @@ class SpeedtestScreenTest {
                     onNodeWithTag("page-header").assertIsDisplayed()
                     onNodeWithTag("speed-hero-card").assertIsDisplayed()
                     onNodeWithTag("speed-dial-canvas").assertIsDisplayed()
+                    onNodeWithTag("speed-phase-badge").assertDoesNotExist()
                     onNodeWithTag("speed-card-download").assertIsDisplayed()
                     onNodeWithTag("speed-card-upload").assertIsDisplayed()
                     onNodeWithTag("speed-action-button").assertIsDisplayed().assertIsEnabled()

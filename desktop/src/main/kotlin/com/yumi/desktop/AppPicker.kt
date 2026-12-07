@@ -34,9 +34,6 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -121,6 +118,7 @@ fun AppPickerDialog(m: DesktopModel, selected: List<String>, onDone: (List<Strin
                         modifier = Modifier.fillMaxWidth().focusRequester(focus).testTag("app-picker-search"),
                         placeholder = m.strings.get(R.string.routing_picker_search),
                         leading = Icons.Rounded.Search,
+                        shape = RoundedCornerShape(12.dp),
                         singleLineHeight = 44.dp,
                         textStyle = MaterialTheme.typography.bodyMedium,
                         trailing = if (query.isNotEmpty()) {
@@ -135,27 +133,30 @@ fun AppPickerDialog(m: DesktopModel, selected: List<String>, onDone: (List<Strin
                     )
                 }
 
-                // Quick filter pills: All / Running / Selected
+                // M3 Filter Chips (8dp): All / Running / Selected
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    PickerFilterChip(
+                    M3FilterChip(
                         label = m.strings.get(R.string.routing_picker_filter_all),
                         selected = filter == AppPickerFilter.All,
+                        onClick = { filter = AppPickerFilter.All },
                         modifier = Modifier.testTag("app-picker-filter-all"),
-                    ) { filter = AppPickerFilter.All }
-                    PickerFilterChip(
+                    )
+                    M3FilterChip(
                         label = m.strings.get(R.string.routing_picker_filter_running),
                         selected = filter == AppPickerFilter.Running,
+                        onClick = { filter = AppPickerFilter.Running },
                         modifier = Modifier.testTag("app-picker-filter-running"),
-                    ) { filter = AppPickerFilter.Running }
-                    PickerFilterChip(
+                    )
+                    M3FilterChip(
                         label = m.strings.get(R.string.routing_picker_filter_selected, chosen.size),
                         selected = filter == AppPickerFilter.Selected,
+                        onClick = { filter = AppPickerFilter.Selected },
                         modifier = Modifier.testTag("app-picker-filter-selected"),
-                    ) { filter = AppPickerFilter.Selected }
+                    )
                     Spacer(Modifier.weight(1f))
                     if (chosen.isNotEmpty()) {
                         TextButton(
@@ -285,39 +286,6 @@ fun AppPickerDialog(m: DesktopModel, selected: List<String>, onDone: (List<Strin
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun PickerFilterChip(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    val interaction = remember { MutableInteractionSource() }
-    val scheme = MaterialTheme.colorScheme
-    val bg by animateColorAsState(
-        if (selected) scheme.primaryContainer else scheme.onSurface.copy(alpha = 0.06f),
-        colorTween(),
-        label = "picker-chip-bg",
-    )
-    val fg by animateColorAsState(
-        if (selected) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
-        colorTween(),
-        label = "picker-chip-fg",
-    )
-    val ring by animateColorAsState(
-        if (selected) scheme.primary.copy(alpha = 0.6f) else Color.Transparent,
-        colorTween(),
-        label = "picker-chip-ring",
-    )
-    Box(
-        modifier
-            .semantics { this.selected = selected }
-            .pressMorph(interaction)
-            .clip(PillShape)
-            .background(bg)
-            .border(BorderStroke(1.dp, ring), PillShape)
-            .clickable(interaction, indication = null, role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-    ) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = fg, maxLines = 1)
     }
 }
 

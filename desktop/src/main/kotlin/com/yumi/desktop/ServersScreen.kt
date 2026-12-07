@@ -42,6 +42,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mydrop.vpn.core.model.AppLanguage
 import com.mydrop.vpn.core.model.AppSettings
 import com.mydrop.vpn.core.model.CountryFilterMode
 import com.mydrop.vpn.core.model.CountryFilterSort
@@ -79,6 +80,17 @@ internal data class SourceBucket(
     val filterKey: String,
     val title: String,
     val count: Int,
+)
+
+private data class ServerRowStrings(
+    val language: AppLanguage,
+    val connected: String,
+    val selected: String,
+    val switching: String,
+    val noVerify: String,
+    val measureLatency: String,
+    val delete: String,
+    val latencyFailed: String,
 )
 
 internal data class ParsedServerBadges(
@@ -333,10 +345,23 @@ internal fun ServersPage(
     val groupByCountry by m.serverGroupByCountry.collectAsState()
 
     val compact = LocalCompactLayout.current
+    val language = settings.language
     val russian = m.strings.russian
     val europeLabel = m.strings.get(R.string.servers_country_europe)
     val otherLabel = m.strings.get(R.string.servers_country_other)
     val manualLabel = m.strings.get(R.string.servers_group_manual)
+    val rowStrings = remember(language, russian) {
+        ServerRowStrings(
+            language = language,
+            connected = m.strings.get(R.string.servers_badge_connected),
+            selected = m.strings.get(R.string.servers_badge_selected),
+            switching = m.strings.get(R.string.servers_badge_switching),
+            noVerify = m.strings.get(R.string.servers_no_verify_badge),
+            measureLatency = m.strings.get(R.string.servers_measure_latency),
+            delete = m.strings.get(R.string.servers_delete),
+            latencyFailed = m.strings.get(R.string.servers_latency_failed),
+        )
+    }
 
     val visibleNodes = remember(profiles.nodes, profiles.subscriptions) { profiles.visibleNodes }
     val sources = remember(profiles.subscriptions) {
@@ -549,7 +574,6 @@ internal fun ServersPage(
             autoOnly = autoOnly,
             autoCount = autoCount,
             selectedNode = selectedNode,
-            selectedConnected = selectedNode != null && selectedNode.id == connectedNodeId,
             selectedLatency = selectedNodeLatency,
             canActOnMatches = sortedNodes.isNotEmpty(),
             onJumpSelected = ::jumpToSelected,
@@ -583,20 +607,29 @@ internal fun ServersPage(
                 .testTag("server-panel"),
         ) {
             Column(Modifier.fillMaxSize()) {
+                val progress = pingProgress
+                val pingStatusText = if (pinging) {
+                    if (progress != null && progress.second > 0) {
+                        m.strings.get(R.string.servers_ping_progress, progress.first, progress.second)
+                    } else {
+                        m.strings.get(R.string.servers_ping_measuring)
+                    }
+                } else null
                 ServerListStatusBar(
-                    m = m,
-                    totalCount = visibleNodes.size,
-                    shownCount = sortedNodes.size,
-                    filteringNodes = filteringNodes,
-                    reachableCount = reachableCount,
-                    pinging = pinging,
-                    pingProgress = pingProgress,
+                    serverColumnLabel = m.strings.get(R.string.servers_column_server),
+                    latencyColumnLabel = m.strings.get(R.string.servers_column_latency),
+                    filteredLabel = if (filteringNodes && visibleNodes.isNotEmpty()) {
+                        m.strings.get(R.string.servers_filtered_count, sortedNodes.size, visibleNodes.size)
+                    } else null,
+                    reachableLabel = if (reachableCount > 0) {
+                        m.strings.get(R.string.servers_reachable_count, reachableCount)
+                    } else null,
+                    pingStatusText = pingStatusText,
                 )
 
                 // Fixed-height progress strip so starting/stopping latency sweeps never shifts rows.
                 Box(Modifier.fillMaxWidth().height(2.dp)) {
                     if (pinging) {
-                        val progress = pingProgress
                         if (progress != null && progress.second > 0 && progress.first > 0) {
                             LinearProgressIndicator(
                                 progress = { (progress.first.toFloat() / progress.second.toFloat()).coerceIn(0f, 1f) },
@@ -615,7 +648,10 @@ internal fun ServersPage(
                     enter = fadeIn() + expandVertically(),
                     exit = fadeOut() + shrinkVertically(),
                 ) {
-                    MissingActiveServerBanner(m)
+                    MissingActiveServerBanner(
+                        title = m.strings.get(R.string.servers_missing_active_title),
+                        hint = m.strings.get(R.string.servers_missing_active_hint),
+                    )
                 }
 
                 when {
@@ -655,8 +691,10 @@ internal fun ServersPage(
                                 ) { entry ->
                                     when (entry) {
                                         is ServerListEntry.CountryHeader -> CountrySectionHeaderRow(
-                                            m = m,
                                             bucket = entry.bucket,
+                                            bestLatencyLabel = entry.bucket.bestLatencyMs?.let {
+                                                m.strings.get(R.string.servers_latency_value, it)
+                                            },
                                             collapsed = entry.collapsed,
                                             onToggle = {
                                                 val k = entry.bucket.filterKey
@@ -667,6 +705,7 @@ internal fun ServersPage(
                                             val node = entry.node
                                             ServerRowItem(
                                                 m = m,
+                                                rowStrings = rowStrings,
                                                 node = node,
                                                 selected = node.id == profiles.selectedNodeId,
                                                 connected = node.id == connectedNodeId,
@@ -693,6 +732,7 @@ internal fun ServersPage(
                                 ) { node ->
                                     ServerRowItem(
                                         m = m,
+                                        rowStrings = rowStrings,
                                         node = node,
                                         selected = node.id == profiles.selectedNodeId,
                                         connected = node.id == connectedNodeId,
@@ -746,7 +786,6 @@ private fun ServersHeaderIsland(
     autoOnly: Boolean,
     autoCount: Int,
     selectedNode: ProxyNode?,
-    selectedConnected: Boolean,
     selectedLatency: LatencyResult?,
     canActOnMatches: Boolean,
     onJumpSelected: () -> Unit,
@@ -792,6 +831,7 @@ private fun ServersHeaderIsland(
 
     BoxWithConstraints(headerModifier) {
         val narrow = compact || maxWidth < 680.dp
+        val showSelectedHint = !compact && maxWidth >= 780.dp
         val titleStyle = when {
             compact -> MaterialTheme.typography.displaySmall.copy(fontSize = 22.sp, lineHeight = 26.sp)
             maxWidth < 760.dp -> MaterialTheme.typography.displaySmall.copy(fontSize = 26.sp, lineHeight = 30.sp)
@@ -802,7 +842,7 @@ private fun ServersHeaderIsland(
             Modifier.fillMaxWidth().then(if (!compact) Modifier.fillMaxHeight() else Modifier),
             verticalArrangement = if (compact) Arrangement.spacedBy(9.dp) else Arrangement.SpaceBetween,
         ) {
-            // Row 1: Title + Counts + Active/Selected Server Quick-Jump Pill
+            // Row 1: Title + Counts + Explicit "Show current" Jump Action
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -822,18 +862,20 @@ private fun ServersHeaderIsland(
                     )
                 }
                 if (selectedNode != null) {
-                    SelectedServerJumpPill(
-                        m = m,
+                    val aliveMs = selectedLatency?.takeIf { !it.failed && it.millis > 0 }?.millis
+                    SelectedServerJumpAction(
                         node = selectedNode,
-                        connected = selectedConnected,
-                        latency = selectedLatency,
+                        actionLabel = m.strings.get(R.string.servers_jump_selected_action),
+                        aliveMs = aliveMs,
+                        latencyLabel = aliveMs?.let { m.strings.get(R.string.servers_latency_value, it) },
+                        showServerHint = showSelectedHint,
                         compact = narrow,
                         onClick = onJumpSelected,
                     )
                 }
             }
 
-            // Row 2: Search field + Fastest + Stop (when pinging) + Ping/Restart (exact matching heights!)
+            // Row 2: Search field (14dp rect) + Fastest (14dp tonal) + Stop + Ping (Primary CTA pill)
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -845,6 +887,7 @@ private fun ServersHeaderIsland(
                     modifier = Modifier.weight(1f).testTag("server-search"),
                     placeholder = m.strings.get(R.string.servers_search_placeholder),
                     leading = Icons.Rounded.Search,
+                    shape = RoundedCornerShape(14.dp),
                     singleLineHeight = controlHeight,
                     textStyle = MaterialTheme.typography.bodyMedium,
                     trailing = if (query.isNotEmpty()) {
@@ -860,7 +903,8 @@ private fun ServersHeaderIsland(
                 )
 
                 FastestActionButton(
-                    m = m,
+                    label = m.strings.get(R.string.servers_fastest),
+                    tooltipText = m.strings.get(R.string.servers_fastest_tooltip),
                     height = controlHeight,
                     iconOnly = narrow,
                     enabled = canActOnMatches,
@@ -869,7 +913,7 @@ private fun ServersHeaderIsland(
 
                 if (pinging) {
                     CancelPingButton(
-                        m = m,
+                        label = m.strings.get(R.string.servers_ping_stop),
                         height = controlHeight,
                         onClick = onCancelPing,
                     )
@@ -916,80 +960,96 @@ private fun ServersHeaderIsland(
 }
 
 @Composable
-private fun SelectedServerJumpPill(
-    m: DesktopModel,
+private fun SelectedServerJumpAction(
     node: ProxyNode,
-    connected: Boolean,
-    latency: LatencyResult?,
+    actionLabel: String,
+    aliveMs: Int?,
+    latencyLabel: String?,
+    showServerHint: Boolean,
     compact: Boolean,
     onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val semantic = LocalSemanticColors.current
-    val light = isLightTheme()
-    val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-
-    val container by animateColorAsState(
-        when {
-            connected -> scheme.primaryContainer.copy(alpha = if (light) 0.85f else 0.65f)
-            hovered -> scheme.onSurface.copy(alpha = if (light) 0.10f else 0.12f)
-            else -> scheme.onSurface.copy(alpha = if (light) 0.06f else 0.08f)
-        },
-        colorTween(),
-        label = "selected-jump-bg",
-    )
-    val contentColor = if (connected) scheme.onPrimaryContainer else scheme.onSurface
+    val tooltipText = buildString {
+        append(node.name)
+        if (latencyLabel != null) {
+            append(" · ")
+            append(latencyLabel)
+        }
+    }
 
     YumiTooltipArea(
-        text = m.strings.get(R.string.servers_jump_selected_tooltip),
+        text = tooltipText,
         position = TooltipPosition.LeftCenter,
         gap = 10.dp,
         tooltipTag = "servers-selected-tooltip",
     ) {
         Row(
-            Modifier
-                .testTag("servers-selected-pill")
-                .widthIn(max = if (compact) 210.dp else 320.dp)
-                .pressMorph(interaction)
-                .clip(PillShape)
-                .background(container)
-                .then(
-                    if (connected) Modifier.border(1.dp, scheme.primary.copy(alpha = 0.5f), PillShape)
-                    else Modifier,
-                )
-                .hoverable(interaction)
-                .clickable(interaction, indication = null, role = Role.Button, onClick = onClick)
-                .padding(horizontal = 12.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            StateDot(if (connected) semantic.connected else scheme.primary, size = 7.dp)
-            Text(
-                rememberEmojiText(node.name, 13.sp),
-                Modifier.weight(1f, fill = false),
-                style = MaterialTheme.typography.labelLarge,
-                color = contentColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            val aliveMs = latency?.takeIf { !it.failed && it.millis > 0 }?.millis
-            if (aliveMs != null && !compact) {
-                val pingColor = latencyColor(aliveMs, semantic)
-                Text(
-                    m.strings.get(R.string.servers_latency_value, aliveMs),
-                    style = MonoStyle.copy(fontSize = 11.5.sp),
-                    color = pingColor,
-                    maxLines = 1,
-                )
+            if (showServerHint) {
+                Column(
+                    Modifier.widthIn(max = 210.dp),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    Text(
+                        rememberEmojiText(node.name, 12.5.sp),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = scheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            node.protocol.label,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                        if (aliveMs != null && latencyLabel != null) {
+                            Text(
+                                "·",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                color = scheme.onSurfaceVariant.copy(alpha = 0.55f),
+                                maxLines = 1,
+                            )
+                            Text(
+                                latencyLabel,
+                                style = MonoStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                                color = latencyColor(aliveMs, semantic),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
+
+            SquareToolbarButton(
+                icon = Icons.Rounded.MyLocation,
+                contentDescription = actionLabel,
+                label = actionLabel,
+                size = if (compact) 34.dp else 36.dp,
+                tonal = true,
+                modifier = Modifier.testTag("servers-selected-pill"),
+                onClick = onClick,
+            )
         }
     }
 }
 
 @Composable
 private fun FastestActionButton(
-    m: DesktopModel,
+    label: String,
+    tooltipText: String,
     height: Dp,
     iconOnly: Boolean,
     enabled: Boolean,
@@ -999,8 +1059,8 @@ private fun FastestActionButton(
     val light = isLightTheme()
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val label = m.strings.get(R.string.servers_fastest)
-    val tooltipText = m.strings.get(R.string.servers_fastest_tooltip)
+    val pressed by interaction.collectIsPressedAsState()
+    val corner by animateDpAsState(if (pressed && enabled) 18.dp else 14.dp, Springs.press(), label = "fastest-corner")
 
     val container by animateColorAsState(
         when {
@@ -1025,7 +1085,7 @@ private fun FastestActionButton(
                 .testTag("fastest-server")
                 .semantics { contentDescription = label }
                 .pressMorph(interaction, enabled)
-                .clip(PillShape)
+                .clip(RoundedCornerShape(corner))
                 .background(container)
                 .hoverable(interaction)
                 .clickable(interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
@@ -1043,14 +1103,13 @@ private fun FastestActionButton(
 
 @Composable
 private fun CancelPingButton(
-    m: DesktopModel,
+    label: String,
     height: Dp,
     onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val label = m.strings.get(R.string.servers_ping_stop)
     val bg by animateColorAsState(
         if (hovered) scheme.errorContainer.copy(alpha = 0.85f) else scheme.onSurface.copy(alpha = 0.09f),
         colorTween(),
@@ -1072,7 +1131,7 @@ private fun CancelPingButton(
                 .testTag("ping-cancel")
                 .semantics { contentDescription = label }
                 .pressMorph(interaction)
-                .clip(CircleShape)
+                .clip(RoundedCornerShape(14.dp))
                 .background(bg)
                 .hoverable(interaction)
                 .clickable(interaction, indication = null, role = Role.Button, onClick = onClick),
@@ -1096,7 +1155,7 @@ private fun PingActionButton(
     val scheme = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val corner by animateDpAsState(if (pressed && enabled) 22.dp else 16.dp, Springs.press(), label = "ping-corner")
+    val corner by animateDpAsState(if (pressed && enabled) 16.dp else 22.dp, Springs.press(), label = "ping-corner")
     val container by animateColorAsState(
         if (enabled) scheme.primary else scheme.onSurface.copy(alpha = 0.10f),
         colorTween(),
@@ -1128,72 +1187,70 @@ private fun PingActionButton(
 
 @Composable
 private fun ServerListStatusBar(
-    m: DesktopModel,
-    totalCount: Int,
-    shownCount: Int,
-    filteringNodes: Boolean,
-    reachableCount: Int,
-    pinging: Boolean,
-    pingProgress: Pair<Int, Int>?,
+    serverColumnLabel: String,
+    latencyColumnLabel: String,
+    filteredLabel: String?,
+    reachableLabel: String?,
+    pingStatusText: String?,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val semantic = LocalSemanticColors.current
     Row(
         Modifier
             .fillMaxWidth()
             .padding(start = 22.dp, end = 35.dp, top = 12.dp, bottom = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Kicker(m.strings.get(R.string.servers_column_server))
-        if (filteringNodes && totalCount > 0) {
+        Kicker(serverColumnLabel)
+        if (reachableLabel != null) {
             Text(
-                m.strings.get(R.string.servers_filtered_count, shownCount, totalCount),
+                "·",
+                style = MonoStyle.copy(fontSize = 11.sp),
+                color = scheme.onSurfaceVariant.copy(alpha = 0.55f),
+                maxLines = 1,
+            )
+            Text(
+                reachableLabel,
+                Modifier.testTag("servers-reachable-count"),
+                style = MonoStyle.copy(fontSize = 11.sp),
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+        }
+        if (filteredLabel != null) {
+            Text(
+                "·",
+                style = MonoStyle.copy(fontSize = 11.sp),
+                color = scheme.onSurfaceVariant.copy(alpha = 0.55f),
+                maxLines = 1,
+            )
+            Text(
+                filteredLabel,
                 style = MonoStyle.copy(fontSize = 11.sp),
                 color = scheme.primary,
                 maxLines = 1,
             )
         }
-        if (reachableCount > 0) {
-            Row(
-                Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(semantic.latencyFast.copy(alpha = if (isLightTheme()) 0.13f else 0.15f))
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                StateDot(semantic.latencyFast, 5.dp)
-                Text(
-                    m.strings.get(R.string.servers_reachable_count, reachableCount),
-                    style = MonoStyle.copy(fontSize = 10.5.sp),
-                    color = semantic.latencyFast,
-                    maxLines = 1,
-                )
-            }
-        }
         Spacer(Modifier.weight(1f))
-        if (pinging) {
-            val progressText = if (pingProgress != null && pingProgress.second > 0) {
-                m.strings.get(R.string.servers_ping_progress, pingProgress.first, pingProgress.second)
-            } else {
-                m.strings.get(R.string.servers_ping_measuring)
-            }
+        if (pingStatusText != null) {
             Text(
-                progressText,
+                pingStatusText,
                 Modifier.testTag("servers-ping-status"),
                 style = MonoStyle.copy(fontSize = 11.5.sp),
                 color = scheme.primary,
                 maxLines = 1,
             )
         } else {
-            Kicker(m.strings.get(R.string.servers_column_latency))
+            Kicker(latencyColumnLabel)
         }
     }
 }
 
 @Composable
-private fun MissingActiveServerBanner(m: DesktopModel) {
+private fun MissingActiveServerBanner(
+    title: String,
+    hint: String,
+) {
     val scheme = MaterialTheme.colorScheme
     val light = isLightTheme()
     Row(
@@ -1218,14 +1275,14 @@ private fun MissingActiveServerBanner(m: DesktopModel) {
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
-                m.strings.get(R.string.servers_missing_active_title),
+                title,
                 style = MaterialTheme.typography.titleSmall,
                 color = scheme.onTertiaryContainer,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                m.strings.get(R.string.servers_missing_active_hint),
+                hint,
                 style = MaterialTheme.typography.bodySmall,
                 color = scheme.onTertiaryContainer.copy(alpha = 0.85f),
                 maxLines = 2,
@@ -1279,8 +1336,8 @@ private fun ServersEmptyPanel(
 
 @Composable
 private fun CountrySectionHeaderRow(
-    m: DesktopModel,
     bucket: CountryBucket,
+    bestLatencyLabel: String?,
     collapsed: Boolean,
     onToggle: () -> Unit,
 ) {
@@ -1320,9 +1377,9 @@ private fun CountrySectionHeaderRow(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        if (bucket.bestLatencyMs != null) {
+        if (bucket.bestLatencyMs != null && bestLatencyLabel != null) {
             Text(
-                m.strings.get(R.string.servers_latency_value, bucket.bestLatencyMs),
+                bestLatencyLabel,
                 style = MonoStyle.copy(fontSize = 11.5.sp),
                 color = latencyColor(bucket.bestLatencyMs, semantic),
                 maxLines = 1,
@@ -1330,11 +1387,7 @@ private fun CountrySectionHeaderRow(
         }
         Text(
             bucket.count.toString(),
-            Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .background(scheme.onSurface.copy(alpha = 0.08f))
-                .padding(horizontal = 7.dp, vertical = 2.dp),
-            style = MonoStyle.copy(fontSize = 11.sp),
+            style = MonoStyle.copy(fontSize = 11.5.sp),
             color = scheme.onSurfaceVariant,
             maxLines = 1,
         )
@@ -1346,6 +1399,7 @@ private fun CountrySectionHeaderRow(
 @Composable
 private fun ServerRowItem(
     m: DesktopModel,
+    rowStrings: ServerRowStrings,
     node: ProxyNode,
     selected: Boolean,
     connected: Boolean,
@@ -1367,8 +1421,9 @@ private fun ServerRowItem(
     val isSwitchingToThis = switching && selected && !connected
 
     val parsed = remember(node) { ServerListHelpers.parseBadges(node) }
-    val secondaryLine = remember(parsed.techTags, source) {
+    val restMeta = remember(parsed.autoBadge, parsed.techTags, source) {
         buildList {
+            if (parsed.autoBadge != null) add(parsed.autoBadge)
             addAll(parsed.techTags)
             if (!source.isNullOrBlank()) add(source)
         }.joinToString(" · ")
@@ -1437,19 +1492,19 @@ private fun ServerRowItem(
                 isSwitchingToThis -> LoadingIndicator(Modifier.size(14.dp), color = scheme.primary)
                 selected -> Icon(
                     Icons.Rounded.Check,
-                    m.strings.get(if (connected) R.string.servers_badge_connected else R.string.servers_badge_selected),
+                    if (connected) rowStrings.connected else rowStrings.selected,
                     Modifier.size(14.dp),
                     tint = if (connected) semantic.onConnected else scheme.onPrimary,
                 )
             }
         }
 
-        // Center: Name + Connected/Switching badge on Line 1, Structured Micro-Badges + Meta on Line 2
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        // Center: Name + exception-only indicator on Line 1, calm flat meta-line on Line 2
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
                 Text(
                     rememberEmojiText(node.name, if (compact) 14.sp else 15.sp),
@@ -1464,50 +1519,36 @@ private fun ServerRowItem(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (isSwitchingToThis) {
-                    Row(
-                        Modifier
-                            .testTag("server-switching-badge-${node.id}")
-                            .clip(PillShape)
-                            .background(scheme.primaryContainer.copy(alpha = if (light) 0.85f else 0.65f))
-                            .padding(horizontal = 7.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        StateDot(scheme.primary, 5.dp)
-                        Text(
-                            m.strings.get(R.string.servers_badge_switching),
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                            color = scheme.onPrimaryContainer,
-                            maxLines = 1,
-                        )
-                    }
+                    Text(
+                        rowStrings.switching,
+                        Modifier.testTag("server-switching-badge-${node.id}"),
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                        color = scheme.primary,
+                        maxLines = 1,
+                    )
+                } else if (connected && !selected) {
+                    // Only surface live-tunnel text on mismatch when another node is selected
+                    // (normal selected+connected state relies on row highlight + check indicator).
+                    Text(
+                        rowStrings.connected,
+                        Modifier.testTag("server-connected-badge-${node.id}"),
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                        color = semantic.connected,
+                        maxLines = 1,
+                    )
                 }
-                if (connected) {
-                    Row(
+                if (parsed.insecureTls) {
+                    Text(
+                        rowStrings.noVerify,
                         Modifier
-                            .testTag("server-connected-badge-${node.id}")
-                            .clip(PillShape)
-                            .background(
-                                semantic.connected.copy(
-                                    alpha = if (selected) {
-                                        if (light) 0.16f else 0.22f
-                                    } else {
-                                        if (light) 0.11f else 0.15f
-                                    },
-                                ),
-                            )
-                            .padding(horizontal = 7.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        StateDot(semantic.connected, 5.dp)
-                        Text(
-                            m.strings.get(R.string.servers_badge_connected),
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                            color = semantic.connected,
-                            maxLines = 1,
-                        )
-                    }
+                            .testTag("server-insecure-badge-${node.id}")
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(scheme.errorContainer.copy(alpha = if (light) 0.85f else 0.65f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = scheme.onErrorContainer,
+                        maxLines = 1,
+                    )
                 }
             }
 
@@ -1516,51 +1557,27 @@ private fun ServerRowItem(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                ServerProtocolBadge(node.protocol)
-
-                if (parsed.autoBadge != null) {
-                    Row(
-                        Modifier
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(scheme.tertiaryContainer.copy(alpha = if (light) 0.80f else 0.58f))
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Icon(
-                            Icons.Rounded.AutoAwesome,
-                            null,
-                            Modifier.size(11.dp),
-                            tint = scheme.onTertiaryContainer,
-                        )
-                        Text(
-                            parsed.autoBadge,
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                            color = scheme.onTertiaryContainer,
-                            maxLines = 1,
-                        )
-                    }
-                }
-
-                if (parsed.insecureTls) {
+                Text(
+                    node.protocol.label,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = scheme.onSurface.copy(alpha = 0.86f),
+                    maxLines = 1,
+                )
+                if (restMeta.isNotEmpty()) {
                     Text(
-                        m.strings.get(R.string.servers_no_verify_badge),
-                        Modifier
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(scheme.errorContainer.copy(alpha = if (light) 0.85f else 0.62f))
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                        color = scheme.onErrorContainer,
+                        "·",
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                        color = scheme.onSurfaceVariant.copy(alpha = 0.55f),
                         maxLines = 1,
                     )
-                }
-
-                if (secondaryLine.isNotEmpty()) {
                     Text(
-                        rememberEmojiText(secondaryLine, 11.sp),
+                        rememberEmojiText(restMeta, 11.sp),
                         Modifier.weight(1f),
                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
-                        color = scheme.onSurfaceVariant.copy(alpha = 0.86f),
+                        color = scheme.onSurfaceVariant.copy(alpha = 0.85f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1568,21 +1585,25 @@ private fun ServerRowItem(
             }
         }
 
-        // Right: Color-tiered Latency Pill + Inline Single-Node Ping + Optional Manual Delete
+        // Right: Clean tabular-nums Latency + Inline Single-Node Ping + Optional Manual Delete
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            val aliveLatencyLabel = latency?.takeIf { !it.failed }?.let {
+                m.strings.get(R.string.servers_latency_value, it.millis)
+            }
             LatencyTierPill(
-                m = m,
                 result = latency,
+                aliveLabel = aliveLatencyLabel,
+                failedLabel = rowStrings.latencyFailed,
                 measuring = isPingingNode,
                 modifier = Modifier.testTag("server-latency-${node.id}"),
             )
 
-            RowActionCircleButton(
+            RowActionIconButton(
                 icon = Icons.Rounded.Bolt,
-                label = m.strings.get(R.string.servers_measure_latency),
+                label = rowStrings.measureLatency,
                 busy = isPingingNode,
                 rowHovered = hovered,
                 destructive = false,
@@ -1591,9 +1612,9 @@ private fun ServerRowItem(
             )
 
             if (onDeleteNode != null) {
-                RowActionCircleButton(
+                RowActionIconButton(
                     icon = Icons.Rounded.DeleteOutline,
-                    label = m.strings.get(R.string.servers_delete),
+                    label = rowStrings.delete,
                     busy = false,
                     rowHovered = hovered,
                     destructive = true,
@@ -1606,36 +1627,10 @@ private fun ServerRowItem(
 }
 
 @Composable
-private fun ServerProtocolBadge(protocol: Protocol) {
-    val scheme = MaterialTheme.colorScheme
-    val light = isLightTheme()
-    val accent = protocol == Protocol.VLESS || protocol == Protocol.HYSTERIA2 || protocol == Protocol.TUIC
-    val bg = if (accent) {
-        scheme.primary.copy(alpha = if (light) 0.13f else 0.19f)
-    } else {
-        scheme.onSurface.copy(alpha = if (light) 0.08f else 0.12f)
-    }
-    val fg = if (accent) {
-        if (light) scheme.primary else scheme.onPrimaryContainer
-    } else {
-        scheme.onSurfaceVariant
-    }
-    Text(
-        protocol.label,
-        Modifier
-            .clip(RoundedCornerShape(7.dp))
-            .background(bg)
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-        color = fg,
-        maxLines = 1,
-    )
-}
-
-@Composable
 private fun LatencyTierPill(
-    m: DesktopModel,
     result: LatencyResult?,
+    aliveLabel: String?,
+    failedLabel: String,
     measuring: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -1643,75 +1638,40 @@ private fun LatencyTierPill(
     val semantic = LocalSemanticColors.current
     val light = isLightTheme()
 
-    val (text, fg, bg, dotColor) = when {
-        measuring -> LatencyPillStyle("", scheme.primary, scheme.primaryContainer.copy(alpha = if (light) 0.65f else 0.45f), null)
-        result == null -> LatencyPillStyle(
-            "—",
-            semantic.latencyDead,
-            scheme.onSurface.copy(alpha = if (light) 0.05f else 0.06f),
-            null,
-        )
-        result.failed -> LatencyPillStyle(
-            m.strings.get(R.string.servers_latency_failed),
-            semantic.latencySlow,
-            semantic.latencySlow.copy(alpha = if (light) 0.13f else 0.15f),
-            null,
-        )
-        result.millis < 150 -> LatencyPillStyle(
-            m.strings.get(R.string.servers_latency_value, result.millis),
-            semantic.latencyFast,
-            semantic.latencyFast.copy(alpha = if (light) 0.14f else 0.16f),
-            semantic.latencyFast,
-        )
-        result.millis < 400 -> LatencyPillStyle(
-            m.strings.get(R.string.servers_latency_value, result.millis),
-            semantic.latencyMedium,
-            semantic.latencyMedium.copy(alpha = if (light) 0.15f else 0.17f),
-            semantic.latencyMedium,
-        )
-        else -> LatencyPillStyle(
-            m.strings.get(R.string.servers_latency_value, result.millis),
-            semantic.latencySlow,
-            semantic.latencySlow.copy(alpha = if (light) 0.14f else 0.16f),
-            semantic.latencySlow,
-        )
-    }
-
-    Row(
-        modifier
-            .widthIn(min = 66.dp)
-            .height(28.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(bg)
-            .padding(horizontal = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+    Box(
+        modifier.widthIn(min = 56.dp),
+        contentAlignment = Alignment.CenterEnd,
     ) {
-        if (measuring) {
-            LoadingIndicator(Modifier.size(14.dp), color = fg)
-        } else {
-            if (dotColor != null) {
-                Box(Modifier.size(5.dp).clip(CircleShape).background(dotColor))
-            }
-            Text(
-                text,
+        when {
+            measuring -> LoadingIndicator(Modifier.size(14.dp), color = scheme.primary)
+            result == null -> Text(
+                "—",
                 style = MonoStyle.copy(fontSize = 12.sp),
-                color = fg,
+                color = semantic.latencyDead,
+                maxLines = 1,
+            )
+            result.failed -> Text(
+                failedLabel,
+                Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(scheme.errorContainer.copy(alpha = if (light) 0.82f else 0.56f))
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                style = MonoStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                color = scheme.onErrorContainer,
+                maxLines = 1,
+            )
+            else -> Text(
+                aliveLabel.orEmpty(),
+                style = MonoStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+                color = latencyColor(result.millis, semantic),
                 maxLines = 1,
             )
         }
     }
 }
 
-private data class LatencyPillStyle(
-    val text: String,
-    val fg: Color,
-    val bg: Color,
-    val dot: Color?,
-)
-
 @Composable
-private fun RowActionCircleButton(
+private fun RowActionIconButton(
     icon: ImageVector,
     label: String,
     busy: Boolean,
@@ -1729,8 +1689,8 @@ private fun RowActionCircleButton(
         when {
             buttonHovered && destructive -> scheme.errorContainer.copy(alpha = if (light) 0.90f else 0.72f)
             buttonHovered -> scheme.primaryContainer.copy(alpha = if (light) 0.90f else 0.72f)
-            rowHovered -> scheme.onSurface.copy(alpha = if (light) 0.08f else 0.10f)
-            else -> scheme.onSurface.copy(alpha = if (light) 0.04f else 0.05f)
+            rowHovered -> scheme.onSurface.copy(alpha = if (light) 0.065f else 0.085f)
+            else -> Color.Transparent
         },
         colorTween(),
         label = "node-action-bg",
@@ -1741,7 +1701,7 @@ private fun RowActionCircleButton(
             buttonHovered && destructive -> scheme.onErrorContainer
             buttonHovered -> scheme.onPrimaryContainer
             rowHovered -> scheme.onSurface
-            else -> scheme.onSurfaceVariant.copy(alpha = 0.72f)
+            else -> scheme.onSurfaceVariant.copy(alpha = 0.65f)
         },
         colorTween(),
         label = "node-action-fg",
@@ -1756,7 +1716,7 @@ private fun RowActionCircleButton(
                 .size(28.dp)
                 .semantics { contentDescription = label }
                 .pressMorph(interaction, !busy)
-                .clip(CircleShape)
+                .clip(RoundedCornerShape(8.dp))
                 .background(bg)
                 .hoverable(interaction)
                 .clickable(interaction, indication = null, enabled = !busy, role = Role.Button, onClick = onClick),

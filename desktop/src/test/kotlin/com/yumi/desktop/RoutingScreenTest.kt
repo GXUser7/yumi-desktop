@@ -101,6 +101,8 @@ class RoutingScreenTest {
                 onNodeWithTag("routing-russia-switch").assertIsDisplayed().assertIsOn()
                 onNodeWithTag("routing-apps-switch").assertIsDisplayed().assertIsOn()
                 onNodeWithTag("routing-sites-switch").assertIsDisplayed().assertIsOn()
+                // Calm M3E: running app state renders inline in flat muted subtitle (no dot, no pill)
+                onNodeWithTag("routing-app-telegram.exe").assert(hasAnyDescendant(hasText("Telegram.exe · running")))
 
                 // Switch routing mode — OnlySelected starts with its own clean list while ExceptSelected keeps its saved rules.
                 onNodeWithTag("routing-mode-only").performClick()
@@ -123,8 +125,10 @@ class RoutingScreenTest {
                 waitUntil { "habr.com" in model.desktop.value.domains && "198.51.100.7" in model.desktop.value.networks }
                 onNodeWithTag("routing-site-error").assertDoesNotExist()
 
-                // Filter to IP/CIDR only
+                // Filter to IP/CIDR only (M3 Filter Chips)
+                onNodeWithTag("routing-sites-filter-all").assertIsSelected()
                 onNodeWithTag("routing-sites-filter-networks").performClick()
+                onNodeWithTag("routing-sites-filter-networks").assertIsSelected()
                 onNodeWithTag("routing-site-habr.com").assertDoesNotExist()
                 onNodeWithTag("routing-site-198.51.100.7").performScrollTo().assertIsDisplayed()
 
@@ -360,8 +364,9 @@ class RoutingScreenTest {
                 waitUntil { "domain:youtube.com" in model.settings.value.customRules.proxy }
                 onNodeWithTag("custom-rule-domain:youtube.com").assertIsDisplayed()
 
-                // Switch to Direct action and add geosite:category-ru.
+                // Switch to Direct action (SegmentedTrack) and add geosite:category-ru.
                 onNodeWithTag("custom-rule-action-direct").performClick()
+                onNodeWithTag("custom-rule-action-direct").assertIsSelected()
                 textField("custom-rule-input").performTextReplacement("geosite:category-ru")
                 onNodeWithTag("custom-rule-add").performClick()
                 waitUntil { "geosite:category-ru" in model.settings.value.customRules.direct }
@@ -369,6 +374,7 @@ class RoutingScreenTest {
 
                 // Switch to Block action, add CIDR, inline edit it, then remove it.
                 onNodeWithTag("custom-rule-action-block").performClick()
+                onNodeWithTag("custom-rule-action-block").assertIsSelected()
                 textField("custom-rule-input").performTextReplacement("198.51.100.0/24")
                 onNodeWithTag("custom-rule-add").performClick()
                 waitUntil { "198.51.100.0/24" in model.settings.value.customRules.block }

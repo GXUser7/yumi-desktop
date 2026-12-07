@@ -19,7 +19,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -44,9 +43,9 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -427,7 +426,7 @@ private fun RoutingHeaderIsland(
                 }
             }
             if (narrowHeader) {
-                ActiveSummaryPill(summaryText, hasActiveRules = hasActiveRules)
+                ActiveSummaryReadout(summaryText, hasActiveRules = hasActiveRules)
             }
             ModeSegmentedControl(
                 m = m,
@@ -445,34 +444,26 @@ private fun RoutingHeaderIsland(
 
 @Composable
 private fun SummaryAndPriorityRow(m: DesktopModel, summaryText: String, hasActiveRules: Boolean) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        ActiveSummaryPill(summaryText, hasActiveRules)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        ActiveSummaryReadout(summaryText, hasActiveRules)
         PriorityTooltipButton(m)
     }
 }
 
 @Composable
-private fun ActiveSummaryPill(text: String, hasActiveRules: Boolean) {
+private fun ActiveSummaryReadout(text: String, hasActiveRules: Boolean) {
     val scheme = MaterialTheme.colorScheme
-    val light = isLightTheme()
-    val container = if (hasActiveRules) {
-        scheme.primaryContainer.copy(alpha = if (light) 0.78f else 0.62f)
-    } else {
-        scheme.onSurface.copy(alpha = if (light) 0.06f else 0.08f)
-    }
-    val contentColor = if (hasActiveRules) scheme.onPrimaryContainer else scheme.onSurfaceVariant
-    Row(
-        Modifier
-            .testTag("routing-summary-pill")
-            .clip(PillShape)
-            .background(container)
-            .padding(horizontal = 13.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        StateDot(if (hasActiveRules) scheme.primary else scheme.outline, size = 8.dp)
-        Text(text, style = MaterialTheme.typography.labelLarge, color = contentColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
+    Text(
+        text = text,
+        modifier = Modifier.testTag("routing-summary-pill"),
+        style = MonoStyle.copy(
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        ),
+        color = if (hasActiveRules) scheme.onSurfaceVariant else scheme.onSurfaceVariant.copy(alpha = 0.78f),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable
@@ -486,16 +477,12 @@ private fun PriorityTooltipButton(m: DesktopModel) {
         multiline = true,
         tooltipTag = "routing-priority-tooltip",
     ) {
-        Box(
-            Modifier
-                .size(34.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f))
-                .semantics { contentDescription = label },
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(Icons.AutoMirrored.Outlined.HelpOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+        SquareToolbarButton(
+            icon = Icons.AutoMirrored.Outlined.HelpOutline,
+            contentDescription = label,
+            onClick = {},
+            size = 34.dp,
+        )
     }
 }
 
@@ -927,11 +914,11 @@ private fun PresetIconBadge(icon: ImageVector, active: Boolean) {
 
 @Composable
 private fun GeoStatusBadge(m: DesktopModel, status: ServiceStatus) {
-    val semantic = LocalSemanticColors.current
     val scheme = MaterialTheme.colorScheme
     val geoFailed = !status.geoError.isNullOrBlank() && !status.geoUpdating
+    val unavailable = status.state == "unavailable"
     val label = when {
-        status.state == "unavailable" -> m.strings.get(R.string.routing_geo_unavailable)
+        unavailable -> m.strings.get(R.string.routing_geo_unavailable)
         status.geoUpdating -> m.strings.get(R.string.routing_geo_updating)
         status.geoReady -> m.strings.get(
             R.string.routing_geo_ready,
@@ -940,25 +927,49 @@ private fun GeoStatusBadge(m: DesktopModel, status: ServiceStatus) {
         )
         else -> m.strings.get(R.string.routing_geo_missing)
     }
+
+    // Healthy, ready GeoDB is the silent norm: render as calm flat muted typography (zero dot, zero box).
+    if (!unavailable && !status.geoUpdating && !geoFailed && status.geoReady) {
+        Text(
+            "· $label",
+            Modifier.testTag("routing-geo-status"),
+            style = MonoStyle.copy(fontSize = 11.5.sp),
+            color = scheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        return
+    }
+
+    val container = when {
+        geoFailed -> scheme.errorContainer.copy(alpha = 0.78f)
+        status.geoUpdating -> scheme.primaryContainer.copy(alpha = 0.72f)
+        else -> scheme.secondaryContainer.copy(alpha = 0.72f)
+    }
+    val contentColor = when {
+        geoFailed -> scheme.onErrorContainer
+        status.geoUpdating -> scheme.onPrimaryContainer
+        else -> scheme.onSecondaryContainer
+    }
     Row(
         Modifier
             .testTag("routing-geo-status")
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (geoFailed) scheme.errorContainer.copy(alpha = 0.65f) else scheme.onSurface.copy(alpha = 0.07f))
+            .clip(RoundedCornerShape(8.dp))
+            .background(container)
             .padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         when {
-            status.geoUpdating -> LoadingIndicator(Modifier.size(13.dp), color = scheme.primary)
-            geoFailed -> StateDot(scheme.error, 6.dp)
-            status.geoReady -> StateDot(semantic.connected, 6.dp)
-            else -> StateDot(scheme.outline, 6.dp)
+            status.geoUpdating -> LoadingIndicator(Modifier.size(12.dp), color = scheme.primary)
+            geoFailed -> Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(13.dp), tint = contentColor)
+            unavailable -> Icon(Icons.Rounded.CloudOff, null, Modifier.size(13.dp), tint = contentColor)
+            else -> Icon(Icons.Rounded.Download, null, Modifier.size(13.dp), tint = contentColor)
         }
         Text(
             label,
             style = MaterialTheme.typography.labelSmall,
-            color = if (geoFailed) scheme.onErrorContainer else scheme.onSurfaceVariant,
+            color = contentColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -1044,6 +1055,7 @@ private fun AppsRulePanel(
                 modifier = Modifier.fillMaxWidth().testTag("routing-apps-search"),
                 placeholder = m.strings.get(R.string.routing_apps_search_placeholder),
                 leading = Icons.Rounded.Search,
+                shape = RoundedCornerShape(12.dp),
                 singleLineHeight = 40.dp,
                 textStyle = MaterialTheme.typography.bodyMedium,
                 trailing = if (query.isNotEmpty()) {
@@ -1178,31 +1190,18 @@ private fun AppRuleRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            val processSubtitle = if (app?.running == true) {
+                "$process · ${m.strings.get(R.string.routing_apps_running_badge)}"
+            } else {
+                process
+            }
             Text(
-                process,
+                processSubtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = scheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-        }
-        if (app?.running == true) {
-            Row(
-                Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(scheme.primaryContainer.copy(alpha = if (isLightTheme()) 0.7f else 0.5f))
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                StateDot(LocalSemanticColors.current.latencyFast, 6.dp)
-                Text(
-                    m.strings.get(R.string.routing_apps_running_badge),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = scheme.onPrimaryContainer,
-                    maxLines = 1,
-                )
-            }
         }
         PanelIconButton(
             icon = Icons.Rounded.Close,
@@ -1413,6 +1412,7 @@ private fun SitesAndRulesPanel(
                             placeholder = m.strings.get(R.string.routing_sites_input_placeholder),
                             leading = Icons.Rounded.Language,
                             isError = inputError != null,
+                            shape = RoundedCornerShape(12.dp),
                             singleLineHeight = 40.dp,
                             textStyle = MaterialTheme.typography.bodyMedium,
                             trailing = if (input.isNotEmpty()) {
@@ -1433,7 +1433,7 @@ private fun SitesAndRulesPanel(
                             .size(40.dp)
                             .testTag("routing-site-add")
                             .pressMorph(addInteraction, canAdd)
-                            .clip(CircleShape)
+                            .clip(RoundedCornerShape(12.dp))
                             .background(
                                 if (canAdd) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
@@ -1461,31 +1461,34 @@ private fun SitesAndRulesPanel(
                 }
             }
 
-            // Compact type filter pills + search toggle for larger lists
+            // M3 Filter Chips (8dp rounded rect) + search toggle for larger lists
             if (allRules.isNotEmpty()) {
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    SmallFilterChip(
+                    M3FilterChip(
                         label = "${m.strings.get(R.string.routing_sites_filter_all)} · ${allRules.size}",
                         selected = filter == SiteFilter.All,
+                        onClick = { filter = SiteFilter.All },
                         modifier = Modifier.testTag("routing-sites-filter-all"),
-                    ) { filter = SiteFilter.All }
+                    )
                     if (current.domains.isNotEmpty()) {
-                        SmallFilterChip(
+                        M3FilterChip(
                             label = "${m.strings.get(R.string.routing_sites_filter_domains)} · ${current.domains.size}",
                             selected = filter == SiteFilter.Domains,
+                            onClick = { filter = SiteFilter.Domains },
                             modifier = Modifier.testTag("routing-sites-filter-domains"),
-                        ) { filter = SiteFilter.Domains }
+                        )
                     }
                     if (current.networks.isNotEmpty()) {
-                        SmallFilterChip(
+                        M3FilterChip(
                             label = "${m.strings.get(R.string.routing_sites_filter_networks)} · ${current.networks.size}",
                             selected = filter == SiteFilter.Networks,
+                            onClick = { filter = SiteFilter.Networks },
                             modifier = Modifier.testTag("routing-sites-filter-networks"),
-                        ) { filter = SiteFilter.Networks }
+                        )
                     }
                     Spacer(Modifier.weight(1f))
                     if (allRules.size >= 4 || searchOpen) {
@@ -1508,6 +1511,7 @@ private fun SitesAndRulesPanel(
                         modifier = Modifier.fillMaxWidth().testTag("routing-sites-search"),
                         placeholder = m.strings.get(R.string.routing_sites_search_placeholder),
                         leading = Icons.Rounded.Search,
+                        shape = RoundedCornerShape(10.dp),
                         singleLineHeight = 36.dp,
                         textStyle = MaterialTheme.typography.bodySmall,
                     )
@@ -1669,23 +1673,13 @@ private fun SitesTabPill(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
     ) {
-        Text(label, style = MaterialTheme.typography.labelLarge, color = content, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (count > 0) {
-            Text(
-                count.toString(),
-                Modifier
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(
-                        when {
-                            selected -> scheme.primary.copy(alpha = if (countMuted) 0.12f else 0.22f)
-                            else -> scheme.onSurface.copy(alpha = 0.08f)
-                        },
-                    )
-                    .padding(horizontal = 6.dp, vertical = 1.dp),
-                style = MonoStyle.copy(fontSize = 11.sp),
-                color = if (selected && !countMuted) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
-            )
-        }
+        Text(
+            if (count > 0) "$label · $count" else label,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (selected && countMuted) scheme.onSurfaceVariant else content,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1749,22 +1743,32 @@ private fun CustomRulesContent(
             overflow = TextOverflow.Ellipsis,
         )
 
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        SegmentedTrack(Modifier.fillMaxWidth()) {
             CustomRules.Action.entries.forEach { action ->
-                CustomRuleActionChip(
-                    m = m,
-                    action = action,
-                    count = settings.customRules.of(action).size,
+                val count = settings.customRules.of(action).size
+                val label = when (action) {
+                    CustomRules.Action.Proxy -> s.get(R.string.custom_rules_action_proxy)
+                    CustomRules.Action.Direct -> s.get(R.string.custom_rules_action_direct)
+                    CustomRules.Action.Block -> s.get(R.string.custom_rules_action_block)
+                }
+                val tag = when (action) {
+                    CustomRules.Action.Proxy -> "custom-rule-action-proxy"
+                    CustomRules.Action.Direct -> "custom-rule-action-direct"
+                    CustomRules.Action.Block -> "custom-rule-action-block"
+                }
+                val (selectedBg, selectedFg) = customActionColors(action)
+                SegmentedTrackItem(
+                    label = if (count > 0) "$label · $count" else label,
                     selected = selectedAction == action,
-                    modifier = Modifier.weight(1f),
                     onClick = {
                         selectedAction = action
                         rejected = false
                     },
+                    modifier = Modifier.testTag(tag),
+                    horizontalPadding = 8.dp,
+                    verticalPadding = 7.dp,
+                    selectedContainerColor = selectedBg,
+                    selectedContentColor = selectedFg,
                 )
             }
         }
@@ -1792,6 +1796,7 @@ private fun CustomRulesContent(
                         placeholder = s.get(R.string.custom_rules_input_hint),
                         leading = Icons.AutoMirrored.Rounded.Rule,
                         isError = rejected,
+                        shape = RoundedCornerShape(12.dp),
                         singleLineHeight = 40.dp,
                         textStyle = MaterialTheme.typography.bodyMedium,
                         trailing = if (draft.isNotEmpty()) {
@@ -1812,7 +1817,7 @@ private fun CustomRulesContent(
                         .size(40.dp)
                         .testTag("custom-rule-add")
                         .pressMorph(addInteraction, canAdd)
-                        .clip(CircleShape)
+                        .clip(RoundedCornerShape(12.dp))
                         .background(
                             if (canAdd) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
@@ -1926,68 +1931,6 @@ private fun customActionColors(action: CustomRules.Action): Pair<Color, Color> {
         CustomRules.Action.Proxy -> scheme.primaryContainer.copy(alpha = if (light) 0.85f else 0.72f) to scheme.onPrimaryContainer
         CustomRules.Action.Direct -> semantic.connected.copy(alpha = if (light) 0.16f else 0.22f) to (if (light) scheme.onSurface else semantic.connected)
         CustomRules.Action.Block -> scheme.errorContainer.copy(alpha = if (light) 0.85f else 0.72f) to scheme.onErrorContainer
-    }
-}
-
-@Composable
-private fun CustomRuleActionChip(
-    m: DesktopModel,
-    action: CustomRules.Action,
-    count: Int,
-    selected: Boolean,
-    modifier: Modifier,
-    onClick: () -> Unit,
-) {
-    val s = m.strings
-    val scheme = MaterialTheme.colorScheme
-    val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-    val (activeBg, activeFg) = customActionColors(action)
-    val bg by animateColorAsState(
-        when {
-            selected -> activeBg
-            hovered -> scheme.onSurface.copy(alpha = 0.09f)
-            else -> scheme.onSurface.copy(alpha = 0.055f)
-        },
-        colorTween(),
-        label = "custom-action-bg",
-    )
-    val fg by animateColorAsState(
-        if (selected) activeFg else scheme.onSurfaceVariant,
-        colorTween(),
-        label = "custom-action-fg",
-    )
-    val label = when (action) {
-        CustomRules.Action.Proxy -> s.get(R.string.custom_rules_action_proxy)
-        CustomRules.Action.Direct -> s.get(R.string.custom_rules_action_direct)
-        CustomRules.Action.Block -> s.get(R.string.custom_rules_action_block)
-    }
-    val tag = when (action) {
-        CustomRules.Action.Proxy -> "custom-rule-action-proxy"
-        CustomRules.Action.Direct -> "custom-rule-action-direct"
-        CustomRules.Action.Block -> "custom-rule-action-block"
-    }
-    Row(
-        modifier
-            .testTag(tag)
-            .semantics { this.selected = selected }
-            .pressMorph(interaction)
-            .clip(PillShape)
-            .background(bg)
-            .hoverable(interaction)
-            .clickable(interaction, indication = null, role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
-    ) {
-        Icon(customActionIcon(action), null, Modifier.size(15.dp), tint = fg)
-        Text(
-            if (count > 0) "$label · $count" else label,
-            style = MaterialTheme.typography.labelMedium,
-            color = fg,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 
@@ -2393,23 +2336,10 @@ private fun RuleSectionHeader(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Kicker(
-                    directionBadge,
-                    color = if (enabled && count > 0) scheme.primary else scheme.onSurfaceVariant,
-                )
-                if (count > 0) {
-                    Text(
-                        count.toString(),
-                        Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (enabled) scheme.primaryContainer else scheme.onSurface.copy(alpha = 0.08f))
-                            .padding(horizontal = 7.dp, vertical = 1.dp),
-                        style = MonoStyle.copy(fontSize = 11.sp),
-                        color = if (enabled) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
-                    )
-                }
-            }
+            Kicker(
+                if (count > 0) "$directionBadge · $count" else directionBadge,
+                color = if (enabled && count > 0) scheme.primary else scheme.onSurfaceVariant,
+            )
             Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2432,23 +2362,15 @@ private fun CompactTonalAction(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    val interaction = remember { MutableInteractionSource() }
-    val scheme = MaterialTheme.colorScheme
-    FilledTonalButton(
+    SquareToolbarButton(
+        icon = icon,
+        contentDescription = text,
         onClick = onClick,
-        modifier = modifier.height(38.dp).pressMorph(interaction),
-        shape = PillShape,
-        colors = ButtonDefaults.filledTonalButtonColors(
-            containerColor = scheme.primaryContainer,
-            contentColor = scheme.onPrimaryContainer,
-        ),
-        interactionSource = interaction,
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-    ) {
-        Icon(icon, null, Modifier.size(17.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(text, style = MaterialTheme.typography.labelLarge, maxLines = 1)
-    }
+        modifier = modifier,
+        label = text,
+        size = 36.dp,
+        tonal = true,
+    )
 }
 
 @Composable
@@ -2485,38 +2407,6 @@ private fun QuickAddRow(text: String, modifier: Modifier = Modifier, onClick: ()
     ) {
         Icon(Icons.Rounded.AddCircleOutline, null, Modifier.size(18.dp), tint = scheme.onPrimaryContainer)
         Text(text, style = MaterialTheme.typography.labelLarge, color = scheme.onPrimaryContainer, maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-}
-
-@Composable
-private fun SmallFilterChip(
-    label: String,
-    selected: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val scheme = MaterialTheme.colorScheme
-    val bg by animateColorAsState(
-        if (selected) scheme.primaryContainer else scheme.onSurface.copy(alpha = 0.06f),
-        colorTween(),
-        label = "small-chip-bg",
-    )
-    val fg by animateColorAsState(
-        if (selected) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
-        colorTween(),
-        label = "small-chip-fg",
-    )
-    Box(
-        modifier
-            .semantics { this.selected = selected }
-            .pressMorph(interaction)
-            .clip(PillShape)
-            .background(bg)
-            .clickable(interaction, indication = null, role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 5.dp),
-    ) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = fg, maxLines = 1)
     }
 }
 

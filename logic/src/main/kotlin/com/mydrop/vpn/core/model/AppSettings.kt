@@ -96,6 +96,13 @@ enum class CountryFilterMode {
     Exclude,
 }
 
+@Serializable
+enum class CountryFilterSort(val labelRes: Int) {
+    ByCount(R.string.servers_filter_country_sort_count),
+    Alphabetical(R.string.servers_filter_country_sort_az),
+    Latency(R.string.servers_filter_country_sort_latency),
+}
+
 /**
  * Global uTLS ClientHello fingerprint override applied to TLS/REALITY TCP outbounds.
  */
@@ -357,6 +364,7 @@ data class AppSettings(
     val serverFilterProtocols: Set<Protocol> = emptySet(),
     val serverFilterCountries: Set<String> = emptySet(),
     val serverFilterCountryMode: CountryFilterMode = CountryFilterMode.Include,
+    val serverFilterCountrySort: CountryFilterSort = CountryFilterSort.ByCount,
 ) {
     val simpleBypassEnabled: Boolean
         get() = fragmentMode != FragmentMode.Off

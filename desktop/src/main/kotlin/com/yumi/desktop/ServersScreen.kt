@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mydrop.vpn.core.model.AppSettings
 import com.mydrop.vpn.core.model.CountryFilterMode
+import com.mydrop.vpn.core.model.CountryFilterSort
 import com.mydrop.vpn.core.model.LatencyResult
 import com.mydrop.vpn.core.model.Protocol
 import com.mydrop.vpn.core.model.ProxyNode
@@ -114,6 +115,41 @@ internal object ServerListHelpers {
         val locale = if (russian) Locale.forLanguageTag("ru") else Locale.ENGLISH
         val resolved = Locale.Builder().setRegion(upper).build().getDisplayCountry(locale)
         return if (resolved.isBlank() || resolved.equals(upper, ignoreCase = true)) upper else resolved
+    }
+
+    /** Sorts country buckets according to the chosen filter sort mode, keeping Other last. */
+    fun sortCountries(
+        buckets: List<CountryBucket>,
+        sort: CountryFilterSort,
+        russian: Boolean,
+    ): List<CountryBucket> {
+        val locale = if (russian) Locale.forLanguageTag("ru") else Locale.ENGLISH
+        val collator = Collator.getInstance(locale)
+        return when (sort) {
+            CountryFilterSort.Alphabetical -> sortCountriesAlphabetically(buckets, russian)
+            CountryFilterSort.ByCount -> buckets.sortedWith { a, b ->
+                val nullOrder = (a.code == null).compareTo(b.code == null)
+                if (nullOrder != 0) return@sortedWith nullOrder
+                val countOrder = b.count.compareTo(a.count)
+                if (countOrder != 0) return@sortedWith countOrder
+                val nameOrder = collator.compare(a.displayName, b.displayName)
+                if (nameOrder != 0) return@sortedWith nameOrder
+                (a.code.orEmpty()).compareTo(b.code.orEmpty(), ignoreCase = true)
+            }
+            CountryFilterSort.Latency -> buckets.sortedWith { a, b ->
+                val nullOrder = (a.code == null).compareTo(b.code == null)
+                if (nullOrder != 0) return@sortedWith nullOrder
+                val aMs = a.bestLatencyMs ?: Int.MAX_VALUE
+                val bMs = b.bestLatencyMs ?: Int.MAX_VALUE
+                val latencyOrder = aMs.compareTo(bMs)
+                if (latencyOrder != 0) return@sortedWith latencyOrder
+                val countOrder = b.count.compareTo(a.count)
+                if (countOrder != 0) return@sortedWith countOrder
+                val nameOrder = collator.compare(a.displayName, b.displayName)
+                if (nameOrder != 0) return@sortedWith nameOrder
+                (a.code.orEmpty()).compareTo(b.code.orEmpty(), ignoreCase = true)
+            }
+        }
     }
 
     /** Sorts country buckets alphabetically in the active locale (А–Я in Russian, A–Z in English), keeping Other last. */
@@ -530,6 +566,7 @@ internal fun ServersPage(
             onSortChange = m::setServerSort,
             onToggleCountry = m::toggleCountryFilter,
             onCountryModeChange = m::setCountryFilterMode,
+            onCountrySortChange = m::setCountryFilterSort,
             onClearCountries = m::clearCountryFilter,
             onToggleGroupByCountry = { m.setServerGroupByCountry(!groupByCountry) },
             onToggleProtocol = m::toggleProtocolFilter,
@@ -720,6 +757,7 @@ private fun ServersHeaderIsland(
     onSortChange: (ServerSort) -> Unit,
     onToggleCountry: (String) -> Unit,
     onCountryModeChange: (CountryFilterMode) -> Unit,
+    onCountrySortChange: (CountryFilterSort) -> Unit,
     onClearCountries: () -> Unit,
     onToggleGroupByCountry: () -> Unit,
     onToggleProtocol: (Protocol) -> Unit,
@@ -865,6 +903,7 @@ private fun ServersHeaderIsland(
                 onSortChange = onSortChange,
                 onToggleCountry = onToggleCountry,
                 onCountryModeChange = onCountryModeChange,
+                onCountrySortChange = onCountrySortChange,
                 onClearCountries = onClearCountries,
                 onToggleGroupByCountry = onToggleGroupByCountry,
                 onToggleProtocol = onToggleProtocol,

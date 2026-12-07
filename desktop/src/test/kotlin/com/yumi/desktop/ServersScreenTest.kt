@@ -88,26 +88,41 @@ class ServersScreenTest {
         assertEquals("Germany", ServerListHelpers.countryDisplayName("DE", russian = false, europeLabel = "Europe", otherLabel = "Other"))
     }
 
-    @Test fun countryAlphabeticalSortingAndSearchMatchLocalizedNamesAndIsoCodes() {
-        val nodes = listOf(
-            sampleNode("🇹🇷 Turkey 1", "198.51.100.1"),
-            sampleNode("🇹🇷 Turkey 2", "198.51.100.2"),
-            sampleNode("🇹🇷 Turkey 3", "198.51.100.3"),
-            sampleNode("🇩🇪 Germany 1", "198.51.100.4"),
-            sampleNode("🇩🇪 Germany 2", "198.51.100.5"),
-            sampleNode("🇦🇹 Austria 1", "198.51.100.6"),
-            sampleNode("🇫🇮 Finland 1", "198.51.100.7"),
-            sampleNode("🇺🇸 USA 1", "198.51.100.8"),
+    @Test fun countrySortingModesAndSearchMatchLocalizedNamesAndIsoCodes() {
+        val tr1 = sampleNode("🇹🇷 Turkey 1", "198.51.100.1")
+        val tr2 = sampleNode("🇹🇷 Turkey 2", "198.51.100.2")
+        val tr3 = sampleNode("🇹🇷 Turkey 3", "198.51.100.3")
+        val de1 = sampleNode("🇩🇪 Germany 1", "198.51.100.4")
+        val de2 = sampleNode("🇩🇪 Germany 2", "198.51.100.5")
+        val at1 = sampleNode("🇦🇹 Austria 1", "198.51.100.6")
+        val fi1 = sampleNode("🇫🇮 Finland 1", "198.51.100.7")
+        val us1 = sampleNode("🇺🇸 USA 1", "198.51.100.8")
+        val nodes = listOf(tr1, tr2, tr3, de1, de2, at1, fi1, us1)
+        val latencies = mapOf(
+            fi1.id to LatencyResult(fi1.id, 24, 1L),
+            de2.id to LatencyResult(de2.id, 65, 1L),
+            tr1.id to LatencyResult(tr1.id, 130, 1L),
         )
-        // Russian А–Я: Австрия (AT), Германия (DE), США (US), Турция (TR), Финляндия (FI)
-        val ruBuckets = ServerListHelpers.summarizeCountries(nodes, emptyMap(), russian = true, europeLabel = "Европа", otherLabel = "Другие", subscriptionOnly = true)
+
+        val ruBuckets = ServerListHelpers.summarizeCountries(nodes, latencies, russian = true, europeLabel = "Европа", otherLabel = "Другие", subscriptionOnly = true)
         assertEquals("TR", ruBuckets.first().code, "summarizeCountries keeps count-descending order for grouped list")
-        val ruSorted = ServerListHelpers.sortCountriesAlphabetically(ruBuckets, russian = true)
+
+        // ByCount (RU tie-break А–Я): TR (3), DE (2), then AT / US / FI (all 1 -> Австрия, США, Финляндия)
+        val ruByCount = ServerListHelpers.sortCountries(ruBuckets, CountryFilterSort.ByCount, russian = true)
+        assertEquals(listOf("TR", "DE", "AT", "US", "FI"), ruByCount.map { it.code })
+
+        // Alphabetical RU (А–Я): Австрия (AT), Германия (DE), США (US), Турция (TR), Финляндия (FI)
+        val ruSorted = ServerListHelpers.sortCountries(ruBuckets, CountryFilterSort.Alphabetical, russian = true)
         assertEquals(listOf("AT", "DE", "US", "TR", "FI"), ruSorted.map { it.code })
+        assertEquals(ruSorted, ServerListHelpers.sortCountriesAlphabetically(ruBuckets, russian = true))
+
+        // Latency: measured ascending (FI 24ms, DE 65ms, TR 130ms), then unmeasured by count & name (AT, US)
+        val ruByLatency = ServerListHelpers.sortCountries(ruBuckets, CountryFilterSort.Latency, russian = true)
+        assertEquals(listOf("FI", "DE", "TR", "AT", "US"), ruByLatency.map { it.code })
 
         // English A–Z: Austria (AT), Finland (FI), Germany (DE), Turkey (TR), United States (US)
-        val enBuckets = ServerListHelpers.summarizeCountries(nodes, emptyMap(), russian = false, europeLabel = "Europe", otherLabel = "Other", subscriptionOnly = true)
-        val enSorted = ServerListHelpers.sortCountriesAlphabetically(enBuckets, russian = false)
+        val enBuckets = ServerListHelpers.summarizeCountries(nodes, latencies, russian = false, europeLabel = "Europe", otherLabel = "Other", subscriptionOnly = true)
+        val enSorted = ServerListHelpers.sortCountries(enBuckets, CountryFilterSort.Alphabetical, russian = false)
         assertEquals(listOf("AT", "FI", "DE", "TR", "US"), enSorted.map { it.code })
 
         // Search matches Russian name, English name, and ISO code regardless of UI locale
@@ -118,14 +133,15 @@ class ServersScreenTest {
         assertFalse(ServerListHelpers.matchesCountrySearch(deRu, "japan", "Европа", "Другие"))
     }
 
-    @Test fun countryFilterDropdownShowsSearchBarAndAlphabeticalOrderInRuAndEn() {
+    @Test fun countryFilterDropdownSupportsSortSwitchSearchAndPinnedSelectionInRuAndEn() {
         val directory = Files.createTempDirectory("yumi-country-filter-ui-").toFile()
         val model = DesktopModel(DemoBackend(), directory)
         model.settings.update {
             it.copy(deviceId = "country-ui", subscriptionAutoUpdate = false, subscriptionUpdateOnStart = false, language = AppLanguage.Russian)
         }
         val sub = model.profiles.upsertSubscriptionSource("Quattro VPN", "https://example.com/sub", null, emptyMap())
-        // Deliberately give Turkey more servers than Germany and Austria so count order != alphabetical order.
+        // Deliberately make count order (TR > DE > AT/FI), alphabetical order (AT < DE < TR < FI),
+        // and latency order (FI 22ms < DE 80ms < TR 140ms < AT unmeasured) all distinct.
         val tr1 = sampleNode("🇹🇷 Стамбул 1", "198.51.100.1", Protocol.VLESS, subId = sub.id)
         val tr2 = sampleNode("🇹🇷 Стамбул 2", "198.51.100.2", Protocol.VLESS, subId = sub.id)
         val tr3 = sampleNode("🇹🇷 Стамбул 3", "198.51.100.3", Protocol.VLESS, subId = sub.id)
@@ -134,6 +150,13 @@ class ServersScreenTest {
         val at1 = sampleNode("🇦🇹 Вена 1", "198.51.100.6", Protocol.VLESS, subId = sub.id)
         val fi1 = sampleNode("🇫🇮 Хельсинки 1", "198.51.100.7", Protocol.VLESS, subId = sub.id)
         model.profiles.applySubscriptionUpdate(sub.id, listOf(tr1, tr2, tr3, de1, de2, at1, fi1), null, "Quattro VPN", null)
+        model.profiles.recordLatencies(
+            listOf(
+                LatencyResult(fi1.id, 22, 1L),
+                LatencyResult(de1.id, 80, 1L),
+                LatencyResult(tr1.id, 140, 1L),
+            ),
+        )
 
         try {
             runComposeUiTest {
@@ -148,9 +171,35 @@ class ServersScreenTest {
                     }
                 }
 
-                // Open country filter dropdown in Russian: Австрия -> Германия -> Турция -> Финляндия (А–Я)
+                // Default sort is ByCount: TR (3) -> DE (2) -> AT (1) -> FI (1)
                 onNodeWithTag("country-filter-toggle").performClick()
                 onNodeWithTag("country-filter-search").assertIsDisplayed()
+                onNodeWithTag("country-sort-bar").assertIsDisplayed()
+                assertEquals(CountryFilterSort.ByCount, model.settings.value.serverFilterCountrySort)
+                val countTrTop = onNodeWithTag("filter-country-TR").fetchSemanticsNode().boundsInRoot.top
+                val countDeTop = onNodeWithTag("filter-country-DE").fetchSemanticsNode().boundsInRoot.top
+                val countAtTop = onNodeWithTag("filter-country-AT").fetchSemanticsNode().boundsInRoot.top
+                val countFiTop = onNodeWithTag("filter-country-FI").fetchSemanticsNode().boundsInRoot.top
+                assertTrue(
+                    countTrTop < countDeTop && countDeTop < countAtTop && countAtTop < countFiTop,
+                    "Default ByCount must sort TR > DE > AT > FI: TR=$countTrTop DE=$countDeTop AT=$countAtTop FI=$countFiTop",
+                )
+
+                // Switch to Latency sort inside the dropdown: FI (22ms) -> DE (80ms) -> TR (140ms) -> AT (unmeasured)
+                onNodeWithTag("country-sort-latency").performClick()
+                assertEquals(CountryFilterSort.Latency, model.settings.value.serverFilterCountrySort)
+                val latFiTop = onNodeWithTag("filter-country-FI").fetchSemanticsNode().boundsInRoot.top
+                val latDeTop = onNodeWithTag("filter-country-DE").fetchSemanticsNode().boundsInRoot.top
+                val latTrTop = onNodeWithTag("filter-country-TR").fetchSemanticsNode().boundsInRoot.top
+                val latAtTop = onNodeWithTag("filter-country-AT").fetchSemanticsNode().boundsInRoot.top
+                assertTrue(
+                    latFiTop < latDeTop && latDeTop < latTrTop && latTrTop < latAtTop,
+                    "Latency sort must place FI (22ms) < DE (80ms) < TR (140ms) < AT: FI=$latFiTop DE=$latDeTop TR=$latTrTop AT=$latAtTop",
+                )
+
+                // Switch to Alphabetical sort in Russian: Австрия -> Германия -> Турция -> Финляндия (А–Я)
+                onNodeWithTag("country-sort-alphabetical").performClick()
+                assertEquals(CountryFilterSort.Alphabetical, model.settings.value.serverFilterCountrySort)
                 val atTop = onNodeWithTag("filter-country-AT").fetchSemanticsNode().boundsInRoot.top
                 val deTop = onNodeWithTag("filter-country-DE").fetchSemanticsNode().boundsInRoot.top
                 val trTop = onNodeWithTag("filter-country-TR").fetchSemanticsNode().boundsInRoot.top
@@ -168,9 +217,14 @@ class ServersScreenTest {
                 assertEquals(setOf("DE"), model.settings.value.serverFilterCountries)
                 assertEquals(CountryFilterMode.Exclude, model.settings.value.serverFilterCountryMode)
 
-                // Clear search restores full list; searching by ISO code works; unmatched query shows empty message
+                // Clearing search pins excluded Germany above Austria under the pinned section header
                 onNodeWithTag("country-filter-search-clear").performClick()
-                onNodeWithTag("filter-country-FI").assertIsDisplayed()
+                onNodeWithTag("country-filter-selected-section").assertIsDisplayed()
+                val pinnedDeTop = onNodeWithTag("filter-country-DE").fetchSemanticsNode().boundsInRoot.top
+                val afterPinAtTop = onNodeWithTag("filter-country-AT").fetchSemanticsNode().boundsInRoot.top
+                assertTrue(pinnedDeTop < afterPinAtTop, "Selected/excluded country DE must be pinned above AT: DE=$pinnedDeTop AT=$afterPinAtTop")
+
+                // Search by ISO code works; unmatched query shows empty message
                 searchInput.performTextInput("fi")
                 onNodeWithTag("filter-country-FI").assertIsDisplayed()
                 onNodeWithTag("filter-country-DE").assertDoesNotExist()
@@ -179,13 +233,26 @@ class ServersScreenTest {
                 onNodeWithTag("country-filter-empty").assertIsDisplayed()
                 onNodeWithTag("country-filter-search-clear").performClick()
 
-                // Switch to English: Austria -> Finland -> Germany -> Turkey (A–Z)
+                // Clearing countries keeps the chosen Alphabetical sort persisted
+                onNodeWithTag("servers-country-all").performClick()
+                assertTrue(model.settings.value.serverFilterCountries.isEmpty())
+                assertEquals(CountryFilterSort.Alphabetical, model.settings.value.serverFilterCountrySort)
+
+                // Reopen in English: Alphabetical sort produces Austria -> Finland -> Germany -> Turkey (A–Z)
                 runOnIdle { model.settings.update { it.copy(language = AppLanguage.English) } }
+                onNodeWithTag("country-filter-toggle").performClick()
                 val enAtTop = onNodeWithTag("filter-country-AT").fetchSemanticsNode().boundsInRoot.top
                 val enFiTop = onNodeWithTag("filter-country-FI").fetchSemanticsNode().boundsInRoot.top
                 val enDeTop = onNodeWithTag("filter-country-DE").fetchSemanticsNode().boundsInRoot.top
                 val enTrTop = onNodeWithTag("filter-country-TR").fetchSemanticsNode().boundsInRoot.top
                 assertTrue(enAtTop < enFiTop && enFiTop < enDeTop && enDeTop < enTrTop, "English country filter must sort A–Z: AT=$enAtTop FI=$enFiTop DE=$enDeTop TR=$enTrTop")
+
+                // Switching back to ByCount in English restores TR -> DE -> AT -> FI
+                onNodeWithTag("country-sort-bycount").performClick()
+                assertEquals(CountryFilterSort.ByCount, model.settings.value.serverFilterCountrySort)
+                val enCountTrTop = onNodeWithTag("filter-country-TR").fetchSemanticsNode().boundsInRoot.top
+                val enCountDeTop = onNodeWithTag("filter-country-DE").fetchSemanticsNode().boundsInRoot.top
+                assertTrue(enCountTrTop < enCountDeTop, "English ByCount sort must place TR before DE: TR=$enCountTrTop DE=$enCountDeTop")
             }
         } finally {
             runBlocking { model.close() }

@@ -35,16 +35,19 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mydrop.vpn.core.model.AppSettings
 import com.mydrop.vpn.core.model.CountryFilterMode
+import com.mydrop.vpn.core.model.CountryFilterSort
 import com.mydrop.vpn.core.model.Protocol
 import com.mydrop.vpn.core.model.ServerSort
 import com.mydrop.vpn.shared.R
 import com.mydrop.vpn.ui.components.rememberEmojiText
 import com.mydrop.vpn.ui.theme.LocalSemanticColors
 import com.mydrop.vpn.ui.theme.MonoStyle
+import com.mydrop.vpn.ui.theme.MyDropSemanticColors
 
 /* ── Unified Filter & Sort Strip (integrates v1.1.0 persisted ServerFilter + grouping) ────── */
 
@@ -65,6 +68,7 @@ internal fun ServersFilterBar(
     onSortChange: (ServerSort) -> Unit,
     onToggleCountry: (String) -> Unit,
     onCountryModeChange: (CountryFilterMode) -> Unit,
+    onCountrySortChange: (CountryFilterSort) -> Unit,
     onClearCountries: () -> Unit,
     onToggleGroupByCountry: () -> Unit,
     onToggleProtocol: (Protocol) -> Unit,
@@ -81,8 +85,9 @@ internal fun ServersFilterBar(
     val russian = m.strings.russian
     val europeLabel = m.strings.get(R.string.servers_country_europe)
     val otherLabel = m.strings.get(R.string.servers_country_other)
-    val sortedCountries = remember(subscriptionCountries, russian) {
-        ServerListHelpers.sortCountriesAlphabetically(subscriptionCountries, russian)
+    val countrySort = settings.serverFilterCountrySort
+    val sortedCountries = remember(subscriptionCountries, countrySort, russian) {
+        ServerListHelpers.sortCountries(subscriptionCountries, countrySort, russian)
     }
 
     val sort = settings.serverSort
@@ -203,7 +208,7 @@ internal fun ServersFilterBar(
                         countryMenuOpen = false
                         countryQuery = ""
                     },
-                    modifier = Modifier.widthIn(min = 276.dp, max = 330.dp).heightIn(max = 460.dp),
+                    modifier = Modifier.widthIn(min = 292.dp, max = 340.dp).heightIn(max = 500.dp),
                     shape = RoundedCornerShape(18.dp),
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                 ) {
@@ -319,16 +324,53 @@ internal fun ServersFilterBar(
                                     countryQuery = ""
                                 },
                             )
-                            Text(
-                                m.strings.get(R.string.servers_filter_all_countries_az),
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        }
+
+                        // Country list sort switcher (By count / A-Z / By ping), persisted in AppSettings
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                                .testTag("country-sort-bar"),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Rounded.SwapVert,
+                                null,
+                                Modifier.size(14.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            CountryFilterSort.entries.forEach { option ->
+                                CountryModePill(
+                                    label = m.strings.get(option.labelRes),
+                                    selected = countrySort == option,
+                                    modifier = Modifier.testTag("country-sort-${option.name.lowercase()}"),
+                                    horizontalPadding = 8.dp,
+                                    verticalPadding = 4.dp,
+                                    onClick = { onCountrySortChange(option) },
+                                )
+                            }
                         }
 
                         val semantic = LocalSemanticColors.current
                         val countryListScroll = rememberScrollState()
+                        val pinnedSelected = remember(filteredCountries, activeCountries, trimmedQuery) {
+                            if (trimmedQuery.isEmpty() && activeCountries.isNotEmpty()) {
+                                filteredCountries.filter { it.code != null && it.code in activeCountries }
+                            } else {
+                                emptyList()
+                            }
+                        }
+                        val remainingCountries = remember(filteredCountries, pinnedSelected) {
+                            if (pinnedSelected.isEmpty()) {
+                                filteredCountries
+                            } else {
+                                val pinnedCodes = pinnedSelected.mapNotNullTo(HashSet()) { it.code }
+                                filteredCountries.filter { it.code !in pinnedCodes }
+                            }
+                        }
+
                         if (filteredCountries.isEmpty()) {
                             Text(
                                 m.strings.get(R.string.servers_filter_country_not_found, trimmedQuery),
@@ -343,48 +385,49 @@ internal fun ServersFilterBar(
                             Column(
                                 Modifier
                                     .fillMaxWidth()
-                                    .heightIn(max = 260.dp)
+                                    .heightIn(max = 250.dp)
                                     .verticalScroll(countryListScroll),
                             ) {
-                                filteredCountries.forEach { bucket ->
-                                    val code = bucket.code ?: return@forEach
-                                    val chosen = code in activeCountries
-                                    val line = if (bucket.flag.isNotEmpty()) "${bucket.flag} ${bucket.displayName}" else bucket.displayName
-                                    DropdownMenuItem(
-                                        modifier = Modifier.testTag("filter-country-$code"),
-                                        text = {
-                                            Row(
-                                                Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                Text(
-                                                    rememberEmojiText(line, 14.sp),
-                                                    Modifier.weight(1f),
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
-                                                    color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                                if (bucket.bestLatencyMs != null) {
-                                                    Text(
-                                                        m.strings.get(R.string.servers_latency_value, bucket.bestLatencyMs),
-                                                        style = MonoStyle.copy(fontSize = 11.sp),
-                                                        color = latencyColor(bucket.bestLatencyMs, semantic),
-                                                    )
-                                                }
-                                                Text(
-                                                    bucket.count.toString(),
-                                                    style = MonoStyle.copy(fontSize = 11.sp),
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                                if (chosen) {
-                                                    Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
-                                                }
-                                            }
+                                if (pinnedSelected.isNotEmpty()) {
+                                    val sectionLabel = m.strings.get(
+                                        if (settings.serverFilterCountryMode == CountryFilterMode.Exclude) {
+                                            R.string.servers_filter_excluded_section
+                                        } else {
+                                            R.string.servers_filter_selected_section
                                         },
-                                        onClick = { onToggleCountry(code) },
+                                    )
+                                    Text(
+                                        sectionLabel,
+                                        modifier = Modifier
+                                            .padding(horizontal = 12.dp, vertical = 2.dp)
+                                            .testTag("country-filter-selected-section"),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    pinnedSelected.forEach { bucket ->
+                                        CountryBucketMenuItem(
+                                            m = m,
+                                            bucket = bucket,
+                                            chosen = true,
+                                            semantic = semantic,
+                                            onToggleCountry = onToggleCountry,
+                                        )
+                                    }
+                                    if (remainingCountries.isNotEmpty()) {
+                                        HorizontalDivider(
+                                            Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
+                                        )
+                                    }
+                                }
+                                remainingCountries.forEach { bucket ->
+                                    val code = bucket.code ?: return@forEach
+                                    CountryBucketMenuItem(
+                                        m = m,
+                                        bucket = bucket,
+                                        chosen = code in activeCountries,
+                                        semantic = semantic,
+                                        onToggleCountry = onToggleCountry,
                                     )
                                 }
                             }
@@ -505,10 +548,60 @@ internal fun ServersFilterBar(
 }
 
 @Composable
+private fun CountryBucketMenuItem(
+    m: DesktopModel,
+    bucket: CountryBucket,
+    chosen: Boolean,
+    semantic: MyDropSemanticColors,
+    onToggleCountry: (String) -> Unit,
+) {
+    val code = bucket.code ?: return
+    val line = if (bucket.flag.isNotEmpty()) "${bucket.flag} ${bucket.displayName}" else bucket.displayName
+    DropdownMenuItem(
+        modifier = Modifier.testTag("filter-country-$code"),
+        text = {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    rememberEmojiText(line, 14.sp),
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (bucket.bestLatencyMs != null) {
+                    Text(
+                        m.strings.get(R.string.servers_latency_value, bucket.bestLatencyMs),
+                        style = MonoStyle.copy(fontSize = 11.sp),
+                        color = latencyColor(bucket.bestLatencyMs, semantic),
+                    )
+                }
+                Text(
+                    bucket.count.toString(),
+                    style = MonoStyle.copy(fontSize = 11.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (chosen) {
+                    Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                }
+            }
+        },
+        onClick = { onToggleCountry(code) },
+    )
+}
+
+@Composable
 private fun CountryModePill(
     label: String,
     selected: Boolean,
     modifier: Modifier = Modifier,
+    horizontalPadding: Dp = 10.dp,
+    verticalPadding: Dp = 6.dp,
     onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -530,7 +623,7 @@ private fun CountryModePill(
             .clip(PillShape)
             .background(bg)
             .clickable(interaction, indication = null, role = Role.RadioButton, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = horizontalPadding, vertical = verticalPadding),
         contentAlignment = Alignment.Center,
     ) {
         Text(label, style = MaterialTheme.typography.labelSmall, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)

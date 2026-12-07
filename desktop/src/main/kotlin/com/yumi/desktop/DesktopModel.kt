@@ -1619,6 +1619,10 @@ class DesktopModel(
         if (pinging.value) ping()
     }
 
+    fun setCountryFilterSort(sort: CountryFilterSort) {
+        settings.update { it.copy(serverFilterCountrySort = sort) }
+    }
+
     fun setServerSort(sort: ServerSort) {
         settings.update { it.copy(serverSort = sort) }
     }

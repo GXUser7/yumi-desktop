@@ -912,6 +912,9 @@ const val speedtest_path_pill_tooltip_direct = 992
 const val speedtest_peak_short = 993
 const val speedtest_result_route_changed = 994
 const val speedtest_waiting_samples = 995
+const val servers_filter_country_sort_count = 996
+const val servers_filter_country_sort_az = 997
+const val servers_filter_country_sort_latency = 998
 }
 object plurals {
 const val servers = 10000

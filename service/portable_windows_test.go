@@ -140,3 +140,32 @@ func TestWindowsSystemProxySnapshotAndRestore(t *testing.T) {
 		t.Fatalf("proxy state file should be removed after restore, err=%v", err)
 	}
 }
+
+func TestWindowsProxyOverrideIncludesRadminAndCGNAT(t *testing.T) {
+	on := strings.Split(windowsProxyOverride(true), ";")
+	has := func(list []string, target string) bool {
+		for _, item := range list {
+			if item == target {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{"<local>", "localhost", "127.*", "10.*", "172.16.*", "172.31.*", "192.168.*", "169.254.*", "100.64.*", "100.127.*", "26.*", "[::1]"} {
+		if !has(on, want) {
+			t.Fatalf("windowsProxyOverride(true) missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{"100.63.*", "100.128.*", "172.15.*", "172.32.*"} {
+		if has(on, unwanted) {
+			t.Fatalf("windowsProxyOverride(true) unexpectedly included %q", unwanted)
+		}
+	}
+
+	off := strings.Split(windowsProxyOverride(false), ";")
+	for _, forbidden := range []string{"10.*", "192.168.*", "169.254.*", "100.64.*", "26.*"} {
+		if has(off, forbidden) {
+			t.Fatalf("windowsProxyOverride(false) leaked %q", forbidden)
+		}
+	}
+}

@@ -140,6 +140,12 @@ func TestNFTRulesBlockDNSDoTLLMNRBeforeLANAndEnforceForwardChain(t *testing.T) {
 	if idxTCP, idxLAN := strings.Index(forward, "tcp dport { 53, 853, 5355 } drop"), strings.Index(forward, lanPermitV4); idxTCP < 0 || idxLAN < 0 || idxTCP >= idxLAN {
 		t.Fatalf("forward must drop 53/853/5355 before LAN permit:\n%s", forward)
 	}
+	input := inAndFwd[0]
+	for _, want := range []string{"100.64.0.0/10", "26.0.0.0/8"} {
+		if !strings.Contains(output, want) || !strings.Contains(input, want) || !strings.Contains(forward, want) {
+			t.Fatalf("permitLAN=true missing %s across output/input/forward:\n%s", want, rules)
+		}
+	}
 
 	crashRules, err := buildRuleset("yumi_shield_10_2", TunRef{}, true, 0)
 	if err != nil {
@@ -152,7 +158,7 @@ func TestNFTRulesBlockDNSDoTLLMNRBeforeLANAndEnforceForwardChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(noLAN, "192.168.0.0/16") || strings.Contains(noLAN, "fc00::/7") {
+	if strings.Contains(noLAN, "192.168.0.0/16") || strings.Contains(noLAN, "100.64.0.0/10") || strings.Contains(noLAN, "26.0.0.0/8") || strings.Contains(noLAN, "fc00::/7") {
 		t.Fatalf("permitLAN=false leaked LAN permits:\n%s", noLAN)
 	}
 	if _, err := buildRuleset("yumi_shield_10_4", TunRef{Name: "tun0\naccept"}, false, 0); err == nil {

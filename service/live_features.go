@@ -3,19 +3,24 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"reflect"
 	"sync"
 	"sync/atomic"
 
+	xdispatcher "github.com/xtls/xray-core/app/dispatcher"
 	xdns "github.com/xtls/xray-core/app/dns"
 	xrouter "github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	cserial "github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
 	fdns "github.com/xtls/xray-core/features/dns"
 	xoutbound "github.com/xtls/xray-core/features/outbound"
 	frouting "github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/stat"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -25,9 +30,10 @@ import (
 )
 
 const (
-	liveFeatureProtoType = "yumi.LiveFeatureConfig"
-	liveFeatureRouter    = "router"
-	liveFeatureDNS       = "dns"
+	liveFeatureProtoType  = "yumi.LiveFeatureConfig"
+	liveFeatureRouter     = "router"
+	liveFeatureDNS        = "dns"
+	liveFeatureDispatcher = "dispatcher"
 )
 
 var (
@@ -149,9 +155,122 @@ func createLiveFeatureObject(ctx context.Context, raw interface{}) (interface{},
 			return nil, err
 		}
 		return ld, nil
+	case liveFeatureDispatcher:
+		cfg := new(xdispatcher.Config)
+		if err := proto.Unmarshal(payload, cfg); err != nil {
+			return nil, err
+		}
+		rawDisp, err := core.CreateObject(core.MustFromContext(ctx), cfg)
+		if err != nil {
+			return nil, err
+		}
+		inner, ok := rawDisp.(frouting.Dispatcher)
+		if !ok {
+			return nil, errors.New("invalid dispatcher feature")
+		}
+		return &closeWriteDispatcher{inner: inner}, nil
 	default:
 		return nil, errors.New("unknown live feature kind: " + kind)
 	}
+}
+
+type tcpCloseWriter interface {
+	CloseWrite() error
+}
+
+// closeWriteWriter adds idempotent TCP half-close propagation (common.Closable -> CloseWrite)
+// around a buf.Writer created for gVisor's *gonet.TCPConn in xray-core/proxy/tun.
+//
+// Upstream proxy/tun passes buf.NewWriter(conn) (*buf.SequentialWriter), which does not implement
+// common.Closable. With uplinkOnly=30s, server-initiated EOF leaves clients that wait for a TCP
+// FIN before parsing the response (e.g. Moonlight/Artemis RTSP over TCP 48010 to Apollo/Sunshine)
+// stalled until uplinkOnly expires.
+type closeWriteWriter struct {
+	buf.Writer
+	closeWrite func() error
+	once       sync.Once
+	closeErr   error
+}
+
+func (w *closeWriteWriter) Write(p []byte) (int, error) {
+	if iw, ok := w.Writer.(io.Writer); ok {
+		return iw.Write(p)
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	written := 0
+	for len(p) > 0 {
+		b := buf.New()
+		n, _ := b.Write(p)
+		if err := w.Writer.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+			return written, err
+		}
+		written += n
+		p = p[n:]
+	}
+	return written, nil
+}
+
+func (w *closeWriteWriter) Close() error {
+	w.once.Do(func() {
+		w.closeErr = w.closeWrite()
+	})
+	return w.closeErr
+}
+
+func wrapTCPCloseWriteWriter(w buf.Writer) buf.Writer {
+	if w == nil {
+		return nil
+	}
+	if _, alreadyClosable := w.(common.Closable); alreadyClosable {
+		return w
+	}
+	var raw io.Writer
+	switch tw := w.(type) {
+	case *buf.SequentialWriter:
+		raw = tw.Writer
+	case *buf.BufferToBytesWriter:
+		raw = tw.Writer
+	default:
+		return w
+	}
+	for {
+		sc, ok := raw.(*stat.CounterConnection)
+		if !ok || sc == nil {
+			break
+		}
+		raw = sc.Connection
+	}
+	cw, ok := raw.(tcpCloseWriter)
+	if !ok {
+		return w
+	}
+	return &closeWriteWriter{
+		Writer:     w,
+		closeWrite: cw.CloseWrite,
+	}
+}
+
+type closeWriteDispatcher struct {
+	inner frouting.Dispatcher
+}
+
+var _ frouting.Dispatcher = (*closeWriteDispatcher)(nil)
+
+func (d *closeWriteDispatcher) Type() interface{} { return frouting.DispatcherType() }
+func (d *closeWriteDispatcher) Start() error      { return d.inner.Start() }
+func (d *closeWriteDispatcher) Close() error      { return d.inner.Close() }
+
+func (d *closeWriteDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
+	return d.inner.Dispatch(ctx, dest)
+}
+
+func (d *closeWriteDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *transport.Link) error {
+	if dest.Network == xnet.Network_TCP && link != nil && link.Writer != nil {
+		link.Writer = wrapTCPCloseWriteWriter(link.Writer)
+	}
+	return d.inner.DispatchLink(ctx, dest, link)
 }
 
 // liveRouter wraps Xray's Router behind an atomic pointer so routing rules (split tunneling,
@@ -379,14 +498,16 @@ func (d *liveDNS) Replace(cfg *xdns.Config) error {
 	return nil
 }
 
-// installLiveFeatures rewrites router and DNS app configs inside config.App to instantiate
-// atomic-swappable liveRouter and liveDNS wrappers when core.New(config) runs.
+// installLiveFeatures rewrites router, DNS, and dispatcher app configs inside config.App to
+// instantiate atomic-swappable liveRouter/liveDNS wrappers and TCP half-close FIN propagation
+// for TUN connections when core.New(config) runs.
 func installLiveFeatures(config *core.Config) error {
 	if config == nil {
 		return nil
 	}
 	routerTypeName := cserial.GetMessageType((*xrouter.Config)(nil))
 	dnsTypeName := cserial.GetMessageType((*xdns.Config)(nil))
+	dispatcherTypeName := cserial.GetMessageType((*xdispatcher.Config)(nil))
 	for i, app := range config.App {
 		if app == nil {
 			continue
@@ -400,6 +521,12 @@ func installLiveFeatures(config *core.Config) error {
 			config.App[i] = wrapped
 		case dnsTypeName:
 			wrapped, err := makeLiveFeatureTypedMessage(liveFeatureDNS, app.Value)
+			if err != nil {
+				return err
+			}
+			config.App[i] = wrapped
+		case dispatcherTypeName:
+			wrapped, err := makeLiveFeatureTypedMessage(liveFeatureDispatcher, app.Value)
 			if err != nil {
 				return err
 			}

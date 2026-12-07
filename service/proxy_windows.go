@@ -4,6 +4,8 @@ package main
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -35,11 +37,29 @@ var defaultWindowsProxyBackend = windowsProxyBackend{
 	notify:  notifyWindowsProxyChange,
 }
 
+var windowsLANProxyOverride = buildWindowsLANProxyOverride()
+
+func buildWindowsLANProxyOverride() string {
+	// WinINet ProxyOverride matches wildcard prefixes rather than CIDR masks. Include RFC 1918,
+	// RFC 3927 link-local, RFC 6598 CGNAT/Tailscale (100.64.0.0/10), and Radmin VPN (26.0.0.0/8).
+	entries := make([]string, 0, 88)
+	entries = append(entries, "<local>", "localhost", "127.*", "10.*")
+	for second := 16; second <= 31; second++ {
+		entries = append(entries, fmt.Sprintf("172.%d.*", second))
+	}
+	entries = append(entries, "192.168.*", "169.254.*")
+	for second := 64; second <= 127; second++ {
+		entries = append(entries, fmt.Sprintf("100.%d.*", second))
+	}
+	entries = append(entries, "26.*", "[::1]")
+	return strings.Join(entries, ";")
+}
+
 func windowsProxyOverride(bypassLAN bool) string {
 	if !bypassLAN {
 		return "<local>;localhost;127.*;[::1]"
 	}
-	return "<local>;localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;[::1]"
+	return windowsLANProxyOverride
 }
 
 func captureWindowsProxySettings() (*proxyState, error) {

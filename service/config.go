@@ -621,9 +621,14 @@ const (
     tunSubnetV6  = "fdfe:dcba:9876::/126"
 )
 
-// The private ranges, spelt out rather than taken from geoip:private, so that reaching the router
-// or the printer never depends on a database having been downloaded.
-var privateRanges = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "fc00::/7", "fe80::/10", "::1/128"}
+// The private ranges, spelt out rather than taken from geoip:private, so that reaching the router,
+// printer, CGNAT/Tailscale (100.64.0.0/10), or Radmin VPN virtual LAN (26.0.0.0/8) never depends
+// on a database having been downloaded.
+var privateRanges = []string{
+	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16",
+	"100.64.0.0/10", "26.0.0.0/8",
+	"fc00::/7", "fe80::/10", "::1/128",
+}
 
 // Names that go through the proxy even when the address they resolve to is registered in Russia.
 //

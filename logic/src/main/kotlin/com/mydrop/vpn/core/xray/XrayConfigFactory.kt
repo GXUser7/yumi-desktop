@@ -2362,12 +2362,15 @@ object XrayConfigFactory {
     /** The host a resolver address points at, with scheme, userinfo, path and port removed. */
     private fun hostOf(resolver: String): String? = extractAuthorityHost(resolver)
 
+    // RFC 1918 / RFC 3927 / RFC 4193 / RFC 4291 local ranges plus RFC 6598 CGNAT/Tailscale
+    // (100.64.0.0/10) and Radmin VPN virtual LAN (26.0.0.0/8).
     private val PRIVATE_RANGES = listOf(
         "10.0.0.0/8",
         "172.16.0.0/12",
         "192.168.0.0/16",
         "169.254.0.0/16",
         "100.64.0.0/10",
+        "26.0.0.0/8",
         "fc00::/7",
         "fe80::/10",
     )

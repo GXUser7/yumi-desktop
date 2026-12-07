@@ -719,6 +719,41 @@ class XrayConfigFactoryTest {
             rule["ip"]?.jsonArray?.any { it.jsonPrimitive.content == "192.168.0.0/16" } == true
         }
         assertEquals(XrayConfigFactory.DIRECT_TAG, lan["outboundTag"]!!.jsonPrimitive.content)
+        val ips = lan["ip"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertTrue("100.64.0.0/10 (CGNAT/Tailscale) must be bypassed", "100.64.0.0/10" in ips)
+        assertTrue("26.0.0.0/8 (Radmin VPN) must be bypassed", "26.0.0.0/8" in ips)
+    }
+
+    @Test
+    fun `radmin vpn and cgnat bypass sits behind loopback and tun subnet blocks and disappears when disabled`() {
+        val rulesOn = build(node(), settings = settings.copy(bypassLan = true)).rules()
+        val loopbackBlockIdx = rulesOn.indexOfFirst { rule ->
+            rule["outboundTag"]?.jsonPrimitive?.content == XrayConfigFactory.BLOCK_TAG &&
+                rule["ip"]?.jsonArray?.any { it.jsonPrimitive.content == "127.0.0.0/8" } == true
+        }
+        val tunBlockIdx = rulesOn.indexOfFirst { rule ->
+            rule["outboundTag"]?.jsonPrimitive?.content == XrayConfigFactory.BLOCK_TAG &&
+                rule["ip"]?.jsonArray?.any { it.jsonPrimitive.content == "172.19.0.0/30" } == true
+        }
+        val lanIdx = rulesOn.indexOfFirst { rule ->
+            val ips = rule["ip"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
+            rule["outboundTag"]?.jsonPrimitive?.content == XrayConfigFactory.DIRECT_TAG &&
+                "26.0.0.0/8" in ips && "100.64.0.0/10" in ips
+        }
+        assertTrue("loopback block rule missing", loopbackBlockIdx >= 0)
+        assertTrue("tun subnet block rule missing", tunBlockIdx >= 0)
+        assertTrue("lan bypass rule missing 26.0.0.0/8 and 100.64.0.0/10", lanIdx >= 0)
+        assertTrue("tun subnet block must precede lan bypass", tunBlockIdx < lanIdx)
+        assertTrue("loopback block must precede lan bypass", loopbackBlockIdx < lanIdx)
+
+        val rulesOff = build(node(), settings = settings.copy(bypassLan = false)).rules()
+        assertTrue(
+            "26.0.0.0/8 and 100.64.0.0/10 must not be bypassed when bypassLan=false",
+            rulesOff.none { rule ->
+                val ips = rule["ip"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
+                "26.0.0.0/8" in ips || "100.64.0.0/10" in ips
+            },
+        )
     }
 
     // ------------------------------------------------------------------ Inbounds

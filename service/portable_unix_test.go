@@ -105,3 +105,18 @@ func TestUnixSystemProxyGSettingsSnapshotRestoreAndDarwinFallback(t *testing.T) 
 		t.Fatalf("proxy-state.json still present after restore: %v", err)
 	}
 }
+
+func TestGnomeIgnoreHostsIncludesRadminAndCGNAT(t *testing.T) {
+	on := gnomeIgnoreHosts(true)
+	for _, want := range []string{"'10.0.0.0/8'", "'172.16.0.0/12'", "'192.168.0.0/16'", "'169.254.0.0/16'", "'100.64.0.0/10'", "'26.0.0.0/8'"} {
+		if !strings.Contains(on, want) {
+			t.Fatalf("gnomeIgnoreHosts(true) missing %s: %s", want, on)
+		}
+	}
+	off := gnomeIgnoreHosts(false)
+	for _, forbidden := range []string{"10.0.0.0/8", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "26.0.0.0/8"} {
+		if strings.Contains(off, forbidden) {
+			t.Fatalf("gnomeIgnoreHosts(false) leaked %s: %s", forbidden, off)
+		}
+	}
+}

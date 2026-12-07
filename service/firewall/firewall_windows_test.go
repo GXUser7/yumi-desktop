@@ -308,3 +308,86 @@ func TestEnableBlocksDNSDoTLLMNRAndEnforcesIPForwardLayers(t *testing.T) {
 		}
 	})
 }
+
+func TestEnablePermitsRadminAndCGNATOnlyWhenPermitLANEnabled(t *testing.T) {
+	ipToUint32 := func(addr string) uint32 {
+		b := netip.MustParseAddr(addr).As4()
+		return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+	}
+	matchesAny := func(ranges []wtFwpV4AddrAndMask, addr string) bool {
+		v := ipToUint32(addr)
+		for _, r := range ranges {
+			if v&r.mask == r.addr&r.mask {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Verify exact Radmin VPN (26.0.0.0/8) and CGNAT/Tailscale (100.64.0.0/10) boundary matching.
+	for _, allowed := range []string{"26.0.0.1", "26.123.45.67", "26.255.255.254", "100.64.0.1", "100.100.100.100", "100.127.255.254"} {
+		if !matchesAny(lanV4, allowed) {
+			t.Fatalf("expected %s to match lanV4", allowed)
+		}
+	}
+	for _, denied := range []string{"1.1.1.1", "8.8.8.8", "25.255.255.255", "27.0.0.1", "100.63.255.255", "100.128.0.1"} {
+		if matchesAny(lanV4, denied) {
+			t.Fatalf("public address %s unexpectedly matched lanV4", denied)
+		}
+	}
+
+	lanV4ByPtr := make(map[uintptr]wtFwpV4AddrAndMask, len(lanV4))
+	for i := range lanV4 {
+		lanV4ByPtr[uintptr(unsafe.Pointer(&lanV4[i]))] = lanV4[i]
+	}
+	extractV4Ranges := func(f recordedFilter) []wtFwpV4AddrAndMask {
+		var out []wtFwpV4AddrAndMask
+		for _, c := range f.conditions {
+			if c.fieldKey == cFWPM_CONDITION_IP_REMOTE_ADDRESS && c.condType == cFWP_V4_ADDR_MASK {
+				if r, ok := lanV4ByPtr[c.value]; ok {
+					out = append(out, r)
+				}
+			}
+		}
+		return out
+	}
+
+	recOn := &wfpRecorder{}
+	fwOn, err := enableWithBackend(recOn.backend(), TunRef{LUID: 0x0006000001000000, Name: "Yumi"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fwOn.Close()
+
+	for _, layer := range []windows.GUID{cFWPM_LAYER_ALE_AUTH_CONNECT_V4, cFWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4} {
+		var found bool
+		for _, f := range findFilters(recOn.filters, layer, cFWP_ACTION_PERMIT) {
+			ranges := extractV4Ranges(f)
+			if len(ranges) == 0 {
+				continue
+			}
+			found = true
+			if !matchesAny(ranges, "26.1.2.3") || !matchesAny(ranges, "100.64.1.2") {
+				t.Fatalf("layer %v LAN filter missing Radmin/CGNAT ranges: %+v", layer, ranges)
+			}
+		}
+		if !found {
+			t.Fatalf("layer %v missing IPv4 LAN permit filter when permitLAN=true", layer)
+		}
+	}
+
+	recOff := &wfpRecorder{}
+	fwOff, err := enableWithBackend(recOff.backend(), TunRef{LUID: 0x0006000001000000, Name: "Yumi"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fwOff.Close()
+
+	for _, layer := range []windows.GUID{cFWPM_LAYER_ALE_AUTH_CONNECT_V4, cFWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4} {
+		for _, f := range findFilters(recOff.filters, layer, cFWP_ACTION_PERMIT) {
+			if len(extractV4Ranges(f)) > 0 {
+				t.Fatalf("layer %v leaked IPv4 LAN permit filter when permitLAN=false: %+v", layer, f)
+			}
+		}
+	}
+}

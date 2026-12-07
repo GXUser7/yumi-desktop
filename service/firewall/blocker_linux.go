@@ -32,7 +32,7 @@ does immediately and [CleanupLeftovers] unwinds first thing.
 */
 
 const (
-	lanPermitV4 = "ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } accept"
+	lanPermitV4 = "ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 26.0.0.0/8 } accept"
 	lanPermitV6 = "ip6 daddr { fc00::/7, fe80::/10 } accept"
 
 	nftCommandTimeout   = 15 * time.Second

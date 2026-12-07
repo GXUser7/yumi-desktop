@@ -19,12 +19,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	fdns "github.com/xtls/xray-core/features/dns"
 	frouting "github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 func TestLiveRouterAtomicReplaceSwitchesRoutesAndPreservesDirectTraffic(t *testing.T) {
@@ -861,3 +865,226 @@ func TestSupervisorLiveReloadPromotesUpdateDNSOnDNSHostsChangeAndRejectsTimeoutC
 func boolPtr(v bool) *bool { return &v }
 
 func dummyLiveCmd() *exec.Cmd { return &exec.Cmd{} }
+
+// tunLikeTCPConn mimics gVisor's *gonet.TCPConn: implements net.Conn and CloseWrite() error,
+// does NOT implement syscall.Conn (so xray-core's buf.NewWriter returns *buf.SequentialWriter),
+// and tracks half-close write shutdown independently of the read side.
+type tunLikeTCPConn struct {
+	r               *io.PipeReader
+	w               *io.PipeWriter
+	closeWriteCount atomic.Int32
+}
+
+func newTunLikeTCPPair() (tunSide *tunLikeTCPConn, appSide *tunLikeTCPConn) {
+	r1, w1 := io.Pipe()
+	r2, w2 := io.Pipe()
+	return &tunLikeTCPConn{r: r1, w: w2}, &tunLikeTCPConn{r: r2, w: w1}
+}
+
+func (c *tunLikeTCPConn) Read(p []byte) (int, error)         { return c.r.Read(p) }
+func (c *tunLikeTCPConn) Write(p []byte) (int, error)        { return c.w.Write(p) }
+func (c *tunLikeTCPConn) CloseWrite() error                  { c.closeWriteCount.Add(1); return c.w.Close() }
+func (c *tunLikeTCPConn) Close() error                       { _ = c.w.Close(); return c.r.Close() }
+func (c *tunLikeTCPConn) LocalAddr() net.Addr                { return &net.TCPAddr{IP: net.IPv4(172, 31, 255, 1), Port: 48010} }
+func (c *tunLikeTCPConn) RemoteAddr() net.Addr               { return &net.TCPAddr{IP: net.IPv4(172, 31, 255, 2), Port: 50000} }
+func (c *tunLikeTCPConn) SetDeadline(time.Time) error        { return nil }
+func (c *tunLikeTCPConn) SetReadDeadline(time.Time) error    { return nil }
+func (c *tunLikeTCPConn) SetWriteDeadline(time.Time) error   { return nil }
+
+type recordingDispatcher struct {
+	frouting.Dispatcher
+	lastLink *transport.Link
+}
+
+func (d *recordingDispatcher) DispatchLink(_ context.Context, _ xnet.Destination, link *transport.Link) error {
+	d.lastLink = link
+	return nil
+}
+
+func TestCloseWriteDispatcherPropagatesTCPFINWithoutWaitingForUplinkOnly(t *testing.T) {
+	// Unit check: TCP wraps *buf.SequentialWriter (including *stat.CounterConnection) idempotently,
+	// while UDP is never wrapped.
+	tunSide, appSide := newTunLikeTCPPair()
+	defer tunSide.Close()
+	defer appSide.Close()
+	counted := &stat.CounterConnection{Connection: tunSide}
+	seqWriter := buf.NewWriter(counted)
+	if _, ok := seqWriter.(*buf.SequentialWriter); !ok {
+		t.Fatalf("expected *buf.SequentialWriter for non-syscall.Conn TCP conn, got %T", seqWriter)
+	}
+	rec := &recordingDispatcher{}
+	disp := &closeWriteDispatcher{inner: rec}
+
+	udpLink := &transport.Link{Writer: seqWriter}
+	if err := disp.DispatchLink(context.Background(), xnet.UDPDestination(xnet.LocalHostIP, 53), udpLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, closable := rec.lastLink.Writer.(common.Closable); closable {
+		t.Fatal("UDP link.Writer must not be wrapped with CloseWrite")
+	}
+
+	tcpLink := &transport.Link{Writer: seqWriter}
+	if err := disp.DispatchLink(context.Background(), xnet.TCPDestination(xnet.LocalHostIP, 48010), tcpLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, closable := rec.lastLink.Writer.(common.Closable); !closable {
+		t.Fatal("TCP link.Writer was not wrapped as common.Closable")
+	}
+	if err := common.Close(rec.lastLink.Writer); err != nil {
+		t.Fatal(err)
+	}
+	if err := common.Close(rec.lastLink.Writer); err != nil {
+		t.Fatal(err)
+	}
+	if got := tunSide.closeWriteCount.Load(); got != 1 {
+		t.Fatalf("expected CloseWrite called once idempotently, got %d", got)
+	}
+
+	// E2E check through a real Xray core.Instance with uplinkOnly=5s.
+	doc := obj{
+		"log": obj{"loglevel": "none"},
+		"policy": obj{
+			"levels": obj{"0": obj{"connIdle": 60, "uplinkOnly": 5, "downlinkOnly": 5}},
+		},
+		"outbounds": []obj{
+			{"tag": "direct", "protocol": "freedom"},
+		},
+		"routing": obj{
+			"rules": []obj{{"type": "field", "network": "tcp,udp", "outboundTag": "direct"}},
+		},
+	}
+	rawDoc, _ := json.Marshal(doc)
+	cfg, err := serial.LoadJSONConfig(bytes.NewReader(rawDoc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := installLiveFeatures(cfg); err != nil {
+		t.Fatal(err)
+	}
+	instance, err := core.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+	if err := instance.Start(); err != nil {
+		t.Fatal(err)
+	}
+	realDisp := instance.GetFeature(frouting.DispatcherType()).(frouting.Dispatcher)
+
+	t.Run("server close sends immediate FIN without waiting for uplinkOnly", func(t *testing.T) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		const wantResp = "RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			tmp := make([]byte, 64)
+			_, _ = conn.Read(tmp)
+			_, _ = io.WriteString(conn, wantResp)
+		}()
+
+		port := ln.Addr().(*net.TCPAddr).Port
+		tunConn, clientConn := newTunLikeTCPPair()
+		defer clientConn.Close()
+		countedConn := &stat.CounterConnection{Connection: tunConn}
+
+		dispatchDone := make(chan error, 1)
+		go func() {
+			defer tunConn.Close()
+			link := &transport.Link{
+				Reader: &buf.TimeoutWrapperReader{Reader: buf.NewReader(countedConn)},
+				Writer: buf.NewWriter(countedConn),
+			}
+			dispatchDone <- realDisp.DispatchLink(context.Background(), xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(port)), link)
+		}()
+
+		start := time.Now()
+		if _, err := io.WriteString(clientConn, "OPTIONS rtsp://127.0.0.1:48010 RTSP/1.0\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		// Client does NOT close its write side yet (matching Moonlight/Artemis RTSP behavior).
+		resp, err := io.ReadAll(clientConn)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("client ReadAll failed: %v", err)
+		}
+		if string(resp) != wantResp {
+			t.Fatalf("got %q, want %q", string(resp), wantResp)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("FIN stalled waiting for uplinkOnly=5s (elapsed=%v)", elapsed)
+		}
+		_ = clientConn.Close()
+		select {
+		case <-dispatchDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("DispatchLink did not finish after client closed")
+		}
+	})
+
+	t.Run("genuine half-close preserves client uplink after server FIN", func(t *testing.T) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		serverRead := make(chan string, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			tcpConn := conn.(*net.TCPConn)
+			_, _ = io.WriteString(tcpConn, "hello-half-close")
+			_ = tcpConn.CloseWrite()
+			rest, _ := io.ReadAll(tcpConn)
+			serverRead <- string(rest)
+		}()
+
+		port := ln.Addr().(*net.TCPAddr).Port
+		tunConn, clientConn := newTunLikeTCPPair()
+		defer clientConn.Close()
+		dispatchDone := make(chan error, 1)
+		go func() {
+			defer tunConn.Close()
+			link := &transport.Link{
+				Reader: &buf.TimeoutWrapperReader{Reader: buf.NewReader(tunConn)},
+				Writer: buf.NewWriter(tunConn),
+			}
+			dispatchDone <- realDisp.DispatchLink(context.Background(), xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(port)), link)
+		}()
+
+		start := time.Now()
+		got, err := io.ReadAll(clientConn)
+		elapsed := time.Since(start)
+		if err != nil || string(got) != "hello-half-close" || elapsed >= 2*time.Second {
+			t.Fatalf("half-close read failed: got=%q err=%v elapsed=%v", string(got), err, elapsed)
+		}
+		// Write uplink data AFTER receiving server FIN, then close.
+		if _, err := io.WriteString(clientConn, "client-after-fin"); err != nil {
+			t.Fatalf("client write after server FIN failed: %v", err)
+		}
+		_ = clientConn.CloseWrite()
+		select {
+		case uploaded := <-serverRead:
+			if uploaded != "client-after-fin" {
+				t.Fatalf("server received %q, want %q", uploaded, "client-after-fin")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("server did not receive uplink bytes after half-close")
+		}
+		_ = clientConn.Close()
+		select {
+		case <-dispatchDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("DispatchLink did not finish after half-close completion")
+		}
+	})
+}

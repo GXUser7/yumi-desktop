@@ -70,8 +70,8 @@ func pfRules(ref TunRef, lan bool) (string, error) {
 	b.WriteString("pass quick inet6 proto ipv6-icmp icmp6-type { routersol, routeradv, neighbrsol, neighbradv }\n")
 	b.WriteString("block drop out quick proto { tcp, udp } from any to any port { 53, 853, 5355 }\n")
 	if lan {
-		b.WriteString("pass out quick inet to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }\n")
-		b.WriteString("pass in quick inet from { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }\n")
+		b.WriteString("pass out quick inet to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 26.0.0.0/8 }\n")
+		b.WriteString("pass in quick inet from { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 26.0.0.0/8 }\n")
 		b.WriteString("pass out quick inet6 to { fc00::/7, fe80::/10 }\npass in quick inet6 from { fc00::/7, fe80::/10 }\n")
 	}
 	b.WriteString("block drop quick all\n")

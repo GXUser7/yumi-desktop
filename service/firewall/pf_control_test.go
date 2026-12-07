@@ -161,8 +161,16 @@ func TestPFRulesPermitTunnelLoopbackAndLANAheadOfTheFinalBlock(t *testing.T) {
 	if idxLAN := strings.Index(rules, "pass out quick inet to"); idxLAN < 0 || idxBlockName >= idxLAN {
 		t.Fatalf("DNS/DoT/LLMNR block rule must precede LAN pass rules:\n%s", rules)
 	}
+	for _, want := range []string{
+		"pass out quick inet to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 26.0.0.0/8 }",
+		"pass in quick inet from { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 26.0.0.0/8 }",
+	} {
+		if !strings.Contains(rules, want) {
+			t.Fatalf("PF LAN pass rules missing Radmin/CGNAT range %q:\n%s", want, rules)
+		}
+	}
 	without, _ := pfRules(TunRef{Name: "utun69"}, false)
-	if strings.Contains(without, "192.168.0.0/16") {
+	if strings.Contains(without, "192.168.0.0/16") || strings.Contains(without, "100.64.0.0/10") || strings.Contains(without, "26.0.0.0/8") {
 		t.Fatal("LAN bypass ignored its setting")
 	}
 	if !strings.Contains(without, blockNameRule) {

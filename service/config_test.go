@@ -388,3 +388,65 @@ func TestServerCountryValidation(t *testing.T) {
 		t.Fatal("accepted a bad country")
 	}
 }
+
+func TestBypassLANIncludesRadminAndCGNATInTunAndProxyConfigs(t *testing.T) {
+	findLANRule := func(rules []obj) (int, []string) {
+		for i, rule := range rules {
+			ips, ok := rule["ip"].([]string)
+			if ok && outbound(rule) == "direct" && slices.Contains(ips, "192.168.0.0/16") {
+				return i, ips
+			}
+		}
+		return -1, nil
+	}
+
+	reqOn := fixture()
+	reqOn.Options.BypassLAN = true
+	tunDoc := buildConfig(reqOn, 19090, "u", "p", false)
+	parse(t, tunDoc)
+	tunRules := tunDoc["routing"].(obj)["rules"].([]obj)
+	tunBlockIdx := -1
+	for i, rule := range tunRules {
+		if ips, ok := rule["ip"].([]string); ok && outbound(rule) == "block" && slices.Contains(ips, tunSubnetV4) {
+			tunBlockIdx = i
+			break
+		}
+	}
+	lanIdx, lanIPs := findLANRule(tunRules)
+	if tunBlockIdx < 0 || lanIdx <= tunBlockIdx {
+		t.Fatalf("expected LAN direct rule after TUN subnet block rule (block=%d lan=%d)", tunBlockIdx, lanIdx)
+	}
+	for _, want := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "26.0.0.0/8", "fc00::/7", "fe80::/10"} {
+		if !slices.Contains(lanIPs, want) {
+			t.Fatalf("TUN BypassLAN rule missing %q: %v", want, lanIPs)
+		}
+	}
+
+	proxyDoc := buildProxyConfig(reqOn, 18080, 18081, 18082, "u", "p", false)
+	parse(t, proxyDoc)
+	proxyIdx, proxyIPs := findLANRule(proxyDoc["routing"].(obj)["rules"].([]obj))
+	if proxyIdx < 0 {
+		t.Fatal("proxy config missing BypassLAN direct rule")
+	}
+	for _, want := range []string{"100.64.0.0/10", "26.0.0.0/8"} {
+		if !slices.Contains(proxyIPs, want) {
+			t.Fatalf("proxy BypassLAN rule missing %q: %v", want, proxyIPs)
+		}
+	}
+
+	reqOff := fixture()
+	reqOff.Options.BypassLAN = false
+	for name, doc := range map[string]obj{
+		"tun":   buildConfig(reqOff, 19090, "u", "p", false),
+		"proxy": buildProxyConfig(reqOff, 18080, 18081, 18082, "u", "p", false),
+	} {
+		parse(t, doc)
+		encoded, _ := json.Marshal(doc)
+		text := string(encoded)
+		for _, cidr := range []string{"26.0.0.0/8", "100.64.0.0/10"} {
+			if strings.Contains(text, cidr) {
+				t.Fatalf("%s config leaked %s when BypassLAN=false", name, cidr)
+			}
+		}
+	}
+}

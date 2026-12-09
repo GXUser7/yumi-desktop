@@ -110,11 +110,13 @@ class DesktopModel(
         val nodes: List<ProxyNode> = emptyList(),
         val initialCompleted: Int = 0,
         val totalCount: Int = nodes.size,
+        val isAutoContinuation: Boolean = false,
     )
     private data class ConnectResolution(
         val node: ProxyNode,
         val remainingToSweep: List<ProxyNode> = emptyList(),
         val sweepTotal: Int = 0,
+        val checkContinuation: Boolean = false,
     )
     private val pingRequests = MutableStateFlow(PingRequest())
     private var connectionProbe: Job? = null
@@ -152,6 +154,7 @@ class DesktopModel(
             streamIpc = streamIpc,
             requestIpc = { req -> backend.request(req) },
             onResult = onResult,
+            onTrace = { logs.trace(PROBE_TAG, it) },
         )
     }
     private val latencyTester = LatencyTester(
@@ -160,6 +163,7 @@ class DesktopModel(
         coreProber = coreProber,
         isTunnelRunning = { status.value.state == "connected" },
         resolveCoreInKotlin = false,
+        onTrace = { logs.trace(PING_TAG, it) },
     )
     private suspend fun probeSingle(node: ProxyNode, mode: PingMode): LatencyResult =
         measureLatency?.invoke(node, mode)
@@ -182,11 +186,23 @@ class DesktopModel(
                 pinging.value = true
                 pingProgress.value = baseCompleted to total
                 try {
-                    measureServers(request.nodes, initialCompleted = baseCompleted, totalCount = total)
+                    measureServers(
+                        nodes = request.nodes,
+                        initialCompleted = baseCompleted,
+                        totalCount = total,
+                        isAutoContinuation = request.isAutoContinuation,
+                    )
                     completedPingSequence.value = request.sequence
                 }
                 catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { message.value = text("Не удалось измерить задержку.", "Could not measure latency.") }
+                catch (e: Exception) {
+                    logs.trace(
+                        PING_TAG,
+                        "sweep: failed error=${e::class.simpleName} targets=${request.nodes.size} " +
+                            "autoContinuation=${request.isAutoContinuation}",
+                    )
+                    message.value = text("Не удалось измерить задержку.", "Could not measure latency.")
+                }
                 finally {
                     pinging.value = false
                     pingProgress.value = null
@@ -595,6 +611,10 @@ class DesktopModel(
             if (status.value.state in listOf("connected", "connecting")) {
                 cancelPendingSwitchesAndApplies()
                 resetFailoverSession()
+                if (pingRequests.value.isAutoContinuation && pinging.value) {
+                    logs.trace(PING_TAG, "continuation: cancelled reason=disconnect")
+                    cancelPing()
+                }
                 updateStatus(backend.request(ServiceRequest(command = "disconnect")))
             } else connectSelected()
         }
@@ -602,17 +622,57 @@ class DesktopModel(
     private suspend fun connectSelected(silentWhenEmpty: Boolean = false) {
         val resolved = resolveForConnect(silentWhenEmpty) ?: return
         connectNode(resolved.node)
-        if (resolved.remainingToSweep.isNotEmpty() && status.value.state != "unavailable" && !pinging.value) {
-            val total = resolved.sweepTotal.coerceAtLeast(resolved.remainingToSweep.size)
-            val alreadyDone = (total - resolved.remainingToSweep.size).coerceAtLeast(0)
-            pingRequests.update {
-                PingRequest(
-                    sequence = it.sequence + 1,
-                    nodes = resolved.remainingToSweep,
-                    initialCompleted = alreadyDone,
-                    totalCount = total,
+        if (!resolved.checkContinuation) return
+
+        val currentSettings = settings.value
+        if (!currentSettings.autoSelectFastest) return
+        val currentFiltered = ServerFilter.filterNodes(profiles.nodes, currentSettings)
+            .filter { it.settings != ProxySettings.Direct }
+        val targets = reconcileDesktopContinuationTargets(
+            queued = resolved.remainingToSweep,
+            currentFiltered = currentFiltered,
+            latencies = profiles.state.value.latencies,
+            nowMillis = clock(),
+        )
+        if (targets.isEmpty()) {
+            if (resolved.remainingToSweep.isNotEmpty()) {
+                logs.trace(
+                    PING_TAG,
+                    "continuation: skipped reason=no_live_targets queued=${resolved.remainingToSweep.size} " +
+                        "filtered=${currentFiltered.size}",
                 )
             }
+            return
+        }
+        val stateNow = status.value.state
+        if (stateNow !in listOf("connected", "connecting")) {
+            logs.trace(PING_TAG, "continuation: skipped reason=tunnel_$stateNow targets=${targets.size}")
+            return
+        }
+        val replacingAuto = pinging.value && pingRequests.value.isAutoContinuation
+        if (pinging.value && !replacingAuto) {
+            logs.trace(PING_TAG, "continuation: skipped reason=manual_ping_running targets=${targets.size}")
+            return
+        }
+        val queuedIds = resolved.remainingToSweep.mapTo(HashSet(resolved.remainingToSweep.size * 2)) { it.id }
+        val addedFromRefresh = targets.count { it.id !in queuedIds }
+        val total = maxOf(resolved.sweepTotal, currentFiltered.size, targets.size)
+        val alreadyDone = (total - targets.size).coerceAtLeast(0)
+        logs.trace(
+            PING_TAG,
+            "continuation: started queued=${resolved.remainingToSweep.size} targets=${targets.size} " +
+                "addedFromRefresh=$addedFromRefresh total=$total alreadyDone=$alreadyDone " +
+                "mode=${currentSettings.pingMode}" +
+                if (replacingAuto) " replaced=true" else "",
+        )
+        pingRequests.update {
+            PingRequest(
+                sequence = it.sequence + 1,
+                nodes = targets,
+                initialCompleted = alreadyDone,
+                totalCount = total,
+                isAutoContinuation = true,
+            )
         }
     }
 
@@ -639,6 +699,13 @@ class DesktopModel(
             .filter { it.settings != ProxySettings.Direct }
         if (candidates.isEmpty()) {
             logs.warn(R.string.log_autoselect_no_filtered)
+            logs.trace(
+                AUTO_SELECT_TAG,
+                "resolve: no filtered candidates total=${nodes.size} " +
+                    "protocols=${currentSettings.serverFilterProtocols.size} " +
+                    "countries=${currentSettings.serverFilterCountries.size} " +
+                    "countryMode=${currentSettings.serverFilterCountryMode}",
+            )
             if (!silentWhenEmpty) {
                 message.value = strings.get(R.string.error_no_filtered_servers)
             }
@@ -647,20 +714,77 @@ class DesktopModel(
 
         if (candidates.size == 1) {
             val only = candidates.first()
+            val staleOrMissing = unmeasuredOrStaleCandidates(candidates, clock())
+            logs.trace(
+                AUTO_SELECT_TAG,
+                "resolve: single candidate fresh=${staleOrMissing.isEmpty()} " +
+                    "continuation=${staleOrMissing.size} mode=${currentSettings.pingMode} " +
+                    "failover=${currentSettings.autoFailover}",
+            )
             if (only.id != chosen.id) {
                 logs.info(R.string.log_autoselect, only.name)
                 profiles.selectNode(only.id)
             }
-            return ConnectResolution(only)
+            return ConnectResolution(
+                node = only,
+                remainingToSweep = staleOrMissing,
+                sweepTotal = if (staleOrMissing.isNotEmpty()) 1 else 0,
+                checkContinuation = true,
+            )
         }
 
         var activeCandidates = candidates
         var activeChosen = chosen
         var remainingToSweep: List<ProxyNode> = emptyList()
         var sweepTotal = 0
-        val fastest = fastestFreshNode(activeCandidates) ?: run {
+        val resolveNow = clock()
+        val cachedFastest = fastestFreshNode(activeCandidates, resolveNow)
+        val fastest = if (cachedFastest != null) {
+            // A single fresh latency (for example from tunnelMonitor updating the connected node,
+            // failover sampling, or a subscription refresh that kept one old node) lets connect
+            // proceed immediately, but must still schedule the remaining unmeasured/stale filtered
+            // candidates so no rows stay permanently blank.
+            val latencies = profiles.state.value.latencies
+            val freshEnough = resolveNow - AUTO_SELECT_FRESH_WINDOW_MILLIS
+            var freshOk = 0
+            var freshFail = 0
+            var unmeasured = 0
+            var stale = 0
+            for (candidate in activeCandidates) {
+                val result = latencies[candidate.id]
+                when {
+                    result == null -> unmeasured++
+                    result.measuredAtEpochMillis < freshEnough -> stale++
+                    result.failed -> freshFail++
+                    else -> freshOk++
+                }
+            }
+            val staleOrMissing = unmeasuredOrStaleCandidates(activeCandidates, resolveNow)
+            if (staleOrMissing.isNotEmpty()) {
+                remainingToSweep = prioritizeAutoSelectSweepOrder(staleOrMissing, activeChosen)
+                sweepTotal = activeCandidates.size
+            }
+            logs.trace(
+                AUTO_SELECT_TAG,
+                "resolve: cache-hit candidates=${activeCandidates.size} freshOk=$freshOk " +
+                    "freshFail=$freshFail unmeasured=$unmeasured stale=$stale " +
+                    "continuation=${remainingToSweep.size} mode=${currentSettings.pingMode} " +
+                    "failover=${currentSettings.autoFailover}",
+            )
+            cachedFastest
+        } else {
+            if (pingRequests.value.isAutoContinuation && pinging.value) {
+                logs.trace(PING_TAG, "continuation: cancelled reason=wave1_start")
+                cancelPing()
+            }
             val ordered = prioritizeAutoSelectSweepOrder(activeCandidates, activeChosen)
             logs.info(R.string.log_autoselect_measuring, ordered.size)
+            logs.trace(
+                AUTO_SELECT_TAG,
+                "resolve: wave1 start candidates=${activeCandidates.size} ordered=${ordered.size} " +
+                    "budget=${sweepBudgetMillis}ms mode=${currentSettings.pingMode} " +
+                    "failover=${currentSettings.autoFailover}",
+            )
             val markedConnecting = status.value.state !in listOf("connected", "connecting", "disconnecting")
             if (markedConnecting) {
                 // Transition to "connecting" before the quick ping sweep so the UI shows busy feedback
@@ -669,7 +793,11 @@ class DesktopModel(
             }
             var keepConnecting = false
             try {
+                val waveStarted = monotonicMillis()
                 val measured = measureCandidateBatch(ordered, budgetMillis = sweepBudgetMillis)
+                val waveElapsed = (monotonicMillis() - waveStarted).coerceAtLeast(0L)
+                val okCount = measured.values.count { !it.failed && it.millis > 0 }
+                val failCount = measured.size - okCount
 
                 val refreshedNodes = profiles.nodes
                 if (refreshedNodes.isEmpty()) {
@@ -682,6 +810,7 @@ class DesktopModel(
                     .filter { it.settings != ProxySettings.Direct }
                 if (refreshedCandidates.isEmpty()) {
                     logs.warn(R.string.log_autoselect_no_filtered)
+                    logs.trace(AUTO_SELECT_TAG, "resolve: wave1 refreshed candidates became empty total=${refreshedNodes.size}")
                     if (!silentWhenEmpty) {
                         message.value = strings.get(R.string.error_no_filtered_servers)
                     }
@@ -695,6 +824,14 @@ class DesktopModel(
                     activeCandidates.filter { it.id !in orderedIds && it.id !in measured.keys }
                 sweepTotal = activeCandidates.size
                 val found = fastestFreshNode(activeCandidates)
+                logs.trace(
+                    AUTO_SELECT_TAG,
+                    "resolve: wave1 done ordered=${ordered.size} measured=${measured.size} " +
+                        "ok=$okCount fail=$failCount timedOut=${measured.size < ordered.size} " +
+                        "elapsed=${waveElapsed}ms refreshedCandidates=${activeCandidates.size} " +
+                        "continuation=${remainingToSweep.size} found=${found != null} " +
+                        "mode=${currentSettings.pingMode} failover=${currentSettings.autoFailover}",
+                )
                 keepConnecting = true
                 found
             } finally {
@@ -714,7 +851,21 @@ class DesktopModel(
             node = picked,
             remainingToSweep = remainingToSweep,
             sweepTotal = sweepTotal,
+            checkContinuation = true,
         )
+    }
+
+    internal fun unmeasuredOrStaleCandidates(
+        candidates: List<ProxyNode>,
+        nowMillis: Long = clock(),
+    ): List<ProxyNode> {
+        if (candidates.isEmpty()) return emptyList()
+        val latencies = profiles.state.value.latencies
+        val freshEnough = nowMillis - AUTO_SELECT_FRESH_WINDOW_MILLIS
+        return candidates.filter { node ->
+            val result = latencies[node.id]
+            result == null || result.measuredAtEpochMillis < freshEnough
+        }
     }
 
     internal fun fastestFreshNode(
@@ -853,6 +1004,7 @@ class DesktopModel(
         val candidates = FailoverGroup.sample(eligible)
         if (candidates.isEmpty()) {
             logs.warn(R.string.log_failover_nothing_to_swap, dead.name)
+            logs.trace(FAILOVER_TAG, "swap: no eligible candidates")
             failoverLastSwitchAtMillis = monotonicMillis()
             return
         }
@@ -862,13 +1014,16 @@ class DesktopModel(
             FailoverPolicy.CORE_URLTEST_BUDGET_MILLIS,
         )
         val fresh = measureCandidateBatch(candidates, budgetMillis = budget)
+        val okCount = fresh.values.count { !it.failed && it.millis > 0 }
         val winner = FailoverChoice.pick(candidates, fresh)
         if (winner == null) {
             logs.warn(R.string.log_failover_all_dead, dead.name)
+            logs.trace(FAILOVER_TAG, "swap: all dead sampled=${candidates.size} measured=${fresh.size} ok=$okCount")
             failoverLastSwitchAtMillis = monotonicMillis()
             return
         }
         val latencyMs = fresh[winner.id]?.millis ?: 0
+        logs.trace(FAILOVER_TAG, "swap: switching sampled=${candidates.size} measured=${fresh.size} ok=$okCount ms=$latencyMs")
         logs.info(R.string.log_failover_switching, winner.name, latencyMs.toString())
         val homeToRemember = if (
             failoverHomeNode == null &&
@@ -1267,7 +1422,7 @@ class DesktopModel(
         withBusy {
             when (val result = (fetchSubscription ?: subscriptionService::fetch).invoke(subscription)) {
                 is SubscriptionUpdate.Success -> if (profiles.state.value.subscriptions.any { it.id == subscription.id }) {
-                    profiles.applySubscriptionUpdate(
+                    val (added, removed) = profiles.applySubscriptionUpdate(
                         subscriptionId = subscription.id,
                         fetchedNodes = result.nodes,
                         userInfo = result.subscription.userInfo,
@@ -1279,10 +1434,16 @@ class DesktopModel(
                         supportUrl = result.subscription.supportUrl,
                     )
                     pruneStaleFailoverNodes()
+                    logs.trace(
+                        SUB_TAG,
+                        "refresh: ok nodes=${result.nodes.size} added=$added removed=$removed " +
+                            "latencies=${profiles.state.value.latencies.size}",
+                    )
                 }
                 is SubscriptionUpdate.Failure -> {
                     val errorText = result.message.ifBlank { text("Не удалось обновить подписку", "Subscription refresh failed") }
                     profiles.recordSubscriptionError(subscription.id, errorText, result.metadata)
+                    logs.trace(SUB_TAG, "refresh: failed")
                     if (notifyOnFailure) message.value = errorText
                 }
             }
@@ -1572,17 +1733,17 @@ class DesktopModel(
 
     fun searchServers(query: String) {
         serverQuery.value = query
-        if (pinging.value) ping()
+        if (pinging.value && !pingRequests.value.isAutoContinuation) ping()
     }
 
     fun setServerSourceFilter(sourceId: String?) {
         serverSourceFilter.value = sourceId
-        if (pinging.value) ping()
+        if (pinging.value && !pingRequests.value.isAutoContinuation) ping()
     }
 
     fun setServerAutoOnly(enabled: Boolean) {
         serverAutoOnly.value = enabled
-        if (pinging.value) ping()
+        if (pinging.value && !pingRequests.value.isAutoContinuation) ping()
     }
 
     fun setServerGroupByCountry(enabled: Boolean) {
@@ -1718,10 +1879,14 @@ class DesktopModel(
         nodes: List<ProxyNode>,
         initialCompleted: Int = 0,
         totalCount: Int = nodes.size,
+        isAutoContinuation: Boolean = false,
     ) = coroutineScope {
         val pending = java.util.concurrent.ConcurrentLinkedQueue<LatencyResult>()
         val completed = AtomicInteger(0)
-        val total = totalCount.coerceAtLeast(nodes.size)
+        val okCount = AtomicInteger(0)
+        val failCount = AtomicInteger(0)
+        var total = totalCount.coerceAtLeast(nodes.size)
+        val startedAt = monotonicMillis()
         fun flush() {
             val batch = buildList { while (true) add(pending.poll() ?: break) }
             if (batch.isNotEmpty()) {
@@ -1732,33 +1897,80 @@ class DesktopModel(
         }
         val writer = launch { while (isActive) { delay(250); flush() } }
         val mode = settings.value.pingMode
-        // A bounded worker pool also avoids creating thousands of waiting coroutines.
-        val remaining = java.util.concurrent.ConcurrentLinkedQueue(nodes)
-        try {
+        logs.trace(
+            PING_TAG,
+            "sweep: start targets=${nodes.size} initialCompleted=$initialCompleted total=$total " +
+                "mode=$mode autoContinuation=$isAutoContinuation",
+        )
+        suspend fun runPass(passNodes: List<ProxyNode>) {
+            if (passNodes.isEmpty()) return
+            val remaining = java.util.concurrent.ConcurrentLinkedQueue(passNodes)
             if (measureLatency == null && backend !is DemoBackend) {
-                latencyTester.measureAll(nodes, mode) { result ->
+                latencyTester.measureAll(passNodes, mode) { result ->
                     pending.add(result)
                     completed.incrementAndGet()
+                    if (result.failed) failCount.incrementAndGet() else okCount.incrementAndGet()
                 }
             } else {
-                List(minOf(16, nodes.size)) {
-                    launch {
-                        while (isActive) {
-                            val node = remaining.poll() ?: break
-                            val result = probeSingle(node, mode)
-                            ensureActive()
-                            pending.add(result)
-                            completed.incrementAndGet()
+                coroutineScope {
+                    List(minOf(16, passNodes.size)) {
+                        launch {
+                            while (isActive) {
+                                val node = remaining.poll() ?: break
+                                val result = probeSingle(node, mode)
+                                ensureActive()
+                                pending.add(result)
+                                completed.incrementAndGet()
+                                if (result.failed) failCount.incrementAndGet() else okCount.incrementAndGet()
+                            }
                         }
-                    }
-                }.joinAll()
+                    }.joinAll()
+                }
+            }
+        }
+        var cancelled = false
+        var followUpCount = 0
+        try {
+            runPass(nodes)
+            flush()
+            if (isAutoContinuation && isActive && settings.value.autoSelectFastest) {
+                val attemptedIds = nodes.mapTo(HashSet(nodes.size * 2)) { it.id }
+                val currentFiltered = ServerFilter.filterNodes(profiles.nodes, settings.value)
+                    .filter { it.settings != ProxySettings.Direct }
+                val latenciesNow = profiles.state.value.latencies
+                val newlyAdded = reconcileDesktopContinuationTargets(
+                    queued = emptyList(),
+                    currentFiltered = currentFiltered,
+                    latencies = latenciesNow,
+                    nowMillis = clock(),
+                    alreadyAttemptedIds = attemptedIds,
+                )
+                if (newlyAdded.isNotEmpty()) {
+                    followUpCount = newlyAdded.size
+                    total = maxOf(total, initialCompleted + completed.get() + newlyAdded.size)
+                    logs.trace(
+                        PING_TAG,
+                        "continuation: follow-up probing ${newlyAdded.size} newly visible unmeasured/stale nodes",
+                    )
+                    runPass(newlyAdded)
+                }
             }
             writer.cancelAndJoin()
             ensureActive()
             flush()
             profiles.flush()
+        } catch (e: CancellationException) {
+            cancelled = true
+            throw e
         } finally {
             writer.cancel()
+            val elapsedMillis = (monotonicMillis() - startedAt).coerceAtLeast(0L)
+            logs.trace(
+                PING_TAG,
+                "sweep: end targets=${nodes.size + followUpCount} followUp=$followUpCount " +
+                    "completed=${completed.get()} ok=${okCount.get()} fail=${failCount.get()} " +
+                    "cancelled=$cancelled autoContinuation=$isAutoContinuation elapsed=${elapsedMillis}ms",
+            )
             // Cancelled sweeps deliberately discard their unfinished batch.
         }
     }
@@ -1868,6 +2080,11 @@ class DesktopModel(
     }
 
     private companion object {
+        const val AUTO_SELECT_TAG = "YumiAutoSelect"
+        const val PING_TAG = "YumiPing"
+        const val PROBE_TAG = "YumiProbe"
+        const val FAILOVER_TAG = "YumiFailover"
+        const val SUB_TAG = "YumiSub"
         const val DEFAULT_SETTINGS_DEBOUNCE_MILLIS = 120L
         const val FAST_STATUS_POLL_MILLIS = 60L
         const val GEO_STATUS_POLL_MILLIS = 250L
@@ -1880,6 +2097,45 @@ class DesktopModel(
         val DefaultProbe = TunnelHealthProbe()
         val DefaultCheckTunnel: suspend (ProbeEndpoint) -> Boolean = { DefaultProbe.reachable(it) }
     }
+}
+
+/**
+ * Reconciles queued continuation candidates against the current live filtered node list and
+ * freshness window so subscription refreshes arriving between wave 1 and continuation start never
+ * leave rotated or newly added filtered servers unmeasured.
+ */
+internal fun reconcileDesktopContinuationTargets(
+    queued: List<ProxyNode>,
+    currentFiltered: List<ProxyNode>,
+    latencies: Map<String, LatencyResult>,
+    nowMillis: Long,
+    freshWindowMillis: Long = 30 * 60_000L,
+    alreadyAttemptedIds: Set<String> = emptySet(),
+): List<ProxyNode> {
+    if (currentFiltered.isEmpty()) return emptyList()
+    val freshEnough = nowMillis - freshWindowMillis
+    val filteredById = currentFiltered.associateBy { it.id }
+    val seen = HashSet<String>(currentFiltered.size * 2)
+    val result = ArrayList<ProxyNode>(currentFiltered.size)
+
+    fun needsProbe(nodeId: String): Boolean {
+        if (nodeId in alreadyAttemptedIds) return false
+        val existing = latencies[nodeId]
+        return existing == null || existing.measuredAtEpochMillis < freshEnough
+    }
+
+    for (node in queued) {
+        val live = filteredById[node.id] ?: continue
+        if (needsProbe(live.id) && seen.add(live.id)) {
+            result.add(live)
+        }
+    }
+    for (node in currentFiltered) {
+        if (needsProbe(node.id) && seen.add(node.id)) {
+            result.add(node)
+        }
+    }
+    return result
 }
 
 internal fun ServiceStatus.forUi(): ServiceStatus = copy(

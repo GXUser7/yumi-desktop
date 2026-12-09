@@ -237,7 +237,7 @@ class SubscriptionService(
                         ProviderProfileParser.routingFor(carried, byName).also { routing ->
                             logs.trace(
                                 "YumiSub",
-                                "${subscription.name}: provider routing for " +
+                                "subscription: provider routing for " +
                                     "${routing.byNode.size}/${carried.size} servers, " +
                                     "${routing.profiles.size} distinct",
                             )
@@ -317,7 +317,7 @@ class SubscriptionService(
             val extraNodes = parsedNodes.filter { it.group == null && it.hasJsonOnlyExtras() }
             logs.trace(
                 "YumiSub",
-                "${subscription.name}: documents by $how: " + when {
+                "subscription: documents by $how: " + when {
                     response == null -> "no answer"
                     response.code !in 200..299 -> "HTTP ${response.code}"
                     body !is SubscriptionBody.Nodes -> "not a server list"

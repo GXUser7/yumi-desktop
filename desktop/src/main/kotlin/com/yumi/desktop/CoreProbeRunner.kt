@@ -6,6 +6,7 @@ import com.yumi.desktop.model.ServiceRequest
 import com.yumi.desktop.model.ServiceStatus
 import com.yumi.desktop.platform.probeServiceExecutable
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -312,14 +313,25 @@ internal suspend fun runCoreProbeStream(
     streamMaxBytes: Int = PROBE_STREAM_BATCH_MAX_BYTES,
     batchMaxTargets: Int = PROBE_BATCH_MAX_TARGETS,
     batchMaxBytes: Int = PROBE_BATCH_MAX_BYTES,
+    onTrace: ((String) -> Unit)? = null,
 ) {
     if (spec.targets.isEmpty()) return
 
+    val startedAtNanos = System.nanoTime()
     val deliveredLock = Any()
     val delivered = HashSet<String>(spec.targets.size * 2)
+    val okCount = AtomicInteger(0)
+    val failCount = AtomicInteger(0)
+    var lastPath = "none"
+    fun trace(message: String) {
+        runCatching { onTrace?.invoke(message) }
+    }
     fun deliver(id: String, millis: Int?) {
         val first = synchronized(deliveredLock) { delivered.add(id) }
-        if (first) onResult(id, millis)
+        if (first) {
+            if (millis != null && millis > 0) okCount.incrementAndGet() else failCount.incrementAndGet()
+            onResult(id, millis)
+        }
     }
 
     fun undelivered(chunk: ProbeSpec): ProbeSpec {
@@ -343,9 +355,11 @@ internal suspend fun runCoreProbeStream(
         val pending = undelivered(chunk)
         if (pending.targets.isEmpty()) return
         val runner = cliRunner ?: run {
+            trace("coreProbe: legacy CLI unavailable, failing ${pending.targets.size} targets")
             emitMissing(pending)
             return
         }
+        lastPath = "cli"
         for (small in splitProbeBatches(pending, maxTargets = batchMaxTargets, maxBytes = batchMaxBytes)) {
             suspend fun probeSmall(sub: ProbeSpec) {
                 currentCoroutineContext().ensureActive()
@@ -357,6 +371,7 @@ internal suspend fun runCoreProbeStream(
                         emitMissing(left)
                     }
                     ProbeCliOutcome.ValidationError -> {
+                        trace("coreProbe: cli validation_error bisecting size=${left.targets.size}")
                         if (left.targets.size > 1) {
                             val mid = left.targets.size / 2
                             probeSmall(left.copy(targets = left.targets.subList(0, mid)))
@@ -365,7 +380,10 @@ internal suspend fun runCoreProbeStream(
                             emitMissing(left)
                         }
                     }
-                    ProbeCliOutcome.UnavailableOrTimedOut -> emitMissing(left)
+                    ProbeCliOutcome.UnavailableOrTimedOut -> {
+                        trace("coreProbe: cli unavailable_or_timeout size=${left.targets.size}")
+                        emitMissing(left)
+                    }
                 }
             }
             probeSmall(small)
@@ -384,9 +402,11 @@ internal suspend fun runCoreProbeStream(
             if (cliAvailable) runLegacyCli(pending) else emitMissing(pending)
             return
         }
+        lastPath = "cli_stream"
         when (runner(pending) { item -> deliver(item.id, item.millis.takeIf { it > 0 }) }) {
             ProbeStreamOutcome.Completed -> emitMissing(pending)
             ProbeStreamOutcome.ValidationError -> {
+                trace("coreProbe: cli_stream validation_error bisecting size=${pending.targets.size}")
                 if (pending.targets.size > 1) {
                     val mid = pending.targets.size / 2
                     runCliStream(pending.copy(targets = pending.targets.subList(0, mid)))
@@ -396,10 +416,14 @@ internal suspend fun runCoreProbeStream(
                 }
             }
             ProbeStreamOutcome.Unsupported -> {
+                trace("coreProbe: cli_stream unsupported, falling back to legacy CLI")
                 cliStreamAvailable = false
                 if (cliAvailable) runLegacyCli(pending) else emitMissing(pending)
             }
-            ProbeStreamOutcome.UnavailableOrTimedOut -> emitMissing(pending)
+            ProbeStreamOutcome.UnavailableOrTimedOut -> {
+                trace("coreProbe: cli_stream unavailable_or_timeout size=${pending.targets.size}")
+                emitMissing(pending)
+            }
         }
     }
 
@@ -407,6 +431,7 @@ internal suspend fun runCoreProbeStream(
         currentCoroutineContext().ensureActive()
         val pending = undelivered(chunk)
         if (pending.targets.isEmpty()) return
+        lastPath = "ipc_probe"
         for (small in splitProbeBatches(pending, maxTargets = batchMaxTargets, maxBytes = batchMaxBytes)) {
             if (!batchedIpcAvailable) break
             suspend fun probeSmall(sub: ProbeSpec) {
@@ -417,8 +442,9 @@ internal suspend fun runCoreProbeStream(
                     requestIpc(ServiceRequest(command = "probe", probe = left))
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     currentCoroutineContext().ensureActive()
+                    trace("coreProbe: ipc_probe exception=${e::class.simpleName} size=${left.targets.size}")
                     null
                 }
                 val results = reply?.probeResults
@@ -428,6 +454,7 @@ internal suspend fun runCoreProbeStream(
                     return
                 }
                 if (reply?.error in PROBE_TARGET_VALIDATION_ERRORS) {
+                    trace("coreProbe: ipc_probe validation_error=${reply?.error} bisecting size=${left.targets.size}")
                     if (left.targets.size > 1) {
                         val mid = left.targets.size / 2
                         probeSmall(left.copy(targets = left.targets.subList(0, mid)))
@@ -440,10 +467,15 @@ internal suspend fun runCoreProbeStream(
                 if (reply == null || reply.state == "unavailable" || reply.error == "unknown_command" ||
                     reply.error == null
                 ) {
+                    trace(
+                        "coreProbe: ipc_probe disabled state=${reply?.state ?: "null"} " +
+                            "error=${reply?.error ?: "-"} size=${left.targets.size}",
+                    )
                     batchedIpcAvailable = false
                     return
                 }
                 // Transient/non-validation failure on this small batch: fall through to CLI for it.
+                trace("coreProbe: ipc_probe error=${reply.error} size=${left.targets.size}, falling back to CLI")
                 runCliStream(left)
             }
             probeSmall(small)
@@ -462,6 +494,7 @@ internal suspend fun runCoreProbeStream(
         if (streamIpcAvailable) {
             val streamer = streamIpc
             if (streamer != null) {
+                lastPath = "ipc_stream"
                 var streamedAny = false
                 val reply = try {
                     streamer(ServiceRequest(command = "probe_stream", probe = pending)) { item ->
@@ -470,8 +503,9 @@ internal suspend fun runCoreProbeStream(
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     currentCoroutineContext().ensureActive()
+                    trace("coreProbe: ipc_stream exception=${e::class.simpleName} size=${pending.targets.size}")
                     null
                 }
                 if (reply?.state == "ok" && reply.error == null) {
@@ -479,6 +513,7 @@ internal suspend fun runCoreProbeStream(
                     return
                 }
                 if (reply?.error in PROBE_TARGET_VALIDATION_ERRORS) {
+                    trace("coreProbe: ipc_stream validation_error=${reply?.error} bisecting size=${pending.targets.size}")
                     if (pending.targets.size > 1) {
                         val mid = pending.targets.size / 2
                         probeChunk(pending.copy(targets = pending.targets.subList(0, mid)))
@@ -490,12 +525,23 @@ internal suspend fun runCoreProbeStream(
                 }
                 when {
                     reply?.error == "unknown_command" -> {
+                        trace("coreProbe: ipc_stream unsupported, falling back to ipc_probe")
                         streamIpcAvailable = false
                     }
                     reply == null || reply.state == "unavailable" ||
                         (reply.error == null && reply.state != "ok" && !streamedAny) -> {
+                        trace(
+                            "coreProbe: ipc_stream unavailable state=${reply?.state ?: "null"} " +
+                                "error=${reply?.error ?: "-"} streamedAny=$streamedAny, falling back to CLI",
+                        )
                         streamIpcAvailable = false
                         batchedIpcAvailable = false
+                    }
+                    else -> {
+                        trace(
+                            "coreProbe: ipc_stream partial state=${reply.state} error=${reply.error ?: "-"} " +
+                                "streamedAny=$streamedAny",
+                        )
                     }
                 }
             } else {
@@ -513,8 +559,23 @@ internal suspend fun runCoreProbeStream(
     }
 
     val batches = splitProbeBatches(spec, maxTargets = streamMaxTargets, maxBytes = streamMaxBytes)
-    for (batch in batches) {
-        probeChunk(batch)
+    var cancelled = false
+    try {
+        for (batch in batches) {
+            probeChunk(batch)
+        }
+    } catch (e: CancellationException) {
+        cancelled = true
+        throw e
+    } finally {
+        val elapsedMillis = (System.nanoTime() - startedAtNanos) / 1_000_000L
+        val deliveredCount = synchronized(deliveredLock) { delivered.size }
+        trace(
+            "coreProbe: end targets=${spec.targets.size} delivered=$deliveredCount " +
+                "ok=${okCount.get()} fail=${failCount.get()} batches=${batches.size} " +
+                "path=$lastPath timeout=${spec.timeoutMillis}ms conc=${spec.concurrency} " +
+                "cancelled=$cancelled elapsed=${elapsedMillis}ms",
+        )
     }
 }
 

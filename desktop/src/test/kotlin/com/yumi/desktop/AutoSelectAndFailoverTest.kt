@@ -37,11 +37,25 @@ class AutoSelectAndFailoverTest {
         var downloadBytes = 0L
         var failNextConnect = false
         var crashNextHotSwapToState: String? = null
+        var onConnect: (() -> Unit)? = null
+        var forceConnectState: String? = null
 
         override suspend fun request(request: ServiceRequest): ServiceStatus {
             when (request.command) {
                 "connect" -> {
                     val requestedId = request.nodeId
+                    onConnect?.invoke()
+                    if (forceConnectState != null) {
+                        state = forceConnectState!!
+                        nodeId = null
+                        return ServiceStatus(
+                            state = state,
+                            nodeId = null,
+                            connectedAt = 0L,
+                            error = if (state == "failed") "connect_failed" else null,
+                            geoReady = true,
+                        )
+                    }
                     if (crashNextHotSwapToState != null && state == "connected") {
                         state = crashNextHotSwapToState!!
                         crashNextHotSwapToState = null
@@ -742,6 +756,356 @@ class AutoSelectAndFailoverTest {
             runCurrent()
             assertFalse(model.pinging.value)
             assertNull(model.pingProgress.value)
+        }
+    }
+
+    @Test fun autoSelectFastestCacheHitStillCompletesUnmeasuredAndStaleFilteredServersInBackground() = runTest {
+        val now = 40_000_000L
+        val freshAt = now - 60_000L
+        val staleAt = now - (30 * 60_000L) - 1L
+        val eligibleNodes = List(30) { idx ->
+            makeNode("DE", "Cache-${"%02d".format(idx)}", "198.51.103.${idx + 1}")
+        }
+        val excludedNl = List(4) { idx ->
+            makeNode("NL", "Excluded-${"%02d".format(idx)}", "198.51.104.${idx + 1}")
+        }
+        val probedIds = CopyOnWriteArrayList<String>()
+
+        // Exact scenario reported in GXUser7/yumi-desktop#5: 1 fresh server on top, 5 fresh failed,
+        // 5 stale, and 19 unmeasured in the middle.
+        val initialLatencies = buildMap {
+            put(eligibleNodes[0].id, LatencyResult(eligibleNodes[0].id, 35, freshAt, failed = false))
+            for (i in 1..5) {
+                put(eligibleNodes[i].id, LatencyResult(eligibleNodes[i].id, 0, freshAt, failed = true))
+            }
+            for (i in 6..10) {
+                put(eligibleNodes[i].id, LatencyResult(eligibleNodes[i].id, 70 + i, staleAt, failed = false))
+            }
+        }
+
+        withModel(
+            nodes = eligibleNodes + excludedNl,
+            settingsInit = {
+                it.copy(
+                    autoSelectFastest = true,
+                    autoFailover = true,
+                    serverFilterCountries = setOf("NL"),
+                    serverFilterCountryMode = CountryFilterMode.Exclude,
+                    serverSort = ServerSort.Latency,
+                )
+            },
+            latencies = initialLatencies,
+            measureLatency = { node, _ ->
+                probedIds.add(node.id)
+                delay(50)
+                val idx = eligibleNodes.indexOfFirst { it.id == node.id }
+                if (idx % 3 == 0) {
+                    LatencyResult(node.id, 0, now, failed = true)
+                } else {
+                    LatencyResult(node.id, 45 + idx, now, failed = false)
+                }
+            },
+            checkTunnel = { true },
+            clock = { now },
+        ) { model, backend ->
+            model.toggleConnection().join()
+            runCurrent()
+
+            assertEquals("connected", model.status.value.state)
+            assertEquals(listOf(eligibleNodes[0].id), backend.connects)
+            assertTrue(model.pinging.value, "Cache-hit connect must still launch background continuation for unmeasured/stale tail")
+            val progress = model.pingProgress.value
+            assertNotNull(progress)
+            assertEquals(30, progress.second)
+            assertTrue(progress.first in 6 until 30, "Progress should start from the 6 fresh servers, got $progress")
+
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertFalse(model.pinging.value)
+            assertNull(model.pingProgress.value)
+
+            val latencies = model.profiles.state.value.latencies
+            // Every eligible server now has a fresh measurement; excluded NL servers were never probed.
+            for (node in eligibleNodes) {
+                val r = latencies[node.id]
+                assertNotNull(r, "Server ${node.name} must have a measurement")
+                assertTrue(r.measuredAtEpochMillis >= freshAt, "Stale server ${node.name} must be refreshed")
+            }
+            for (blocked in excludedNl) {
+                assertTrue(blocked.id !in probedIds, "Excluded server must never be probed")
+                assertNull(latencies[blocked.id])
+            }
+            // Fresh servers (0..5) must NOT be redundantly re-probed by continuation.
+            for (i in 1..5) {
+                assertTrue(eligibleNodes[i].id !in probedIds, "Freshly failed server $i should not be re-probed")
+            }
+
+            // Diagnostic trace lines must be recorded in App logs without leaking server IPs or URLs.
+            val entries = model.logs.entries.value
+            assertTrue(entries.any { it.contains("T/YumiAutoSelect: resolve: cache-hit") && it.contains("continuation=24") })
+            assertTrue(entries.any { it.contains("T/YumiPing: continuation: started") })
+            assertTrue(entries.any { it.contains("T/YumiPing: sweep: end") && it.contains("autoContinuation=true") })
+            assertTrue(entries.none { it.contains("198.51.") }, "App logs must never leak server IP addresses")
+        }
+    }
+
+    @Test fun autoSelectFastestCacheHitSkipsContinuationWhenAllFilteredServersAreFresh() = runTest {
+        val now = 50_000_000L
+        val exactBoundary = now - (30 * 60_000L)
+        val n1 = makeNode("DE", "Fresh-1", "198.51.105.1")
+        val n2 = makeNode("DE", "Fresh-2", "198.51.105.2")
+        val probedIds = CopyOnWriteArrayList<String>()
+
+        withModel(
+            nodes = listOf(n1, n2),
+            settingsInit = { it.copy(autoSelectFastest = true, autoFailover = true) },
+            latencies = mapOf(
+                n1.id to LatencyResult(n1.id, 28, exactBoundary, failed = false),
+                n2.id to LatencyResult(n2.id, 0, exactBoundary, failed = true),
+            ),
+            measureLatency = { node, _ ->
+                probedIds.add(node.id)
+                LatencyResult(node.id, 10, now)
+            },
+            checkTunnel = { true },
+            clock = { now },
+        ) { model, backend ->
+            model.toggleConnection().join()
+            runCurrent()
+
+            assertEquals("connected", model.status.value.state)
+            assertEquals(listOf(n1.id), backend.connects)
+            assertFalse(model.pinging.value, "All filtered servers are fresh; continuation must not run")
+            // Only connectionProbe for n1 if any, never n2.
+            assertTrue(n2.id !in probedIds)
+        }
+    }
+
+    @Test fun reconcileDesktopContinuationTargetsIncludesNewlyRefreshedAndDropsRetiredNodes() {
+        val now = 60_000_000L
+        val freshAt = now - 10_000L
+        val staleAt = now - (30 * 60_000L) - 1L
+
+        val retired = makeNode("DE", "Retired", "198.51.106.1")
+        val fresh = makeNode("DE", "Fresh", "198.51.106.2")
+        val stale = makeNode("DE", "Stale", "198.51.106.3")
+        val queued = makeNode("DE", "Queued", "198.51.106.4")
+        val added = makeNode("DE", "Added", "198.51.106.5")
+
+        val targets = reconcileDesktopContinuationTargets(
+            queued = listOf(retired, fresh, queued, stale),
+            currentFiltered = listOf(fresh, stale, queued, added),
+            latencies = mapOf(
+                fresh.id to LatencyResult(fresh.id, 25, freshAt, failed = false),
+                stale.id to LatencyResult(stale.id, 80, staleAt, failed = false),
+            ),
+            nowMillis = now,
+        )
+
+        assertEquals(listOf(queued.id, stale.id, added.id), targets.map { it.id })
+        assertTrue(reconcileDesktopContinuationTargets(listOf(queued), emptyList(), emptyMap(), now).isEmpty())
+    }
+
+    @Test fun disconnectCancelsAutoContinuationAndReconnectWithExpandedFilterMeasuresAllNewTargets() = runTest {
+        val now = 70_000_000L
+        val deNodes = List(10) { idx -> makeNode("DE", "DE-$idx", "198.51.107.${idx + 1}") }
+        val nlNodes = List(5) { idx -> makeNode("NL", "NL-$idx", "198.51.108.${idx + 1}") }
+        val initialLatencies = mapOf(deNodes[0].id to LatencyResult(deNodes[0].id, 22, now - 5_000L, failed = false))
+
+        withModel(
+            nodes = deNodes + nlNodes,
+            settingsInit = {
+                it.copy(
+                    autoSelectFastest = true,
+                    autoFailover = true,
+                    serverFilterCountries = setOf("NL"),
+                    serverFilterCountryMode = CountryFilterMode.Exclude,
+                )
+            },
+            latencies = initialLatencies,
+            measureLatency = { node, _ ->
+                delay(500)
+                LatencyResult(node.id, 40, now, failed = false)
+            },
+            checkTunnel = { true },
+            clock = { now },
+        ) { model, _ ->
+            model.toggleConnection().join()
+            runCurrent()
+            assertTrue(model.pinging.value, "Connect #1 should launch auto-continuation for DE tail")
+
+            // Disconnect must cancel the running auto-continuation.
+            model.toggleConnection().join()
+            runCurrent()
+            assertEquals("disconnected", model.status.value.state)
+            assertFalse(model.pinging.value, "Disconnect must cancel active auto-continuation")
+            assertTrue(model.logs.entries.value.any { it.contains("continuation: cancelled reason=disconnect") })
+
+            // Remove Exclude NL filter and reconnect -> continuation must cover both DE tail and NL servers.
+            model.clearCountryFilter()
+            model.toggleConnection().join()
+            runCurrent()
+            assertTrue(model.pinging.value)
+
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertFalse(model.pinging.value)
+
+            val latencies = model.profiles.state.value.latencies
+            for (node in deNodes + nlNodes) {
+                assertNotNull(latencies[node.id], "Server ${node.name} must be measured after reconnect")
+            }
+        }
+    }
+
+    @Test fun uiSearchAndSourceFiltersDoNotAbortRunningAutoSelectContinuation() = runTest {
+        val now = 80_000_000L
+        val nodes = List(20) { idx -> makeNode("DE", "Server-${"%02d".format(idx)}", "198.51.109.${idx + 1}") }
+        val initialLatencies = mapOf(nodes[0].id to LatencyResult(nodes[0].id, 19, now - 5_000L, failed = false))
+
+        withModel(
+            nodes = nodes,
+            settingsInit = { it.copy(autoSelectFastest = true, autoFailover = true) },
+            latencies = initialLatencies,
+            measureLatency = { node, _ ->
+                delay(200)
+                LatencyResult(node.id, 55, now, failed = false)
+            },
+            checkTunnel = { true },
+            clock = { now },
+        ) { model, _ ->
+            model.toggleConnection().join()
+            runCurrent()
+            assertTrue(model.pinging.value)
+
+            // Typing in search or toggling UI-only view chips must NOT cancel background auto-continuation.
+            model.searchServers("Server-01")
+            model.setServerAutoOnly(true)
+            model.setServerSourceFilter("sub-1")
+            runCurrent()
+            assertTrue(model.pinging.value)
+
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertFalse(model.pinging.value)
+
+            val latencies = model.profiles.state.value.latencies
+            for (node in nodes) {
+                assertNotNull(latencies[node.id], "Server ${node.name} must finish measuring despite search query")
+            }
+        }
+    }
+
+    @Test fun refreshDuringConnectTriggersContinuationWhenInitialQueueWasEmptyAndLogsNonPiiRefreshTrace() = runTest {
+        val now = 90_000_000L
+        val old1 = makeNode("DE", "Old-1", "198.51.110.1")
+        val old2 = makeNode("DE", "Old-2", "198.51.110.2")
+        val rotated1 = makeNode("DE", "Rotated-1", "198.51.110.3")
+        val rotated2 = makeNode("DE", "Rotated-2", "198.51.110.4")
+        val sub = Subscription("sub-1", "PrivatePanelSecretName.example", "https://secret.example/sub/token123")
+
+        val dir = Files.createTempDirectory("yumi-refresh-race-test-").toFile()
+        val modelScope = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]))
+        try {
+            SettingsRepository(dir, modelScope).update {
+                it.copy(
+                    deviceId = "test",
+                    autoSelectFastest = true,
+                    autoFailover = true,
+                    subscriptionAutoUpdate = false,
+                    subscriptionUpdateOnStart = false,
+                )
+            }
+            val profiles = ProfileRepository(dir, modelScope)
+            profiles.addSubscription(sub)
+            profiles.addNodes(listOf(old1, old2))
+            profiles.recordLatencies(
+                listOf(
+                    LatencyResult(old1.id, 20, now - 5_000L, failed = false),
+                    LatencyResult(old2.id, 30, now - 5_000L, failed = false),
+                ),
+            )
+            profiles.flush()
+
+            val backend = MockBackend()
+            lateinit var modelRef: DesktopModel
+            backend.onConnect = {
+                // Simulate startup refresh completing mid-connectNode(), rotating in 2 new unmeasured servers.
+                modelRef.profiles.applySubscriptionUpdate(
+                    subscriptionId = "sub-1",
+                    fetchedNodes = listOf(old1, old2, rotated1, rotated2),
+                    userInfo = null,
+                    remoteTitle = null,
+                    webPageUrl = null,
+                )
+            }
+            val model = DesktopModel(
+                backend = backend,
+                directory = dir,
+                scope = modelScope,
+                measureLatency = { node, _ ->
+                    delay(50)
+                    LatencyResult(node.id, 44, now, failed = false)
+                },
+                checkTunnel = { true },
+                clock = { now },
+                monotonicMillis = { testScheduler.currentTime },
+                fetchSubscription = { s ->
+                    SubscriptionUpdate.Success(
+                        subscription = s,
+                        nodes = listOf(old1, old2, rotated1, rotated2),
+                        addedCount = 0,
+                        removedCount = 0,
+                    )
+                },
+            )
+            modelRef = model
+            try {
+                runCurrent()
+                model.toggleConnection().join()
+                runCurrent()
+                assertTrue(model.pinging.value, "Newly rotated servers arriving mid-connect must trigger continuation")
+
+                advanceTimeBy(2_000)
+                runCurrent()
+                assertFalse(model.pinging.value)
+                assertEquals(44, model.profiles.state.value.latencies[rotated1.id]?.millis)
+                assertEquals(44, model.profiles.state.value.latencies[rotated2.id]?.millis)
+
+                // Also verify refresh() logs non-PII YumiSub counts without leaking subscription name or URL.
+                model.refresh(sub)
+                val entries = model.logs.entries.value
+                assertTrue(entries.any { it.contains("T/YumiSub: refresh: ok nodes=4") })
+                assertTrue(entries.none { it.contains("PrivatePanelSecretName") || it.contains("token123") })
+            } finally {
+                model.close()
+            }
+        } finally {
+            modelScope.cancel()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun failedConnectSkipsAutoContinuationAndTracesTunnelState() = runTest {
+        val now = 95_000_000L
+        val n1 = makeNode("DE", "Fast-1", "198.51.111.1")
+        val n2 = makeNode("DE", "Blank-2", "198.51.111.2")
+
+        withModel(
+            nodes = listOf(n1, n2),
+            settingsInit = { it.copy(autoSelectFastest = true, autoFailover = true) },
+            latencies = mapOf(n1.id to LatencyResult(n1.id, 25, now - 5_000L, failed = false)),
+            measureLatency = { node, _ -> LatencyResult(node.id, 50, now, failed = false) },
+            clock = { now },
+        ) { model, backend ->
+            backend.forceConnectState = "failed"
+            model.toggleConnection().join()
+            runCurrent()
+
+            assertEquals("failed", model.status.value.state)
+            assertFalse(model.pinging.value, "Failed connect must not launch continuation sweep")
+            assertNull(model.profiles.state.value.latencies[n2.id])
+            assertTrue(model.logs.entries.value.any { it.contains("continuation: skipped reason=tunnel_failed") })
         }
     }
 }

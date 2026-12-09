@@ -1227,15 +1227,25 @@ func (s *supervisor) handle(r Request) Status {
 	}
 	if r.Command == "probe" {
 		snap := s.snapshot()
+		started := time.Now()
 		outbound, _ := s.resolveOutbound(r.Probe.OutboundAdapter)
 		ctx, cancel := context.WithTimeout(context.Background(), probeBatchBudget(*r.Probe))
 		results, err := runProbes(ctx, *r.Probe, outbound)
 		cancel()
+		elapsed := time.Since(started).Milliseconds()
 		if err != nil {
+			journalLine(fmt.Sprintf("probe: targets=%d failed=%s elapsed=%dms", len(r.Probe.Targets), detailOf(err), elapsed))
 			snap.Error = "probe_failed"
 			snap.Detail = detailOf(err)
 			return snap
 		}
+		okCount := 0
+		for _, item := range results {
+			if item.Millis > 0 {
+				okCount++
+			}
+		}
+		journalLine(fmt.Sprintf("probe: targets=%d ok=%d fail=%d elapsed=%dms", len(r.Probe.Targets), okCount, len(results)-okCount, elapsed))
 		snap.ProbeResults = results
 		return snap
 	}
@@ -1355,6 +1365,7 @@ func writeIPCFrame(conn net.Conn, payload []byte) error {
 }
 
 func serveProbeStream(conn net.Conn, s *supervisor, r Request) {
+	started := time.Now()
 	outbound, _ := s.resolveOutbound(r.Probe.OutboundAdapter)
 	ctx, cancel := context.WithTimeout(context.Background(), probeBatchBudget(*r.Probe))
 	defer cancel()
@@ -1375,6 +1386,7 @@ func serveProbeStream(conn net.Conn, s *supervisor, r Request) {
 	}()
 
 	var writeErr error
+	var streamed, okCount int
 	_, err := runProbesStreaming(ctx, *r.Probe, outbound, func(item ProbeResultItem) {
 		if writeErr != nil {
 			return
@@ -1387,15 +1399,25 @@ func serveProbeStream(conn net.Conn, s *supervisor, r Request) {
 		if wErr := writeIPCFrame(conn, payload); wErr != nil {
 			writeErr = wErr
 			cancel()
+			return
+		}
+		streamed++
+		if item.Millis > 0 {
+			okCount++
 		}
 	})
+	elapsed := time.Since(started).Milliseconds()
 	if writeErr != nil {
+		journalLine(fmt.Sprintf("probe_stream: targets=%d streamed=%d ok=%d writeErr=%s elapsed=%dms", len(r.Probe.Targets), streamed, okCount, detailOf(writeErr), elapsed))
 		return
 	}
 	finalFrame := ProbeStreamFrame{Version: 1, Done: true}
 	if err != nil {
 		finalFrame.Error = "probe_failed"
 		finalFrame.Detail = detailOf(err)
+		journalLine(fmt.Sprintf("probe_stream: targets=%d streamed=%d ok=%d failed=%s elapsed=%dms", len(r.Probe.Targets), streamed, okCount, detailOf(err), elapsed))
+	} else {
+		journalLine(fmt.Sprintf("probe_stream: targets=%d streamed=%d ok=%d fail=%d canceled=%t elapsed=%dms", len(r.Probe.Targets), streamed, okCount, streamed-okCount, ctx.Err() != nil, elapsed))
 	}
 	if payload, mErr := json.Marshal(finalFrame); mErr == nil {
 		_ = writeIPCFrame(conn, payload)

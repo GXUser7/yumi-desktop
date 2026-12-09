@@ -373,4 +373,40 @@ class CoreProbeRunnerTest {
         assertEquals(300, res3.size)
         assertTrue(res3.values.all { it == 52 })
     }
+
+    @Test fun coreProbeStreamEmitsFallbackAndCompletionTracesAndLogRepositoryRedactsUrls() = runBlocking {
+        val traces = CopyOnWriteArrayList<String>()
+        val results = LinkedHashMap<String, Int?>()
+        runCoreProbeStream(
+            spec = dummySpec(4),
+            streamIpc = { _, _ -> ServiceStatus(state = "failed", error = "unknown_command") },
+            requestIpc = { req ->
+                ServiceStatus(
+                    state = "disconnected",
+                    probeResults = req.probe!!.targets.mapIndexed { idx, t ->
+                        ProbeResultItem(t.id, if (idx == 0) 29 else -1)
+                    },
+                )
+            },
+            cliStreamRunner = null,
+            cliRunner = null,
+            onResult = { id, ms -> results[id] = ms },
+            onTrace = { traces.add(it) },
+        )
+
+        assertEquals(4, results.size)
+        assertTrue(traces.any { it.contains("ipc_stream unsupported, falling back to ipc_probe") })
+        assertTrue(traces.any { it.contains("coreProbe: end targets=4 delivered=4 ok=1 fail=3") })
+
+        val logs = com.mydrop.vpn.data.LogRepository()
+        logs.trace("YumiSub", "fetch failed for https://panel.example.com/sub/secret-token?u=1 status=502")
+        logs.trace("YumiProbe", "bad uri vless://secret-uuid@198.51.100.1:443?security=reality#PrivateName")
+        val lines = logs.entries.value
+        assertEquals(2, lines.size)
+        assertTrue(lines[0].contains("T/YumiSub:"), "Expected trace tag in App log entry, got: ${lines[0]}")
+        assertTrue(lines[0].contains("[redacted-url]"), "Expected URL to be redacted, got: ${lines[0]}")
+        assertFalse(lines[0].contains("secret-token"), "URL query/path must never leak into logs")
+        assertTrue(lines[1].contains("[redacted-uri]"), "Expected proxy URI to be redacted, got: ${lines[1]}")
+        assertFalse(lines[1].contains("secret-uuid") || lines[1].contains("PrivateName"))
+    }
 }

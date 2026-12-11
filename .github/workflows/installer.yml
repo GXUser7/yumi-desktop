@@ -156,8 +156,8 @@ jobs:
           test -f "dist/Yumi-Desktop-$VERSION-linux-amd64.rpm"
           test -f "dist/Yumi-Desktop-$VERSION-linux-amd64-portable.tar.gz"
           (cd dist && for s in *.sha256; do sha256sum -c "$s"; done)
-          dpkg-deb -c "dist/Yumi-Desktop-$VERSION-linux-amd64.deb" | grep -Eq '^-rwx.+yumi-service$'
-          tar -tzvf "dist/Yumi-Desktop-$VERSION-linux-amd64-portable.tar.gz" | grep -Eq '^-rwx.+yumi-service$'
+          dpkg-deb -c "dist/Yumi-Desktop-$VERSION-linux-amd64.deb" | grep -E '^-rwx.+yumi-service$'
+          tar -tzvf "dist/Yumi-Desktop-$VERSION-linux-amd64-portable.tar.gz" | grep -E '^-rwx.+yumi-service$'
       - name: Service races and isolated nftables syntax
         run: |
           go -C service test -race ./... -count=1

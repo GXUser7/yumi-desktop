@@ -15,6 +15,13 @@ import (
 const (
 	yumiPFAnchor         = "com.apple/yumi"
 	yumiPortablePFAnchor = "com.apple/yumi-portable"
+	defaultPFConfPath    = "/etc/pf.conf"
+)
+
+var (
+	pfComAppleAnchorRe = regexp.MustCompile(`(?m)^anchor "com\.apple/\*"(?:\s|$)`)
+	pfTokenRe          = regexp.MustCompile(`Token\s*:\s*([0-9]+)`)
+	pfNumericTokenRe   = regexp.MustCompile(`^[0-9]+$`)
 )
 
 type firewallCommand func(string, ...string) (string, error)
@@ -28,14 +35,45 @@ type pfRecovery struct {
 }
 type pfController struct {
 	sync.Mutex
-	run      firewallCommand
-	path     string
-	next     uint64
-	active   map[uint64]pfSpec
-	prevLAN  bool
-	token    string
-	bootID   string
-	portable bool
+	run         firewallCommand
+	readFile    func(string) ([]byte, error)
+	defaultConf string
+	path        string
+	next        uint64
+	active      map[uint64]pfSpec
+	prevLAN     bool
+	token       string
+	bootID      string
+	portable    bool
+}
+
+func hasNoActivePFRules(output string) bool {
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" ||
+			strings.EqualFold(trimmed, "No ALTQ support in kernel") ||
+			strings.EqualFold(trimmed, "ALTQ related functions disabled") ||
+			strings.HasPrefix(trimmed, "TRANSLATION RULES:") ||
+			strings.HasPrefix(trimmed, "FILTER RULES:") {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func (c *pfController) confPath() string {
+	if c.defaultConf != "" {
+		return c.defaultConf
+	}
+	return defaultPFConfPath
+}
+
+func (c *pfController) readConfigFile(path string) ([]byte, error) {
+	if c.readFile != nil {
+		return c.readFile(path)
+	}
+	return os.ReadFile(path)
 }
 
 func (c *pfController) isPortable() bool {
@@ -115,8 +153,22 @@ func (c *pfController) enable(ref TunRef, lan bool) (Firewall, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !regexp.MustCompile(`(?m)^anchor "com\.apple/\*"(?:\s|$)`).MatchString(root) {
-			return nil, errors.New("PF ruleset has no com.apple/* anchor; refusing to replace system firewall rules")
+		if !pfComAppleAnchorRe.MatchString(root) {
+			if hasNoActivePFRules(root) {
+				// PF ruleset is completely empty (never loaded or flushed): if stock /etc/pf.conf
+				// carries Apple's com.apple/* anchor, load it instead of failing Kill Switch.
+				confPath := c.confPath()
+				if confData, readErr := c.readConfigFile(confPath); readErr == nil && pfComAppleAnchorRe.Match(confData) {
+					if _, loadErr := c.run("", "-f", confPath); loadErr == nil {
+						if reloaded, srErr := c.run("", "-sr"); srErr == nil {
+							root = reloaded
+						}
+					}
+				}
+			}
+			if !pfComAppleAnchorRe.MatchString(root) {
+				return nil, errors.New("PF ruleset has no com.apple/* anchor (check /etc/pf.conf or custom firewall); refusing to replace system firewall rules")
+			}
 		}
 		// Persist before activation, and persist the enable token before loading blocking rules.
 		if err := c.save(); err != nil {
@@ -126,7 +178,7 @@ func (c *pfController) enable(ref TunRef, lan bool) (Firewall, error) {
 		if err != nil {
 			return nil, err
 		}
-		token := regexp.MustCompile(`Token\s*:\s*([0-9]+)`).FindStringSubmatch(out)
+		token := pfTokenRe.FindStringSubmatch(out)
 		if len(token) != 2 {
 			return nil, errors.New("pfctl did not return an enable token")
 		}
@@ -140,7 +192,7 @@ func (c *pfController) enable(ref TunRef, lan bool) (Firewall, error) {
 	anchor := c.anchor()
 	if _, err = c.run(rules, "-a", anchor, "-f", "-"); err != nil {
 		if first {
-			_ = c.cleanupLocked()
+			_ = c.cleanupLocked(false)
 		}
 		return nil, err
 	}
@@ -150,7 +202,7 @@ func (c *pfController) enable(ref TunRef, lan bool) (Firewall, error) {
 		// ordinary replacements preserve the current tunnel's established flows.
 		if _, err = c.run("", "-F", "states"); err != nil {
 			if first {
-				_ = c.cleanupLocked()
+				_ = c.cleanupLocked(false)
 			} else if prev, ok := c.latestActiveLocked(); ok {
 				if prevRules, rerr := pfRules(prev.ref, prev.lan); rerr == nil {
 					_, _ = c.run(prevRules, "-a", anchor, "-f", "-")
@@ -210,18 +262,21 @@ func (s *pfShield) Close() {
 		c.prevLAN = previous.lan
 		return
 	}
-	if c.cleanupLocked() == nil {
+	if c.cleanupLocked(false) == nil {
 		delete(c.active, s.id)
 	}
 }
 
-func (c *pfController) cleanupLocked() error {
+func (c *pfController) cleanupLocked(ignoreTokenErr bool) error {
 	if _, err := c.run("", "-a", c.anchor(), "-F", "rules"); err != nil {
 		return err
 	}
 	if c.token != "" {
 		if _, err := c.run("", "-X", c.token); err != nil {
-			return err
+			if !ignoreTokenErr {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "pf recovery: ignoring release error for token %s: %v\n", c.token, err)
 		}
 		c.token = ""
 	}
@@ -237,17 +292,15 @@ func (c *pfController) recover() error {
 	defer c.Unlock()
 	data, err := os.ReadFile(c.path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		fmt.Fprintf(os.Stderr, "pf recovery: failed to read %s: %v\n", c.path, err)
 	}
 	if err == nil {
 		var st pfRecovery
-		if err := json.Unmarshal(data, &st); err != nil {
-			return err
-		}
-		if st.Token != "" && !regexp.MustCompile(`^[0-9]+$`).MatchString(st.Token) {
-			return errors.New("invalid saved PF token")
-		}
-		if st.BootID == c.bootID {
+		if uerr := json.Unmarshal(data, &st); uerr != nil {
+			fmt.Fprintf(os.Stderr, "pf recovery: ignoring corrupt state file %s: %v\n", c.path, uerr)
+		} else if st.Token != "" && !pfNumericTokenRe.MatchString(st.Token) {
+			fmt.Fprintf(os.Stderr, "pf recovery: ignoring invalid saved PF token in %s\n", c.path)
+		} else if st.BootID == c.bootID {
 			c.token = st.Token
 		}
 	}
@@ -255,9 +308,9 @@ func (c *pfController) recover() error {
 		// Empty the legacy 1.0.x anchor without rewriting the root ruleset or disabling another
 		// application's PF session. A leftover empty anchor reference is harmless.
 		// Portable mode skips this so it never touches an installed Yumi instance's PF rules.
-		if _, err := c.run("", "-a", "com.yumi.shield", "-F", "rules"); err != nil {
-			return err
+		if _, ferr := c.run("", "-a", "com.yumi.shield", "-F", "rules"); ferr != nil {
+			fmt.Fprintf(os.Stderr, "pf recovery: ignoring legacy anchor flush error: %v\n", ferr)
 		}
 	}
-	return c.cleanupLocked()
+	return c.cleanupLocked(true)
 }

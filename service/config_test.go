@@ -450,3 +450,113 @@ func TestBypassLANIncludesRadminAndCGNATInTunAndProxyConfigs(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnAdapterCoversDarwinUtunRange(t *testing.T) {
+	for _, ours := range []string{"Yumi", "yumi", "YumiPort", "YumiPortable", "Yumi-123", "utun69", "utun70", "utun75", "utun89", "UTUN89"} {
+		if !ownAdapter(ours) {
+			t.Fatalf("ownAdapter(%q) = false, want true", ours)
+		}
+	}
+	for _, other := range []string{"", "en0", "Wi-Fi", "utun0", "utun68", "utun90", "utun069", "utun+69", "utun", "utunabc"} {
+		if ownAdapter(other) {
+			t.Fatalf("ownAdapter(%q) = true, want false", other)
+		}
+	}
+}
+
+func TestDarwinConfigUsesProtectedDefaultRoutesRemoteDNSAndNoProcessScan(t *testing.T) {
+	if got := tunDNSV4ForOS("darwin"); got != "172.31.255.1" {
+		t.Fatalf("darwin tunDNS = %q, want 172.31.255.1", got)
+	}
+	for _, goos := range []string{"windows", "linux"} {
+		if got := tunDNSV4ForOS(goos); got != "172.31.255.2" {
+			t.Fatalf("%s tunDNS = %q, want 172.31.255.2", goos, got)
+		}
+	}
+	if got := tunSystemRoutesForOS("darwin", false); !slices.Equal(got, []string{"0.0.0.0/0"}) {
+		t.Fatalf("darwin IPv4 routes = %v, want [0.0.0.0/0]", got)
+	}
+	if got := tunSystemRoutesForOS("darwin", true); !slices.Equal(got, []string{"0.0.0.0/0", "::/0"}) {
+		t.Fatalf("darwin dual-stack routes = %v, want [0.0.0.0/0 ::/0]", got)
+	}
+	if got := tunSystemRoutesForOS("windows", true); !slices.Equal(got, []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"}) {
+		t.Fatalf("windows routes = %v", got)
+	}
+
+	hijackOff := false
+	for _, ipv6 := range []bool{false, true} {
+		r := fixture()
+		r.Options.IPv6 = ipv6
+		r.Options.HijackDNS = &hijackOff
+		r.Options.Applications = nil
+		doc := buildConfigWithGeoForOS("darwin", r, 19090, "u", "p", false, false, geoCategories{}, "en0")
+		parse(t, doc)
+
+		tunSettings := doc["inbounds"].([]obj)[0]["settings"].(obj)
+		gotDNS := tunSettings["dns"].([]string)
+		if !slices.Equal(gotDNS, []string{"172.31.255.1"}) {
+			t.Fatalf("darwin tun-in dns = %v, want [172.31.255.1]", gotDNS)
+		}
+		gotRoutes := tunSettings["autoSystemRoutingTable"].([]string)
+		wantRoutes := []string{"0.0.0.0/0"}
+		if ipv6 {
+			wantRoutes = append(wantRoutes, "::/0")
+		}
+		if !slices.Equal(gotRoutes, wantRoutes) {
+			t.Fatalf("darwin routes (ipv6=%v) = %v, want %v", ipv6, gotRoutes, wantRoutes)
+		}
+
+		rules := doc["routing"].(obj)["rules"].([]obj)
+		foundDarwinDNSRule := false
+		for _, rule := range rules {
+			if outbound(rule) == "dns-out" {
+				if ips, ok := rule["ip"].([]string); ok && slices.Equal(ips, []string{"172.31.255.1/32"}) {
+					foundDarwinDNSRule = true
+				}
+			}
+			if rule["process"] != nil {
+				t.Fatalf("unexpected process rule injected on darwin when Applications is empty: %v", rule)
+			}
+		}
+		if !foundDarwinDNSRule {
+			t.Fatalf("darwin !hijackDNS rule did not target 172.31.255.1/32: %v", rules)
+		}
+	}
+
+	// Explicit user application rules still work on darwin.
+	rApps := fixture()
+	rApps.Options.Applications = []string{"Safari"}
+	docApps := buildConfigWithGeoForOS("darwin", rApps, 19090, "u", "p", false, false, geoCategories{}, "en0")
+	parse(t, docApps)
+	foundSafari := false
+	for _, rule := range docApps["routing"].(obj)["rules"].([]obj) {
+		if procs, ok := rule["process"].([]string); ok && slices.Contains(procs, "Safari") {
+			foundSafari = true
+		}
+	}
+	if !foundSafari {
+		t.Fatal("explicit application rule was dropped on darwin")
+	}
+
+	// Windows retains self-bypass process rule and 172.31.255.2 DNS rule.
+	rWin := fixture()
+	rWin.Options.HijackDNS = &hijackOff
+	rWin.Options.Applications = nil
+	docWin := buildConfigWithGeoForOS("windows", rWin, 19090, "u", "p", false, false, geoCategories{}, "Wi-Fi")
+	parse(t, docWin)
+	foundWinDNS := false
+	foundWinSelf := false
+	for _, rule := range docWin["routing"].(obj)["rules"].([]obj) {
+		if outbound(rule) == "dns-out" {
+			if ips, ok := rule["ip"].([]string); ok && slices.Equal(ips, []string{"172.31.255.2/32"}) {
+				foundWinDNS = true
+			}
+		}
+		if procs, ok := rule["process"].([]string); ok && slices.Contains(procs, "yumi-service") {
+			foundWinSelf = true
+		}
+	}
+	if !foundWinDNS || !foundWinSelf {
+		t.Fatalf("windows config regressed: dns=%v selfBypass=%v", foundWinDNS, foundWinSelf)
+	}
+}

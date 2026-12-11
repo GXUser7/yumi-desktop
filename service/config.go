@@ -13,6 +13,7 @@ import (
     "net/url"
     "os"
     "regexp"
+    "runtime"
     "slices"
     "strconv"
     "strings"
@@ -480,14 +481,22 @@ func isForbiddenDNSHost(h string) bool {
     return false
 }
 
+func isYumiDarwinUtun(lower string) bool {
+    if !strings.HasPrefix(lower, "utun") { return false }
+    raw := lower[len("utun"):]
+    n, err := strconv.Atoi(raw)
+    return err == nil && strconv.Itoa(n) == raw && n >= 69 && n <= 89
+}
+
 // Yumi's own adapter is never a way out. The prefix form covers the per-connection names older
 // builds used, and the exact current name covers every platform — the name differs per OS, and
-// macOS names the tunnel after the utun unit it was given. Both the route picker and request
-// validation need this answer.
+// macOS names the tunnel after the utun unit it was given (utun69..utun89). Both the route
+// picker and request validation need this answer.
 func ownAdapter(name string) bool {
     if name == "" { return false }
     lower := strings.ToLower(name)
-    return lower == "yumi" || lower == "yumiportable" || lower == "yumiport" || lower == "utun70" ||
+    return lower == "yumi" || lower == "yumiportable" || lower == "yumiport" ||
+        isYumiDarwinUtun(lower) ||
         strings.EqualFold(name, tunAdapterName()) || strings.HasPrefix(lower, "yumi-")
 }
 
@@ -614,12 +623,54 @@ func applicationVariants(apps []string) []string {
 // The tunnel's own addresses. Here and only here, because two of the rules below are built from
 // them and the adapter is given them, and a subnet spelt in two places drifts.
 const (
-    tunGatewayV4 = "172.31.255.1/30"
-    tunDNSV4     = "172.31.255.2"
-    tunSubnetV4  = "172.31.255.0/30"
-    tunGatewayV6 = "fdfe:dcba:9876::1/126"
-    tunSubnetV6  = "fdfe:dcba:9876::/126"
+    tunGatewayV4   = "172.31.255.1/30"
+    tunDNSV4       = "172.31.255.2"
+    tunDarwinDNSV4 = "172.31.255.1"
+    tunSubnetV4    = "172.31.255.0/30"
+    tunGatewayV6   = "fdfe:dcba:9876::1/126"
+    tunSubnetV6    = "fdfe:dcba:9876::/126"
 )
+
+// On Windows and Linux, Xray assigns tunGatewayV4 (172.31.255.1) as the local TUN IP so
+// 172.31.255.2 routes into the tunnel stack. On macOS, xray-core/proxy/tun/tun_darwin.go
+// assigns gateway (172.31.255.1) as the remote point-to-point peer (Dstaddr) and the next
+// address (172.31.255.2) as the host's local IP (Addr), so 172.31.255.2 loops back to lo0
+// while 172.31.255.1 enters utun and reaches Xray's gVisor stack / dns-out.
+func tunDNSV4ForOS(goos string) string {
+    if goos == "darwin" {
+        return tunDarwinDNSV4
+    }
+    return tunDNSV4
+}
+
+// On macOS, passing 0.0.0.0/0 (and ::/0) activates xray-core's darwinProtectedDefaultRoutes
+// (1.0.0.0/8..128.0.0.0/1 and 100::/8..8000::/1), avoiding an unscoped 0.0.0.0/1 route whose
+// all-zero radix key breaks IP_BOUND_IF scoped lookups on XNU with ENETUNREACH and avoids
+// 0.0.0.0/1 EEXIST collisions. Windows and Linux keep split /1 routes.
+func tunSystemRoutesForOS(goos string, ipv6 bool) []string {
+    if goos == "darwin" {
+        routes := []string{"0.0.0.0/0"}
+        if ipv6 {
+            routes = append(routes, "::/0")
+        }
+        return routes
+    }
+    routes := []string{"0.0.0.0/1", "128.0.0.0/1"}
+    if ipv6 {
+        routes = append(routes, "::/1", "8000::/1")
+    }
+    return routes
+}
+
+// On macOS, any routing rule with a "process" matcher forces Xray to scan every PID and socket
+// FD (kern.proc.all + proc_pidfdinfo) on every connection, and Windows .exe names do not match
+// macOS binaries (the daemon already bypasses TUN via IP_BOUND_IF).
+func selfBypassAppsForOS(goos string) []string {
+    if goos == "darwin" {
+        return nil
+    }
+    return []string{"Yumi.exe", "yumi-service.exe"}
+}
 
 // The private ranges, spelt out rather than taken from geoip:private, so that reaching the router,
 // printer, CGNAT/Tailscale (100.64.0.0/10), or Radmin VPN virtual LAN (26.0.0.0/8) never depends
@@ -804,7 +855,12 @@ func carryProvider(pp *ProviderProfileSpec, geo bool, cats geoCategories) (rules
 }
 
 func buildConfigWithGeo(r Request, port int, user, password string, bypassRU, geo bool, cats geoCategories, outbound string) obj {
+    return buildConfigWithGeoForOS(runtime.GOOS, r, port, user, password, bypassRU, geo, cats, outbound)
+}
+
+func buildConfigWithGeoForOS(goos string, r Request, port int, user, password string, bypassRU, geo bool, cats geoCategories, outbound string) obj {
     o := *r.Options
+    tunDNS := tunDNSV4ForOS(goos)
     outboundInterface := "auto"
     if outbound != "" { outboundInterface = outbound }
     proxy := cloneJSONMap(r.Outbound)
@@ -863,7 +919,7 @@ func buildConfigWithGeo(r Request, port int, user, password string, bypassRU, ge
     if hijackDNS {
         rules = append(rules, obj{"type": "field", "port": "53", "outboundTag": "dns-out"})
     } else {
-        rules = append(rules, obj{"type": "field", "ip": []string{tunDNSV4 + "/32"}, "port": "53", "outboundTag": "dns-out"})
+        rules = append(rules, obj{"type": "field", "ip": []string{tunDNS + "/32"}, "port": "53", "outboundTag": "dns-out"})
     }
     // Everything else addressed to the tunnel's own subnet is dropped before LAN/user rules.
     rules = append(rules, obj{"type": "field", "ip": []string{tunSubnetV4, tunSubnetV6}, "outboundTag": "block"})
@@ -924,7 +980,7 @@ func buildConfigWithGeo(r Request, port int, user, password string, bypassRU, ge
 
     apps := applicationVariants(o.Applications)
     if o.SplitMode == "ExceptSelected" && !o.KillSwitch {
-        for _, self := range applicationVariants([]string{"Yumi.exe", "yumi-service.exe"}) {
+        for _, self := range applicationVariants(selfBypassAppsForOS(goos)) {
             if !slices.Contains(apps, self) { apps = append(apps, self) }
         }
     }
@@ -948,11 +1004,10 @@ func buildConfigWithGeo(r Request, port int, user, password string, bypassRU, ge
     strategy := "UseIPv4"
     if o.IPv6 { strategy = "UseIP" }
     gateway := []string{tunGatewayV4}
-    routes := []string{"0.0.0.0/1", "128.0.0.0/1"}
     if o.IPv6 {
         gateway = append(gateway, tunGatewayV6)
-        routes = append(routes, "::/1", "8000::/1")
     }
+    routes := tunSystemRoutesForOS(goos, o.IPv6)
     var dnsConfig obj
     if len(providerDNS) > 0 {
         servers := append([]any(nil), providerDNS...)
@@ -1002,7 +1057,7 @@ func buildConfigWithGeo(r Request, port int, user, password string, bypassRU, ge
         "dns": dnsConfig,
         "inbounds": []obj{
             {"tag": "tun-in", "protocol": "tun", "settings": obj{"name": tunAdapterName(), "desc": "Yumi VPN", "mtu": o.MTU,
-                "gateway": gateway, "dns": []string{tunDNSV4},
+                "gateway": gateway, "dns": []string{tunDNS},
                 "autoSystemRoutingTable": routes, "autoOutboundsInterface": outboundInterface},
                 "sniffing": obj{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true}},
             {"tag": "probe-in", "protocol": "http", "listen": "127.0.0.1", "port": port, "settings": obj{"accounts": []obj{{"user": user, "pass": password}}}},

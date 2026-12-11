@@ -26,6 +26,44 @@ type dnsManager struct {
 	resolvPath      string
 	run             commandRunner
 	interfaceExists func(string) bool
+	flush           func()
+}
+
+func flushMacDNSCache(run commandRunner) {
+	if run == nil {
+		return
+	}
+	_, _ = run("dscacheutil", "-flushcache")
+	_, _ = run("killall", "-HUP", "mDNSResponder")
+}
+
+func parseMacNetworkServices(text string, includeDisabled bool) []string {
+	var services []string
+	for index, line := range strings.Split(text, "\n") {
+		name := strings.TrimSpace(line)
+		if index == 0 || name == "" {
+			continue
+		}
+		if strings.HasPrefix(name, "*") {
+			if !includeDisabled {
+				continue
+			}
+			name = strings.TrimSpace(strings.TrimPrefix(name, "*"))
+			if name == "" {
+				continue
+			}
+		}
+		services = append(services, name)
+	}
+	return services
+}
+
+func isRemovedMacNetworkServiceError(out string, err error) bool {
+	msg := strings.ToLower(out)
+	if err != nil {
+		msg += " " + strings.ToLower(err.Error())
+	}
+	return strings.Contains(msg, "not a recognized network service")
 }
 
 func (m dnsManager) path() string            { return filepath.Join(m.directory, "dns-state.json") }
@@ -52,37 +90,59 @@ func (m dnsManager) applyMac() (err error) {
 	if err != nil {
 		return err
 	}
-	st := &dnsState{Mode: "macos"}
-	for index, line := range strings.Split(text, "\n") {
-		name := strings.TrimSpace(line)
-		if index == 0 || name == "" || strings.HasPrefix(name, "*") {
-			continue
-		}
+	services := parseMacNetworkServices(text, false)
+	var candidates []dnsServiceState
+	var queryErrs error
+	for _, name := range services {
 		answer, e := m.run("networksetup", "-getdnsservers", name)
 		if e != nil {
-			return e
+			fmt.Fprintf(os.Stderr, "dns: skipping %s (-getdnsservers): %v\n", name, e)
+			queryErrs = errors.Join(queryErrs, fmt.Errorf("DNS for %s: %w", name, e))
+			continue
 		}
 		servers, e := parseMacDNSServers(answer)
 		if e != nil {
-			return fmt.Errorf("DNS for %s: %w", name, e)
+			fmt.Fprintf(os.Stderr, "dns: skipping %s: %v\n", name, e)
+			queryErrs = errors.Join(queryErrs, fmt.Errorf("DNS for %s: %w", name, e))
+			continue
 		}
-		st.Services = append(st.Services, dnsServiceState{Name: name, Servers: servers})
+		candidates = append(candidates, dnsServiceState{Name: name, Servers: servers})
 	}
-	if len(st.Services) == 0 {
+	if len(candidates) == 0 {
+		if queryErrs != nil {
+			return queryErrs
+		}
 		return errors.New("no active network services")
 	}
+	st := &dnsState{Mode: "macos", Services: candidates}
 	if err = m.save(st); err != nil {
 		return err
 	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, m.restore())
+	macDNS := tunDNSV4ForOS("darwin")
+	var applied []dnsServiceState
+	var applyErrs error
+	for _, service := range candidates {
+		if _, e := m.run("networksetup", "-setdnsservers", service.Name, macDNS); e != nil {
+			fmt.Fprintf(os.Stderr, "dns: skipping %s (-setdnsservers): %v\n", service.Name, e)
+			applyErrs = errors.Join(applyErrs, fmt.Errorf("DNS for %s: %w", service.Name, e))
+			continue
 		}
-	}()
-	for _, service := range st.Services {
-		if _, err = m.run("networksetup", "-setdnsservers", service.Name, tunDNSV4); err != nil {
-			return err
+		applied = append(applied, service)
+	}
+	if len(applied) == 0 {
+		if removeErr := os.Remove(m.path()); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			applyErrs = errors.Join(applyErrs, removeErr)
 		}
+		return applyErrs
+	}
+	if len(applied) < len(candidates) {
+		st.Services = applied
+		if saveErr := m.save(st); saveErr != nil {
+			return errors.Join(saveErr, m.restore())
+		}
+	}
+	if m.flush != nil {
+		m.flush()
 	}
 	return nil
 }
@@ -91,13 +151,26 @@ func parseMacDNSServers(text string) ([]string, error) {
 	if text == "" || strings.HasPrefix(text, "There aren't any DNS Servers set on ") {
 		return nil, nil
 	}
+	lower := strings.ToLower(text)
+	if strings.HasPrefix(text, "**") || strings.HasPrefix(lower, "networksetup:") {
+		return nil, fmt.Errorf("unexpected DNS response %q", text)
+	}
 	servers := strings.Fields(text)
+	valid := 0
 	for _, server := range servers {
-		if _, err := netip.ParseAddr(server); err != nil {
-			return nil, fmt.Errorf("unexpected DNS response %q", text)
+		if _, err := netip.ParseAddr(server); err == nil {
+			valid++
 		}
 	}
-	return servers, nil
+	if valid == len(servers) {
+		return servers, nil
+	}
+	if valid == 0 {
+		// On non-English macOS locales, `networksetup -getdnsservers` exits 0 with a localized
+		// "There aren't any DNS Servers set on ..." sentence. Treat as Empty (DHCP).
+		return nil, nil
+	}
+	return nil, fmt.Errorf("unexpected DNS response %q", text)
 }
 func (m dnsManager) applyResolved(tun string) (err error) {
 	if err = m.restore(); err != nil {
@@ -203,19 +276,41 @@ func (m dnsManager) restore() error {
 	}
 	switch st.Mode {
 	case "macos":
+		var existing map[string]bool
+		if listText, listErr := m.run("networksetup", "-listallnetworkservices"); listErr == nil {
+			names := parseMacNetworkServices(listText, true)
+			existing = make(map[string]bool, len(names))
+			for _, name := range names {
+				existing[name] = true
+			}
+		}
 		var failed []dnsServiceState
 		var result error
+		restoredAny := false
 		for _, service := range st.Services {
+			if existing != nil && !existing[service.Name] {
+				fmt.Fprintf(os.Stderr, "dns: dropping removed macOS network service %q from restore state\n", service.Name)
+				continue
+			}
 			args := []string{"-setdnsservers", service.Name}
 			if len(service.Servers) == 0 {
 				args = append(args, "Empty")
 			} else {
 				args = append(args, service.Servers...)
 			}
-			if _, e := m.run("networksetup", args...); e != nil {
+			if out, e := m.run("networksetup", args...); e != nil {
+				if isRemovedMacNetworkServiceError(out, e) {
+					fmt.Fprintf(os.Stderr, "dns: dropping unrecognized macOS network service %q from restore state\n", service.Name)
+					continue
+				}
 				failed = append(failed, service)
 				result = errors.Join(result, e)
+				continue
 			}
+			restoredAny = true
+		}
+		if restoredAny && m.flush != nil {
+			m.flush()
 		}
 		if result != nil {
 			st.Services = failed

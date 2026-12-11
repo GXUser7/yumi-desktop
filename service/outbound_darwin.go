@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"net"
+	"strings"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
@@ -12,10 +13,29 @@ import (
 
 var errAdapterDown = errors.New("adapter is down")
 
+func isIgnoredDarwinOutboundInterface(name string) bool {
+	if ownAdapter(name) {
+		return true
+	}
+	lower := strings.ToLower(name)
+	for _, prefix := range []string{"utun", "lo", "awdl", "llw", "ipsec", "gif", "stf"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func chooseDarwinOutboundRoute(messages []route.Message, lookup func(int) (*net.Interface, error)) (string, error) {
 	for _, message := range messages {
 		rm, ok := message.(*route.RouteMessage)
-		if !ok || rm.Flags&unix.RTF_UP == 0 || len(rm.Addrs) <= unix.RTAX_DST {
+		if !ok || len(rm.Addrs) <= unix.RTAX_DST {
+			continue
+		}
+		if rm.Flags&unix.RTF_UP == 0 || rm.Flags&unix.RTF_GATEWAY == 0 {
+			continue
+		}
+		if rm.Flags&(unix.RTF_IFSCOPE|unix.RTF_BLACKHOLE|unix.RTF_REJECT) != 0 {
 			continue
 		}
 		dst, ok := rm.Addrs[unix.RTAX_DST].(*route.Inet4Addr)
@@ -41,7 +61,7 @@ func chooseDarwinOutboundRoute(messages []route.Message, lookup func(int) (*net.
 			continue
 		}
 		iface, err := lookup(index)
-		if err != nil || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || ownAdapter(iface.Name) {
+		if err != nil || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || isIgnoredDarwinOutboundInterface(iface.Name) {
 			continue
 		}
 		return iface.Name, nil

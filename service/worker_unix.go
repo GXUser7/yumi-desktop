@@ -6,9 +6,11 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"net"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/xtls/xray-core/core"
@@ -33,9 +35,18 @@ it, and the system's resolver to point into the tunnel, which Windows does throu
 own DNS setting and unix does not have.
 */
 func worker() {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+
 	input := bufio.NewReaderSize(os.Stdin, maxFrame+1)
 	line, err := input.ReadBytes('\n')
-	if err != nil || len(line) > maxFrame {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "worker stdin read failed: %v\n", err)
+		return
+	}
+	if len(line) > maxFrame {
+		fmt.Fprintf(os.Stderr, "worker initial frame too large: %d\n", len(line))
 		return
 	}
 	var initial struct {
@@ -45,16 +56,20 @@ func worker() {
 		BlockIPv6 bool            `json:"blockIpv6"`
 		BypassLAN bool            `json:"bypassLan"`
 	}
-	if json.Unmarshal(line, &initial) != nil {
+	if err := json.Unmarshal(line, &initial); err != nil {
+		fmt.Fprintf(os.Stderr, "worker initial frame decode failed: %v\n", err)
 		return
 	}
 	encoder := json.NewEncoder(os.Stdout)
 	fail := func(code string, cause error) {
+		detail := detailOf(cause)
+		fmt.Fprintf(os.Stderr, "worker failed: %s: %s\n", code, detail)
 		initial.Status.State = "failed"
 		initial.Status.Error = code
-		initial.Status.Detail = detailOf(cause)
+		initial.Status.Detail = detail
 		_ = encoder.Encode(initial.Status)
 	}
+	tunName := configuredTunName(initial.Config)
 	config, err := serial.LoadJSONConfig(bytes.NewReader(initial.Config))
 	if err != nil {
 		fail("invalid_configuration", err)
@@ -90,20 +105,23 @@ func worker() {
 	// The device the core just made, for the supervisor's kill switch to let through. It exists
 	// the moment Start() returns on Linux; on macOS the utun appears with the socket still open,
 	// so a short wait costs nothing and covers an answer that has not landed yet.
-	if tun, err := findTunInterface(); err == nil {
+	if tun, err := findTunInterface(tunName); err == nil {
 		initial.Status.TunName = tun
-		// The system resolver, into the tunnel: the core's tun stack answers 172.31.255.2 on
-		// every platform, but only Windows hears about it through the adapter itself. Best
-		// effort — a resolver we cannot point keeps the machine's own, which resolves around
-		// the tunnel rather than through it, and everything else still works.
+		// Point the system resolver into the tunnel (172.31.255.1 on macOS, 172.31.255.2 on Linux).
 		if err := applySystemDNS(); err != nil {
 			fail("dns_configuration_failed", err)
 			return
 		}
 		defer restoreWorkerNetwork()
 	} else {
-		fail("tunnel_start_failed", errors.New("tunnel interface did not appear"))
+		fail("tunnel_start_failed", err)
 		return
+	}
+	select {
+	case sig := <-signals:
+		fmt.Fprintf(os.Stderr, "worker received signal %v during startup, shutting down\n", sig)
+		return
+	default:
 	}
 	manager, _ := instance.GetFeature(stats.ManagerType()).(stats.Manager)
 	updates := make(chan workerControl)
@@ -144,6 +162,9 @@ func worker() {
 			initial.Status.Detail = ""
 		}
 		select {
+		case sig := <-signals:
+			fmt.Fprintf(os.Stderr, "worker received signal %v, shutting down\n", sig)
+			return
 		case next, ok := <-updates:
 			if !ok {
 				return
@@ -151,8 +172,10 @@ func worker() {
 			wasProtected := dnsProtected
 			if !next.Disconnect && !dnsProtected {
 				if err := applySystemDNS(); err != nil {
+					detail := detailOf(err)
+					fmt.Fprintf(os.Stderr, "worker failed: dns_configuration_failed: %s\n", detail)
 					initial.Status.Error = "dns_configuration_failed"
-					initial.Status.Detail = detailOf(err)
+					initial.Status.Detail = detail
 					initial.Status.AckSeq = next.Seq
 					continue
 				}
@@ -164,8 +187,10 @@ func worker() {
 					restoreWorkerNetwork()
 					dnsProtected = false
 				}
+				detail := detailOf(err)
+				fmt.Fprintf(os.Stderr, "worker failed: hot_swap_failed: %s\n", detail)
 				initial.Status.Error = "hot_swap_failed"
-				initial.Status.Detail = detailOf(err)
+				initial.Status.Detail = detail
 				initial.Status.AckSeq = next.Seq
 				continue
 			}
@@ -176,6 +201,9 @@ func worker() {
 				}
 				initial.Status = Status{Version: 1, State: "disconnected", ProbePort: initial.Status.ProbePort, ProbeUser: initial.Status.ProbeUser, ProbePassword: initial.Status.ProbePassword, TunName: initial.Status.TunName, AckSeq: next.Seq}
 			} else {
+				if next.FlushDNS || next.UpdateDNS {
+					flushSystemDNSCache()
+				}
 				wasConnected := initial.Status.State == "connected"
 				initial.Status = liveConnectedStatus(initial.Status, next.Status, time.Now().UnixMilli())
 				initial.Status.AckSeq = next.Seq
@@ -189,15 +217,37 @@ func worker() {
 	}
 }
 
-// The interface the core's tun inbound was configured to create; see tunAdapterName for why the
-// name is spelled differently per platform.
-func findTunInterface() (string, error) {
-	want := tunAdapterName()
+func configuredTunName(raw json.RawMessage) string {
+	var doc struct {
+		Inbounds []struct {
+			Tag      string `json:"tag"`
+			Protocol string `json:"protocol"`
+			Settings struct {
+				Name string `json:"name"`
+			} `json:"settings"`
+		} `json:"inbounds"`
+	}
+	if json.Unmarshal(raw, &doc) == nil {
+		for _, inb := range doc.Inbounds {
+			if (inb.Tag == "tun-in" || inb.Protocol == "tun") && inb.Settings.Name != "" {
+				return inb.Settings.Name
+			}
+		}
+	}
+	return tunAdapterName()
+}
+
+// The interface the core's tun inbound was configured to create; reading it from initial.Config
+// avoids racing a dynamic utun picker after the core has already opened the chosen unit.
+func findTunInterface(want string) (string, error) {
+	if want == "" {
+		want = tunAdapterName()
+	}
 	for attempt := 0; attempt < 20; attempt++ {
 		if iface, err := net.InterfaceByName(want); err == nil && iface.Flags&net.FlagUp != 0 {
 			return iface.Name, nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return "", errors.New("tunnel interface did not appear")
+	return "", fmt.Errorf("tunnel interface %s did not appear", want)
 }

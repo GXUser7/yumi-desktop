@@ -247,3 +247,113 @@ func TestPFPortableUsesIsolatedAnchorAndNeverFlushesInstalledOrLegacyAnchors(t *
 		}
 	}
 }
+
+func TestPFRecoveryHandlesCorruptStateInvalidTokenAndAlreadyReleasedToken(t *testing.T) {
+	t.Run("corrupt json", func(t *testing.T) {
+		c, f := pfFixture(t)
+		if err := os.WriteFile(c.path, []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.recover(); err != nil {
+			t.Fatalf("recover failed on corrupt state: %v", err)
+		}
+		if !strings.Contains(strings.Join(f.commands, "\n"), "-a com.apple/yumi -F rules") {
+			t.Fatalf("did not flush anchor on corrupt state: %v", f.commands)
+		}
+		if _, err := os.Stat(c.path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("corrupt state file not removed: %v", err)
+		}
+	})
+
+	t.Run("invalid saved token", func(t *testing.T) {
+		c, f := pfFixture(t)
+		if err := os.WriteFile(c.path, []byte(`{"token":"not-numeric","bootId":"boot-1"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c.bootID = "boot-1"
+		if err := c.recover(); err != nil {
+			t.Fatalf("recover failed on invalid token: %v", err)
+		}
+		for _, cmd := range f.commands {
+			if strings.HasPrefix(cmd, "-X ") {
+				t.Fatalf("attempted to release invalid token: %q", cmd)
+			}
+		}
+		if _, err := os.Stat(c.path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("invalid token state file not removed: %v", err)
+		}
+	})
+
+	t.Run("already released same-boot token and legacy flush failure", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "pf-state.json")
+		if err := os.WriteFile(statePath, []byte(`{"token":"99999","bootId":"boot-1"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var cmds []string
+		c := &pfController{
+			path:   statePath,
+			bootID: "boot-1",
+			run: func(_ string, args ...string) (string, error) {
+				cmd := strings.Join(args, " ")
+				cmds = append(cmds, cmd)
+				if cmd == "-X 99999" {
+					return "pfctl: Invalid token", errors.New("exit status 1")
+				}
+				if cmd == "-a com.yumi.shield -F rules" {
+					return "pfctl: DIOCXBEGIN: ENOENT", errors.New("exit status 1")
+				}
+				return "", nil
+			},
+		}
+		if err := c.recover(); err != nil {
+			t.Fatalf("recover should tolerate already-released token and legacy flush errors: %v", err)
+		}
+		if !strings.Contains(strings.Join(cmds, "\n"), "-a com.apple/yumi -F rules") {
+			t.Fatalf("did not flush com.apple/yumi anchor: %v", cmds)
+		}
+		if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale pf-state.json not removed after recovery: %v", err)
+		}
+	})
+}
+
+func TestPFEnableLoadsDefaultPFConfOnlyWhenRulesetIsEmpty(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "pf-state.json")
+	loaded := false
+	var cmds []string
+	c := &pfController{
+		path:        statePath,
+		defaultConf: "/etc/pf.conf",
+		readFile: func(path string) ([]byte, error) {
+			if path != "/etc/pf.conf" {
+				return nil, os.ErrNotExist
+			}
+			return []byte("scrub-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\n"), nil
+		},
+		run: func(_ string, args ...string) (string, error) {
+			cmd := strings.Join(args, " ")
+			cmds = append(cmds, cmd)
+			switch cmd {
+			case "-sr":
+				if !loaded {
+					return "No ALTQ support in kernel\nALTQ related functions disabled\n", nil
+				}
+				return "No ALTQ support in kernel\nanchor \"com.apple/*\" all\n", nil
+			case "-f /etc/pf.conf":
+				loaded = true
+				return "", nil
+			case "-E":
+				return "pf enabled\nToken : 424242", nil
+			}
+			return "", nil
+		},
+	}
+	shield, err := c.enable(TunRef{Name: "utun69"}, true)
+	if err != nil {
+		t.Fatalf("enable should load stock /etc/pf.conf when PF ruleset is empty: %v", err)
+	}
+	if !strings.Contains(strings.Join(cmds, "\n"), "-f /etc/pf.conf") {
+		t.Fatalf("expected -f /etc/pf.conf load, got %v", cmds)
+	}
+	shield.Close()
+}

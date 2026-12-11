@@ -23,6 +23,8 @@ func dnsFixture(t *testing.T) dnsManager {
 func TestMacDNSBackupHandlesDHCPAndSurvivesWorkerDeath(t *testing.T) {
 	m := dnsFixture(t)
 	var set []string
+	flushes := 0
+	m.flush = func() { flushes++ }
 	m.run = func(name string, args ...string) (string, error) {
 		switch args[0] {
 		case "-listallnetworkservices":
@@ -45,11 +47,21 @@ func TestMacDNSBackupHandlesDHCPAndSurvivesWorkerDeath(t *testing.T) {
 	if err := m.applyMac(); err != nil {
 		t.Fatal(err)
 	}
+	if flushes != 1 {
+		t.Fatalf("expected 1 DNS cache flush after applyMac, got %d", flushes)
+	}
 	replacement := m // New process: only the durable file, no in-memory backup.
 	if err := replacement.restore(); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"Wi-Fi " + tunDNSV4, "Ethernet " + tunDNSV4, "Wi-Fi 192.0.2.1 2001:db8::53", "Ethernet Empty"}
+	if flushes != 2 {
+		t.Fatalf("expected DNS cache flush after restore, got %d", flushes)
+	}
+	macDNS := tunDNSV4ForOS("darwin")
+	if macDNS != "172.31.255.1" {
+		t.Fatalf("unexpected darwin DNS IP %q", macDNS)
+	}
+	want := []string{"Wi-Fi " + macDNS, "Ethernet " + macDNS, "Wi-Fi 192.0.2.1 2001:db8::53", "Ethernet Empty"}
 	if !reflect.DeepEqual(set, want) {
 		t.Fatalf("got %v want %v", set, want)
 	}
@@ -61,10 +73,46 @@ func TestMacDNSBackupHandlesDHCPAndSurvivesWorkerDeath(t *testing.T) {
 	}
 }
 
-func TestMacDNSPartialApplyRollsBackAndFailedRestoreStaysRetryable(t *testing.T) {
+func TestMacDNSPartialApplySkipsFailingServicesAndRestoresOnlyApplied(t *testing.T) {
 	m := dnsFixture(t)
-	failRestore := true
-	var restored []string
+	macDNS := tunDNSV4ForOS("darwin")
+	var set []string
+	m.run = func(_ string, args ...string) (string, error) {
+		switch args[0] {
+		case "-listallnetworkservices":
+			return "Header\nWi-Fi\nThunderbolt Bridge\niPhone USB", nil
+		case "-getdnsservers":
+			if args[1] == "iPhone USB" {
+				return "", errors.New("service unavailable")
+			}
+			return "192.0.2.1", nil
+		case "-setdnsservers":
+			if args[2] == macDNS && args[1] == "Thunderbolt Bridge" {
+				return "", errors.New("apply refused")
+			}
+			set = append(set, strings.Join(args[1:], " "))
+			return "", nil
+		}
+		return "", errors.New("unexpected command")
+	}
+	if err := m.applyMac(); err != nil {
+		t.Fatalf("applyMac failed despite configurable Wi-Fi service: %v", err)
+	}
+	st, err := m.load()
+	if err != nil || st == nil || len(st.Services) != 1 || st.Services[0].Name != "Wi-Fi" {
+		t.Fatalf("saved state should contain only applied Wi-Fi service: %+v %v", st, err)
+	}
+	if err := m.restore(); err != nil {
+		t.Fatalf("restore failed: %v", err)
+	}
+	want := []string{"Wi-Fi " + macDNS, "Wi-Fi 192.0.2.1"}
+	if !reflect.DeepEqual(set, want) {
+		t.Fatalf("got %v want %v", set, want)
+	}
+}
+
+func TestMacDNSAllServicesFailApplyReturnsErrorAndRemovesState(t *testing.T) {
+	m := dnsFixture(t)
 	m.run = func(_ string, args ...string) (string, error) {
 		switch args[0] {
 		case "-listallnetworkservices":
@@ -72,33 +120,66 @@ func TestMacDNSPartialApplyRollsBackAndFailedRestoreStaysRetryable(t *testing.T)
 		case "-getdnsservers":
 			return "192.0.2.1", nil
 		case "-setdnsservers":
-			if args[2] == tunDNSV4 {
-				if args[1] == "Ethernet" {
-					return "", errors.New("apply refused")
-				}
-				return "", nil
-			}
-			if args[1] == "Wi-Fi" && failRestore {
-				return "", errors.New("temporary restore refusal")
-			}
-			restored = append(restored, args[1])
-			return "", nil
+			return "", errors.New("permission denied")
 		}
 		return "", errors.New("unexpected command")
 	}
 	if err := m.applyMac(); err == nil {
-		t.Fatal("partial application succeeded")
+		t.Fatal("expected error when every service failed -setdnsservers")
+	}
+	if _, err := os.Stat(m.path()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale dns-state.json left behind after zero applied services: %v", err)
+	}
+}
+
+func TestMacDNSRestoreDropsRemovedServicesAndKeepsTransientFailuresRetryable(t *testing.T) {
+	m := dnsFixture(t)
+	if err := m.save(&dnsState{
+		Mode: "macos",
+		Services: []dnsServiceState{
+			{Name: "Wi-Fi", Servers: []string{"192.0.2.1"}},
+			{Name: "iPhone USB", Servers: nil},
+			{Name: "USB Dongle", Servers: []string{"8.8.8.8"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	failWiFi := true
+	var calls []string
+	m.run = func(_ string, args ...string) (string, error) {
+		switch args[0] {
+		case "-listallnetworkservices":
+			// iPhone USB was unplugged and is no longer listed; USB Dongle disappears mid-restore.
+			return "Header\nWi-Fi\nUSB Dongle", nil
+		case "-setdnsservers":
+			calls = append(calls, strings.Join(args[1:], " "))
+			if args[1] == "USB Dongle" {
+				return "USB Dongle is not a recognized network service.", errors.New("exit status 4")
+			}
+			if args[1] == "Wi-Fi" && failWiFi {
+				return "", errors.New("temporary restore refusal")
+			}
+			return "", nil
+		}
+		return "", errors.New("unexpected command")
+	}
+	if err := m.restore(); err == nil {
+		t.Fatal("expected transient Wi-Fi restore error")
 	}
 	st, err := m.load()
 	if err != nil || st == nil || len(st.Services) != 1 || st.Services[0].Name != "Wi-Fi" {
-		t.Fatalf("lost retry record: %+v %v", st, err)
+		t.Fatalf("removed services should be dropped while Wi-Fi remains retryable: %+v %v", st, err)
 	}
-	failRestore = false
+	failWiFi = false
 	if err := m.restore(); err != nil {
-		t.Fatal(err)
+		t.Fatalf("retry restore failed: %v", err)
 	}
-	if !reflect.DeepEqual(restored, []string{"Ethernet", "Wi-Fi"}) {
-		t.Fatalf("replayed successful restores: %v", restored)
+	if _, err := os.Stat(m.path()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dns-state.json should be removed after recovery: %v", err)
+	}
+	want := []string{"Wi-Fi 192.0.2.1", "USB Dongle 8.8.8.8", "Wi-Fi 192.0.2.1"}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("got %v want %v", calls, want)
 	}
 }
 
@@ -187,6 +268,42 @@ func TestParseMacDNSServersAcceptsScopedIPv6(t *testing.T) {
 	want := []string{"192.0.2.1", "fe80::1%en0", "2001:db8::53"}
 	if !reflect.DeepEqual(servers, want) {
 		t.Fatalf("got %v want %v", servers, want)
+	}
+}
+
+func TestParseMacDNSServersLocaleSafeAndRejectsErrors(t *testing.T) {
+	for _, localizedEmpty := range []string{
+		"",
+		"There aren't any DNS Servers set on Wi-Fi.",
+		"На Wi-Fi не заданы DNS-серверы.",
+		"Auf „WLAN“ sind keine DNS-Server eingestellt.",
+		"Wi-Fi には DNS サーバが設定されていません。",
+	} {
+		servers, err := parseMacDNSServers(localizedEmpty)
+		if err != nil || len(servers) != 0 {
+			t.Fatalf("parseMacDNSServers(%q) = %v, %v; want nil, nil", localizedEmpty, servers, err)
+		}
+	}
+	for _, errOutput := range []string{
+		"networksetup: permission denied",
+		"** Error: The parameters were not valid.",
+		"1.1.1.1 not-an-ip",
+	} {
+		if _, err := parseMacDNSServers(errOutput); err == nil {
+			t.Fatalf("parseMacDNSServers(%q) unexpectedly succeeded", errOutput)
+		}
+	}
+}
+
+func TestFlushMacDNSCacheInvokesDscacheutilAndMdnsResponder(t *testing.T) {
+	var cmds []string
+	flushMacDNSCache(func(name string, args ...string) (string, error) {
+		cmds = append(cmds, name+" "+strings.Join(args, " "))
+		return "", nil
+	})
+	want := []string{"dscacheutil -flushcache", "killall -HUP mDNSResponder"}
+	if !reflect.DeepEqual(cmds, want) {
+		t.Fatalf("got %v want %v", cmds, want)
 	}
 }
 

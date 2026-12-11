@@ -2,7 +2,10 @@
 
 package main
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
 
 // The unix twin of the Windows adapter test: the worker reports a name rather than a LUID, and
 // everything downstream of recordWorkerStatus has to treat it as the same kind of promise.
@@ -33,5 +36,19 @@ func TestReplacedWorkerCannotChangeStatusOrAdapter(t *testing.T) {
 	}
 	if s.adapterName != "Yumi" || s.status.State != "connected" || s.status.NodeID != "current" {
 		t.Fatal("stale worker overwrote the active connection")
+	}
+}
+
+func TestConfiguredTunNameReadsDynamicAdapterFromConfig(t *testing.T) {
+	raw := json.RawMessage(`{"inbounds":[{"tag":"tun-in","protocol":"tun","settings":{"name":"utun73"}},{"tag":"probe-in","protocol":"http"}]}`)
+	if got := configuredTunName(raw); got != "utun73" {
+		t.Fatalf("configuredTunName = %q, want utun73", got)
+	}
+	byProtocol := json.RawMessage(`{"inbounds":[{"protocol":"tun","settings":{"name":"utun81"}}]}`)
+	if got := configuredTunName(byProtocol); got != "utun81" {
+		t.Fatalf("configuredTunName by protocol = %q, want utun81", got)
+	}
+	if got := configuredTunName(json.RawMessage(`{}`)); got != tunAdapterName() {
+		t.Fatalf("configuredTunName fallback = %q, want %q", got, tunAdapterName())
 	}
 }

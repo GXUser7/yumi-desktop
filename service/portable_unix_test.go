@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -24,8 +25,10 @@ func TestUnixPortableSocketValidationAndStateIsolation(t *testing.T) {
 		t.Fatalf("geoDirectory=%q", got)
 	}
 	if isDarwin() {
-		if got := tunAdapterName(); got != "utun70" {
-			t.Fatalf("darwin portable adapter=%q, want utun70", got)
+		got := tunAdapterName()
+		unit, err := strconv.Atoi(strings.TrimPrefix(got, "utun"))
+		if !strings.HasPrefix(got, "utun") || err != nil || unit < darwinTunMinUnit || unit > darwinTunMaxUnit {
+			t.Fatalf("darwin portable adapter=%q, want utun69..utun89", got)
 		}
 	} else {
 		if got := tunAdapterName(); got != "YumiPort" {

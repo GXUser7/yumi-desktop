@@ -14,6 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -99,6 +101,8 @@ type supervisor struct {
 	proxyMu        sync.Mutex
 	proxyActive    bool
 	proxyBypassLAN bool
+	proxyLocalOnly atomic.Bool
+	applyProxy     func(httpAddr, socksAddr string, bypassLAN bool) (string, error)
 	proxyAddr      string
 	socksAddr      string
 	httpPort       int
@@ -106,7 +110,7 @@ type supervisor struct {
 }
 
 func newSupervisor() *supervisor {
-	return &supervisor{
+	s := &supervisor{
 		status:     Status{Version: 1, State: "disconnected"},
 		geoDir:     geoDirectory(),
 		portable:   portableMode,
@@ -114,6 +118,17 @@ func newSupervisor() *supervisor {
 		shutdownCh: make(chan struct{}),
 		ackNotify:  make(chan struct{}),
 	}
+	if proxyMode && runtime.GOOS == "darwin" {
+		s.proxyLocalOnly.Store(true)
+	}
+	return s
+}
+
+func (s *supervisor) effectiveProxyMode() string {
+	if s.proxyLocalOnly.Load() {
+		return "local_proxy"
+	}
+	return "proxy"
 }
 
 func (s *supervisor) broadcastAckLocked() {
@@ -227,7 +242,7 @@ func (s *supervisor) snapshot() Status {
 	status.SysTimezone = s.sysTimezone
 	status.SysNote = s.sysNote
 	if s.proxyMode {
-		status.Mode = "proxy"
+		status.Mode = s.effectiveProxyMode()
 		if status.ProxyAddress == "" {
 			status.ProxyAddress = s.proxyAddr
 		}
@@ -253,10 +268,15 @@ func (s *supervisor) snapshot() Status {
 // Keep the adapter identity even when the shield is down; a resumed worker already owns its
 // routes and must be permitted immediately, without waiting for another periodic status frame.
 func (s *supervisor) recordWorkerStatus(generation uint64, status Status) firewall.TunRef {
+	ref, _ := s.recordWorkerStatusWithMatch(generation, status)
+	return ref
+}
+
+func (s *supervisor) recordWorkerStatusWithMatch(generation uint64, status Status) (firewall.TunRef, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.generation != generation {
-		return firewall.TunRef{}
+		return firewall.TunRef{}, false
 	}
 	ref := firewall.TunRef{LUID: status.TunLUID, Name: status.TunName}
 	ack := status.AckSeq
@@ -274,7 +294,7 @@ func (s *supervisor) recordWorkerStatus(generation uint64, status Status) firewa
 		s.adapterName = ref.Name
 	}
 	s.broadcastAckLocked()
-	return ref
+	return ref, true
 }
 
 /*
@@ -432,6 +452,16 @@ func (s *supervisor) stop() {
 	s.mu.Unlock()
 }
 
+func formatWorkerFailure(prefix, code, detail string) string {
+	if code == "" {
+		code = "unknown"
+	}
+	if detail != "" {
+		return fmt.Sprintf("%s: %s (%s)", prefix, code, detail)
+	}
+	return fmt.Sprintf("%s: %s", prefix, code)
+}
+
 func (s *supervisor) setConnectFailed(err error) {
 	failed := Status{Version: 1, State: "failed", Error: err.Error(), KillSwitch: s.shieldUp.Load()}
 	var detailed errorWithDetail
@@ -442,6 +472,89 @@ func (s *supervisor) setConnectFailed(err error) {
 	s.mu.Lock()
 	s.status = failed
 	s.mu.Unlock()
+	journalLine(formatWorkerFailure("connect failed", failed.Error, failed.Detail))
+}
+
+func (s *supervisor) consumeWorkerOutput(
+	generation uint64,
+	output io.Reader,
+	proxy bool,
+	proxyAddr string,
+	socksAddr string,
+	onConnected func(),
+) {
+	scanner := bufio.NewScanner(output)
+	scanner.Buffer(make([]byte, 4096), maxFrame)
+	loggedFailure := false
+	for scanner.Scan() {
+		var status Status
+		if json.Unmarshal(scanner.Bytes(), &status) != nil || status.Version != 1 {
+			continue
+		}
+		if proxy {
+			status.Mode = s.effectiveProxyMode()
+			if status.ProxyAddress == "" {
+				status.ProxyAddress = proxyAddr
+			}
+			if status.SocksAddress == "" {
+				status.SocksAddress = socksAddr
+			}
+		}
+		ref, matched := s.recordWorkerStatusWithMatch(generation, status)
+		if !matched {
+			continue
+		}
+		if !proxy && (ref.LUID != 0 || ref.Name != "") {
+			s.adoptAdapter(generation, ref)
+		}
+		if status.State == "failed" {
+			if !loggedFailure {
+				loggedFailure = true
+				journalLine(formatWorkerFailure("worker failed", status.Error, status.Detail))
+			}
+		} else if status.Error != "" {
+			journalLine(formatWorkerFailure("worker error", status.Error, status.Detail))
+		}
+		if status.State == "connected" && onConnected != nil {
+			onConnected()
+		}
+	}
+}
+
+func (s *supervisor) finishWorkerExit(generation uint64, proxy bool) bool {
+	s.mu.Lock()
+	current := s.generation == generation
+	unexpectedExit := false
+	if current {
+		s.child = nil
+		s.stdin = nil
+		s.done = nil
+		s.options = nil
+		s.lastRequest = nil
+		s.dnsHosts = nil
+		if proxy {
+			s.httpPort = 0
+			s.socksPort = 0
+			s.proxyAddr = ""
+			s.socksAddr = ""
+		} else {
+			s.adapterLUID = 0
+			s.adapterName = ""
+		}
+		if s.status.State != "failed" {
+			st := Status{Version: 1, State: "failed", Error: "worker_stopped"}
+			if proxy {
+				st.Mode = s.effectiveProxyMode()
+			}
+			s.status = st
+			unexpectedExit = true
+		}
+	}
+	s.mu.Unlock()
+	if unexpectedExit {
+		journalLine("worker exited unexpectedly (worker_stopped)")
+	}
+	return current
 }
 
 func (s *supervisor) monitorDefaultRoute(generation uint64, done <-chan struct{}, initialOutbound string) {
@@ -769,49 +882,23 @@ func (s *supervisor) connect(r Request) error {
 	generation := s.generation
 	s.mu.Unlock()
 	go func() {
-		scanner := bufio.NewScanner(output)
-		scanner.Buffer(make([]byte, 4096), maxFrame)
-		for scanner.Scan() {
-			var status Status
-			if json.Unmarshal(scanner.Bytes(), &status) == nil && status.Version == 1 {
-				if ref := s.recordWorkerStatus(generation, status); ref.LUID != 0 || ref.Name != "" {
-					s.adoptAdapter(generation, ref)
+		s.consumeWorkerOutput(generation, output, false, "", "", func() {
+			// The first frame that says the tunnel carries traffic is when the machine may
+			// start looking like it sits where the server does. The mode's own
+			// deduplication turns every later frame into a comparison.
+			go func() {
+				s.commands.Lock()
+				defer s.commands.Unlock()
+				s.mu.Lock()
+				currentGen := s.generation == generation
+				s.mu.Unlock()
+				if currentGen {
+					s.applyLocationMode()
 				}
-				// The first frame that says the tunnel carries traffic is when the machine may
-				// start looking like it sits where the server does. The mode's own
-				// deduplication turns every later frame into a comparison.
-				if status.State == "connected" {
-					go func() {
-						s.commands.Lock()
-						defer s.commands.Unlock()
-						s.mu.Lock()
-						currentGen := s.generation == generation
-						s.mu.Unlock()
-						if currentGen {
-							s.applyLocationMode()
-						}
-					}()
-				}
-			}
-		}
+			}()
+		})
 		_ = child.Wait()
-		s.mu.Lock()
-		current := s.generation == generation
-		if current {
-			s.child = nil
-			s.stdin = nil
-			s.done = nil
-			s.options = nil
-			s.lastRequest = nil
-			s.dnsHosts = nil
-			s.adapterLUID = 0
-			s.adapterName = ""
-			if s.status.State != "failed" {
-				s.status = Status{Version: 1, State: "failed", Error: "worker_stopped"}
-			}
-		}
-		s.mu.Unlock()
-		if current {
+		if s.finishWorkerExit(generation, false) {
 			if !s.shieldUp.Load() {
 				restoreWorkerNetwork()
 			}
@@ -895,7 +982,7 @@ func (s *supervisor) connectProxy(r Request) error {
 		}
 		initial := switchingStatus(previous, r.NodeID)
 		initial.ServerCountry = r.ServerCountry
-		initial.Mode = "proxy"
+		initial.Mode = s.effectiveProxyMode()
 		initial.ProxyAddress = proxyAddr
 		initial.SocksAddress = socksAddr
 		var config obj
@@ -1036,7 +1123,7 @@ func (s *supervisor) connectProxy(r Request) error {
 	initial := Status{
 		Version:       1,
 		State:         "connecting",
-		Mode:          "proxy",
+		Mode:          s.effectiveProxyMode(),
 		ProxyAddress:  proxyAddr,
 		SocksAddress:  socksAddr,
 		NodeID:        r.NodeID,
@@ -1066,54 +1153,21 @@ func (s *supervisor) connectProxy(r Request) error {
 	generation := s.generation
 	s.mu.Unlock()
 	go func() {
-		scanner := bufio.NewScanner(output)
-		scanner.Buffer(make([]byte, 4096), maxFrame)
-		for scanner.Scan() {
-			var status Status
-			if json.Unmarshal(scanner.Bytes(), &status) == nil && status.Version == 1 {
-				status.Mode = "proxy"
-				if status.ProxyAddress == "" {
-					status.ProxyAddress = proxyAddr
+		s.consumeWorkerOutput(generation, output, true, proxyAddr, socksAddr, func() {
+			go func() {
+				s.commands.Lock()
+				defer s.commands.Unlock()
+				s.mu.Lock()
+				currentGen := s.generation == generation
+				bypassLAN := s.options != nil && s.options.BypassLAN
+				s.mu.Unlock()
+				if currentGen {
+					s.applyProxyMode(proxyAddr, socksAddr, bypassLAN)
 				}
-				if status.SocksAddress == "" {
-					status.SocksAddress = socksAddr
-				}
-				s.recordWorkerStatus(generation, status)
-				if status.State == "connected" {
-					go func() {
-						s.commands.Lock()
-						defer s.commands.Unlock()
-						s.mu.Lock()
-						currentGen := s.generation == generation
-						bypassLAN := s.options != nil && s.options.BypassLAN
-						s.mu.Unlock()
-						if currentGen {
-							s.applyProxyMode(proxyAddr, socksAddr, bypassLAN)
-						}
-					}()
-				}
-			}
-		}
+			}()
+		})
 		_ = child.Wait()
-		s.mu.Lock()
-		current := s.generation == generation
-		if current {
-			s.child = nil
-			s.stdin = nil
-			s.done = nil
-			s.options = nil
-			s.lastRequest = nil
-			s.dnsHosts = nil
-			s.httpPort = 0
-			s.socksPort = 0
-			s.proxyAddr = ""
-			s.socksAddr = ""
-			if s.status.State != "failed" {
-				s.status = Status{Version: 1, State: "failed", Mode: "proxy", Error: "worker_stopped"}
-			}
-		}
-		s.mu.Unlock()
-		if current {
+		if s.finishWorkerExit(generation, true) {
 			s.releaseSystemProxy()
 		}
 		close(done)
@@ -1136,12 +1190,24 @@ func (s *supervisor) applyProxyMode(httpAddr, socksAddr string, bypassLAN bool) 
 	if s.proxyActive && s.proxyBypassLAN == bypassLAN {
 		return
 	}
-	note, err := applySystemProxy(httpAddr, socksAddr, bypassLAN)
+	apply := s.applyProxy
+	if apply == nil {
+		apply = applySystemProxy
+	}
+	note, err := apply(httpAddr, socksAddr, bypassLAN)
 	if err != nil {
 		journalLine("system proxy apply: " + detailOf(err))
 		return
 	}
+	if note == "local_proxy_only" {
+		if !s.proxyLocalOnly.Swap(true) {
+			journalLine("system proxy: local_proxy_only (use local HTTP/SOCKS endpoints)")
+		}
+		s.proxyActive = false
+		return
+	}
 	if note == "" {
+		s.proxyLocalOnly.Store(false)
 		s.proxyActive = true
 		s.proxyBypassLAN = bypassLAN
 	}
@@ -1155,6 +1221,9 @@ func (s *supervisor) releaseSystemProxy() {
 	}
 	s.proxyActive = false
 	s.proxyBypassLAN = false
+	if !(s.proxyMode && runtime.GOOS == "darwin") {
+		s.proxyLocalOnly.Store(false)
+	}
 }
 
 func readTailFromFile(f *os.File, maxBytes int64) string {
@@ -1228,7 +1297,11 @@ func (s *supervisor) handle(r Request) Status {
 	if r.Command == "probe" {
 		snap := s.snapshot()
 		started := time.Now()
-		outbound, _ := s.resolveOutbound(r.Probe.OutboundAdapter)
+		outbound, outboundErr := s.resolveOutbound(r.Probe.OutboundAdapter)
+		if outboundErr != nil {
+			journalLine(fmt.Sprintf("probe: resolveOutbound(%q) failed: %s", r.Probe.OutboundAdapter, detailOf(outboundErr)))
+			outbound = ""
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), probeBatchBudget(*r.Probe))
 		results, err := runProbes(ctx, *r.Probe, outbound)
 		cancel()
@@ -1366,7 +1439,11 @@ func writeIPCFrame(conn net.Conn, payload []byte) error {
 
 func serveProbeStream(conn net.Conn, s *supervisor, r Request) {
 	started := time.Now()
-	outbound, _ := s.resolveOutbound(r.Probe.OutboundAdapter)
+	outbound, outboundErr := s.resolveOutbound(r.Probe.OutboundAdapter)
+	if outboundErr != nil {
+		journalLine(fmt.Sprintf("probe_stream: resolveOutbound(%q) failed: %s", r.Probe.OutboundAdapter, detailOf(outboundErr)))
+		outbound = ""
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeBatchBudget(*r.Probe))
 	defer cancel()
 
@@ -1483,3 +1560,275 @@ func shutdownSupervisor(s *supervisor) {
 
 // childProcAttr is per-OS: Windows keeps a console off the worker's desktop session, unix needs
 // nothing and answers nil.
+
+const (
+	darwinTunMinUnit = 69
+	darwinTunMaxUnit = 89
+)
+
+// chooseFreeDarwinTun picks the first unused macOS utun unit in [69..89], starting at utun69
+// (installed) or utun70 (portable) to avoid EBUSY collisions with other VPNs or a concurrent
+// installed instance.
+func chooseFreeDarwinTun(portable bool, existingNames []string) string {
+	used := make(map[string]struct{}, len(existingNames))
+	for _, name := range existingNames {
+		used[strings.ToLower(strings.TrimSpace(name))] = struct{}{}
+	}
+	start := darwinTunMinUnit
+	fallback := "utun69"
+	if portable {
+		start = darwinTunMinUnit + 1
+		fallback = "utun70"
+	}
+	for unit := start; unit <= darwinTunMaxUnit; unit++ {
+		candidate := fmt.Sprintf("utun%d", unit)
+		if _, taken := used[candidate]; !taken {
+			return candidate
+		}
+	}
+	for unit := darwinTunMinUnit; unit < start; unit++ {
+		candidate := fmt.Sprintf("utun%d", unit)
+		if _, taken := used[candidate]; !taken {
+			return candidate
+		}
+	}
+	return fallback
+}
+
+// validateUnixServiceDirMode enforces ownership and write permissions on the staged helper
+// directory. macOS /Library/PrivilegedHelperTools can legitimately be root-owned 1775
+// (drwxrwxr-t, sticky bit set); group write is allowed only when owned by root with the sticky
+// bit set, and world write (0002) is always rejected.
+func validateUnixServiceDirMode(dirUID, effectiveUID uint32, mode os.FileMode) error {
+	if mode&os.ModeSymlink != 0 {
+		return errors.New("service directory must not be a symlink")
+	}
+	if !mode.IsDir() {
+		return errors.New("service directory is not a directory")
+	}
+	if dirUID != effectiveUID {
+		return errors.New("service directory is writable by another account")
+	}
+	perm := mode.Perm()
+	if perm&0o002 != 0 {
+		return errors.New("service directory is writable by another account")
+	}
+	if perm&0o020 != 0 {
+		if dirUID != 0 || mode&os.ModeSticky == 0 {
+			return errors.New("service directory is writable by another account")
+		}
+	}
+	return nil
+}
+
+func escapeXMLText(value string) string {
+	var b strings.Builder
+	b.Grow(len(value))
+	for _, r := range value {
+		switch r {
+		case '&':
+			b.WriteString("&amp;")
+		case '<':
+			b.WriteString("&lt;")
+		case '>':
+			b.WriteString("&gt;")
+		case '"':
+			b.WriteString("&quot;")
+		case '\'':
+			b.WriteString("&apos;")
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func buildLaunchdPlist(label, exe, owner, stderrLog string) (string, error) {
+	if label == "" || exe == "" || owner == "" {
+		return "", errors.New("launchd plist requires label, executable, and owner")
+	}
+	for _, field := range []string{label, exe, owner, stderrLog} {
+		if strings.ContainsAny(field, "\x00\r\n") {
+			return "", errors.New("invalid control character in launchd plist field")
+		}
+	}
+	var b strings.Builder
+	b.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+	b.WriteString("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+	b.WriteString("<plist version=\"1.0\">\n")
+	b.WriteString("<dict>\n")
+	fmt.Fprintf(&b, "    <key>Label</key><string>%s</string>\n", escapeXMLText(label))
+	b.WriteString("    <key>ProgramArguments</key>\n")
+	b.WriteString("    <array>\n")
+	fmt.Fprintf(&b, "        <string>%s</string>\n", escapeXMLText(exe))
+	b.WriteString("        <string>--service</string>\n")
+	b.WriteString("        <string>--owner</string>\n")
+	fmt.Fprintf(&b, "        <string>%s</string>\n", escapeXMLText(owner))
+	b.WriteString("    </array>\n")
+	b.WriteString("    <key>KeepAlive</key><true/>\n")
+	b.WriteString("    <key>RunAtLoad</key><true/>\n")
+	if stderrLog != "" {
+		fmt.Fprintf(&b, "    <key>StandardErrorPath</key><string>%s</string>\n", escapeXMLText(stderrLog))
+	}
+	b.WriteString("</dict>\n")
+	b.WriteString("</plist>\n")
+	return b.String(), nil
+}
+
+type launchdInstallOps struct {
+	ensureStateDir func(dir string) error
+	writePlist     func(path string, body []byte) error
+	run            commandRunner
+	socketActive   func(path string) bool
+	sleep          func(time.Duration)
+	now            func() time.Time
+	bootoutTimeout time.Duration
+	pollInterval   time.Duration
+	retryDelays    []time.Duration
+}
+
+func isLaunchdTransientBootstrapError(out string, err error) bool {
+	msg := strings.ToLower(out)
+	if err != nil {
+		msg += " " + strings.ToLower(err.Error())
+	}
+	for _, needle := range []string{
+		"input/output error",
+		": 5:",
+		"exit status 5",
+		"operation already in progress",
+		": 37:",
+		"exit status 37",
+		"resource temporarily unavailable",
+		"try again",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLaunchdAlreadyLoadedError(out string, err error) bool {
+	msg := strings.ToLower(out)
+	if err != nil {
+		msg += " " + strings.ToLower(err.Error())
+	}
+	for _, needle := range []string{
+		"already loaded",
+		"service already exists",
+		": 17:",
+		"exit status 17",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func runLaunchdInstall(ops launchdInstallOps, label, plistPath, exe, owner, stateDir, sockPath string) error {
+	stderrLog := ""
+	if stateDir != "" {
+		stderrLog = strings.TrimRight(stateDir, "/") + "/daemon-stderr.log"
+	}
+	body, err := buildLaunchdPlist(label, exe, owner, stderrLog)
+	if err != nil {
+		return err
+	}
+	if stateDir != "" && ops.ensureStateDir != nil {
+		if err := ops.ensureStateDir(stateDir); err != nil {
+			return err
+		}
+	}
+	if err := ops.writePlist(plistPath, []byte(body)); err != nil {
+		return err
+	}
+	nowFn := ops.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	sleepFn := ops.sleep
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
+	bootoutTimeout := ops.bootoutTimeout
+	if bootoutTimeout <= 0 {
+		bootoutTimeout = 10 * time.Second
+	}
+	pollInterval := ops.pollInterval
+	if pollInterval <= 0 {
+		pollInterval = 150 * time.Millisecond
+	}
+	retryDelays := ops.retryDelays
+	if retryDelays == nil {
+		retryDelays = []time.Duration{
+			250 * time.Millisecond,
+			500 * time.Millisecond,
+			750 * time.Millisecond,
+			1000 * time.Millisecond,
+		}
+	}
+
+	target := "system/" + label
+	// Bootout first so an update replaces a running daemon instead of colliding with it; the
+	// error when nothing was loaded is the good outcome and is ignored.
+	_, _ = ops.run("launchctl", "bootout", target)
+
+	deadline := nowFn().Add(bootoutTimeout)
+	for {
+		_, printErr := ops.run("launchctl", "print", target)
+		loaded := printErr == nil
+		listening := sockPath != "" && ops.socketActive != nil && ops.socketActive(sockPath)
+		if !loaded && !listening {
+			break
+		}
+		if !nowFn().Before(deadline) {
+			break
+		}
+		sleepFn(pollInterval)
+	}
+
+	// Clear any disabled override before bootstrapping so launchd accepts the job immediately.
+	_, _ = ops.run("launchctl", "enable", target)
+
+	var lastOut string
+	var lastErr error
+	for attempt := 0; attempt <= len(retryDelays); attempt++ {
+		out, err := ops.run("launchctl", "bootstrap", "system", plistPath)
+		if err == nil {
+			return nil
+		}
+		lastOut, lastErr = out, err
+		alreadyLoaded := isLaunchdAlreadyLoadedError(out, err)
+		transient := isLaunchdTransientBootstrapError(out, err)
+		if !alreadyLoaded && !transient {
+			if _, printErr := ops.run("launchctl", "print", target); printErr == nil {
+				alreadyLoaded = true
+			} else {
+				break
+			}
+		}
+		if attempt == len(retryDelays) {
+			if alreadyLoaded {
+				if _, kErr := ops.run("launchctl", "kickstart", "-k", target); kErr == nil {
+					return nil
+				}
+			} else if _, printErr := ops.run("launchctl", "print", target); printErr == nil {
+				if _, kErr := ops.run("launchctl", "kickstart", "-k", target); kErr == nil {
+					return nil
+				}
+			}
+			break
+		}
+		if alreadyLoaded {
+			// Re-issue bootout before retrying bootstrap so launchd loads the newly written plist.
+			_, _ = ops.run("launchctl", "bootout", target)
+		}
+		sleepFn(retryDelays[attempt])
+	}
+	if lastOut != "" && (lastErr == nil || !strings.Contains(lastErr.Error(), lastOut)) {
+		return fmt.Errorf("bootstrap: %s (%w)", lastOut, lastErr)
+	}
+	return fmt.Errorf("bootstrap: %w", lastErr)
+}

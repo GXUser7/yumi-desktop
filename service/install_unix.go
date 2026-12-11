@@ -32,10 +32,30 @@ func stageServiceBinary(source, destination string) error {
 		return errors.New("service directory must not be a symlink")
 	}
 	owner, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || owner.Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0o022 != 0 {
+	if !ok {
 		return errors.New("service directory is writable by another account")
 	}
+	euid := uint32(os.Geteuid())
+	if err := validateUnixServiceDirMode(owner.Uid, euid, info.Mode()); err != nil {
+		return err
+	}
 	if source == destination {
+		dstInfo, err := os.Lstat(destination)
+		if err != nil {
+			return err
+		}
+		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.Mode().IsRegular() {
+			return errors.New("service binary is not a regular file")
+		}
+		dstOwner, ok := dstInfo.Sys().(*syscall.Stat_t)
+		if !ok || dstOwner.Uid != euid {
+			return errors.New("service binary is owned by another account")
+		}
+		if euid == 0 {
+			if err := os.Chown(destination, 0, 0); err != nil {
+				return err
+			}
+		}
 		return os.Chmod(destination, 0o755)
 	}
 	input, err := os.Open(source)
@@ -49,6 +69,9 @@ func stageServiceBinary(source, destination string) error {
 	}
 	defer os.Remove(output.Name())
 	_, err = io.Copy(output, input)
+	if err == nil && euid == 0 {
+		err = output.Chown(0, 0)
+	}
 	if err == nil {
 		err = output.Chmod(0o755)
 	}

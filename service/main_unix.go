@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,19 +22,27 @@ import (
 const serviceName = "app.yumi.desktop.tunnel"
 
 // The tunnel's own adapter. Linux lets a device carry any name; macOS requires utunN, so the
-// tunnel claims a high unit number that nothing else is likely to take. The kill switch and the
-// route picker both read this, which is why the two spellings never meet outside this function.
+// tunnel picks the first free unit in utun69..utun89 (starting at utun70 for portable mode) to
+// avoid EBUSY collisions with other VPNs or an installed daemon.
 func tunAdapterName() string {
-	if portableMode {
-		if isDarwin() {
+	if !isDarwin() {
+		if portableMode {
+			return "YumiPort"
+		}
+		return "Yumi"
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		if portableMode {
 			return "utun70"
 		}
-		return "YumiPort"
-	}
-	if isDarwin() {
 		return "utun69"
 	}
-	return "Yumi"
+	names := make([]string, 0, len(ifaces))
+	for _, iface := range ifaces {
+		names = append(names, iface.Name)
+	}
+	return chooseFreeDarwinTun(portableMode, names)
 }
 
 func isDarwin() bool { return runtime.GOOS == "darwin" }
@@ -239,6 +248,33 @@ func watchParentProcessUnix(parentPID int) <-chan struct{} {
 	return ch
 }
 
+func closeUnixListener(listener net.Listener, sockPath string) {
+	if ul, ok := listener.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(true)
+		_ = ul.Close()
+		return
+	}
+	_ = listener.Close()
+	if sockPath != "" {
+		_ = os.Remove(sockPath)
+	}
+}
+
+func unixSocketListening(path string) bool {
+	if path == "" {
+		return false
+	}
+	if _, err := os.Lstat(path); err != nil {
+		return false
+	}
+	conn, err := net.DialTimeout("unix", path, 200*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
 func runPortableUnix(owner string, parentPID int) error {
 	if stateDirOverride == "" {
 		return errors.New("portable mode requires --state-dir")
@@ -262,21 +298,31 @@ func runPortableUnix(owner string, parentPID int) error {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		listener.Close()
-		_ = os.Remove(socketPath())
-	}()
+	var closeListenerOnce sync.Once
+	closeListener := func() {
+		closeListenerOnce.Do(func() {
+			closeUnixListener(listener, socketPath())
+		})
+	}
+	defer closeListener()
 	if proxyMode {
 		restoreAbandonedProxy()
 	} else {
 		if err := firewall.CleanupLeftovers(); err != nil {
-			return err
+			msg := "firewall cleanup failed: " + detailOf(err)
+			journalLine(msg)
+			fmt.Fprintln(os.Stderr, msg)
 		}
 		restoreWorkerNetwork()
 		restoreAbandonedLocation()
 	}
 	s := newSupervisor()
-	defer shutdownSupervisor(s)
+	// Close the listening socket BEFORE tearing down the worker/firewall so an incoming daemon
+	// restart never collides with "another tunnel service is already listening".
+	defer func() {
+		closeListener()
+		shutdownSupervisor(s)
+	}()
 	serveUntilClosed(listener, owner, s)
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
@@ -316,17 +362,31 @@ func runDaemon(owner string) error {
 	if err != nil {
 		return err
 	}
-	defer listener.Close()
+	var closeListenerOnce sync.Once
+	closeListener := func() {
+		closeListenerOnce.Do(func() {
+			closeUnixListener(listener, socketPath())
+		})
+	}
+	defer closeListener()
 	if err := firewall.CleanupLeftovers(); err != nil {
-		return err
+		msg := "firewall cleanup failed: " + detailOf(err)
+		journalLine(msg)
+		fmt.Fprintln(os.Stderr, msg)
 	}
 	restoreWorkerNetwork()
 	restoreAbandonedLocation()
 	s := newSupervisor()
-	defer shutdownSupervisor(s)
+	// Close the listening socket BEFORE tearing down the worker/firewall so an incoming daemon
+	// during upgrade/restart never hits "another tunnel service is already listening".
+	defer func() {
+		closeListener()
+		shutdownSupervisor(s)
+	}()
 	serveUntilClosed(listener, owner, s)
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
 	<-signals
 	return nil
 }
@@ -399,35 +459,76 @@ WantedBy=multi-user.target
 	return nil
 }
 
-func installLaunchd(exe, owner string) error {
-	body := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>%s</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>%s</string>
-        <string>--service</string>
-        <string>--owner</string>
-        <string>%s</string>
-    </array>
-    <key>KeepAlive</key><true/>
-    <key>RunAtLoad</key><true/>
-</dict>
-</plist>
-`, serviceName, exe, owner)
-	path := "/Library/LaunchDaemons/" + serviceName + ".plist"
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+func ensureLaunchdStateDir(dir string) error {
+	if err := secureDirectory(dir); err != nil {
 		return err
 	}
-	// Bootout first so an update replaces a running daemon instead of colliding with it; the
-	// error when nothing was loaded is the good outcome and is ignored.
-	_, _ = runSystemCommand("launchctl", "bootout", "system/"+serviceName)
-	if out, err := runSystemCommand("launchctl", "bootstrap", "system", path); err != nil {
-		return fmt.Errorf("bootstrap: %s", out)
+	if os.Geteuid() == 0 {
+		if err := os.Chown(dir, 0, 0); err != nil {
+			return err
+		}
 	}
-	return nil
+	return os.Chmod(dir, 0o755)
+}
+
+func writeLaunchdPlist(path string, body []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("launchd plist path must not be a symlink")
+	}
+	tmp, err := os.CreateTemp(dir, ".yumi-launchd-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	_, err = tmp.Write(body)
+	if err == nil && os.Geteuid() == 0 {
+		err = tmp.Chown(0, 0)
+	}
+	if err == nil {
+		err = tmp.Chmod(0o644)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Chown(path, 0, 0); err != nil {
+			return err
+		}
+	}
+	return os.Chmod(path, 0o644)
+}
+
+func installLaunchd(exe, owner string) error {
+	plistPath := "/Library/LaunchDaemons/" + serviceName + ".plist"
+	return runLaunchdInstall(
+		launchdInstallOps{
+			ensureStateDir: ensureLaunchdStateDir,
+			writePlist:     writeLaunchdPlist,
+			run:            runSystemCommand,
+			socketActive:   unixSocketListening,
+		},
+		serviceName,
+		plistPath,
+		exe,
+		owner,
+		systemStateDirectory(),
+		socketPath(),
+	)
 }
 
 func removeService() error {
@@ -527,7 +628,7 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
-		os.Stderr.WriteString("Yumi service operation failed.\n")
+		fmt.Fprintf(os.Stderr, "Yumi service operation failed: %s\n", detailOf(err))
 		os.Exit(1)
 	}
 }

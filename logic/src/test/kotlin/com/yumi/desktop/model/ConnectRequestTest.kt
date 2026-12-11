@@ -154,4 +154,40 @@ class ConnectRequestTest {
         assertEquals(6, probeSpec.concurrency)
         assertTrue(!probeSpec.targets.single().outbound.toString().contains("\"sockopt\""))
     }
+
+    @Test fun providerCatchAllRulesAreStrippedFromServiceOptions() {
+        val provider = com.mydrop.vpn.core.model.ProviderProfile(
+            rules = listOf(
+                com.mydrop.vpn.core.model.ProviderRule(
+                    match = kotlinx.serialization.json.buildJsonObject {
+                        put("domain", kotlinx.serialization.json.JsonArray(listOf(kotlinx.serialization.json.JsonPrimitive("domain:2ip.ru"))))
+                    },
+                    target = com.mydrop.vpn.core.model.ProviderTarget.Proxy,
+                ),
+                com.mydrop.vpn.core.model.ProviderRule(
+                    match = kotlinx.serialization.json.buildJsonObject {
+                        put("network", kotlinx.serialization.json.JsonPrimitive("tcp,udp"))
+                    },
+                    target = com.mydrop.vpn.core.model.ProviderTarget.Proxy,
+                ),
+            ),
+        )
+        val opts = ConnectRequestFactory.options(AppSettings(providerRouting = true), DesktopSettings(), providerProfile = provider)
+        val carried = opts.providerProfile!!
+        assertEquals(1, carried.rules.size)
+        assertTrue("domain" in carried.rules.single().match)
+
+        val catchAllOnly = com.mydrop.vpn.core.model.ProviderProfile(
+            rules = listOf(
+                com.mydrop.vpn.core.model.ProviderRule(
+                    match = kotlinx.serialization.json.buildJsonObject {
+                        put("network", kotlinx.serialization.json.JsonPrimitive("tcp,udp"))
+                    },
+                    target = com.mydrop.vpn.core.model.ProviderTarget.Proxy,
+                ),
+            ),
+        )
+        val stripped = ConnectRequestFactory.options(AppSettings(providerRouting = true), DesktopSettings(), providerProfile = catchAllOnly)
+        assertEquals(null, stripped.providerProfile)
+    }
 }

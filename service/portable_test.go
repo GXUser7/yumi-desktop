@@ -196,3 +196,31 @@ func TestBuildProxyConfigSupportsV110Features(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildProxyConfigOnlySelectedDropsProviderCatchAllAndProxyRules(t *testing.T) {
+	r := fixture()
+	r.Options.SplitMode = "OnlySelected"
+	r.Options.Domains = []string{"selected.example"}
+	r.Options.ProviderProfile = &ProviderProfileSpec{
+		Rules: []ProviderRuleSpec{
+			{Match: map[string]any{"domain": []any{"domain:2ip.ru"}}, Target: "proxy"},
+			{Match: map[string]any{"protocol": []any{"quic"}}, Target: "block"},
+			{Match: map[string]any{"domain": []any{"max.ru"}}, Target: "direct"},
+			{Match: map[string]any{"network": "tcp,udp"}, Target: "proxy"},
+		},
+	}
+	doc := buildProxyConfigWithGeo(r, 18080, 18081, 18082, "u", "p", false, false, geoCategories{})
+	parse(t, doc)
+	rules := doc["routing"].(obj)["rules"].([]obj)
+	if outbound(rules[len(rules)-1]) != "direct" {
+		t.Fatalf("expected direct fallback in OnlySelected domain mode, got %q", outbound(rules[len(rules)-1]))
+	}
+	for i, rule := range rules {
+		if d, ok := rule["domain"].([]string); ok && len(d) == 1 && d[0] == "domain:2ip.ru" {
+			t.Fatal("provider proxy rule domain:2ip.ru must not hijack OnlySelected proxy mode")
+		}
+		if rule["network"] == "tcp,udp" && i != len(rules)-1 {
+			t.Fatalf("provider catch-all leaked ahead of fallback at index %d", i)
+		}
+	}
+}

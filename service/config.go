@@ -788,11 +788,114 @@ func filterListEntries(raw any, geo bool, cats geoCategories) ([]string, bool) {
     }
 }
 
+// isCatchAllProviderMatch reports whether a provider routing rule matches all ordinary traffic
+// (e.g. {"network":"tcp,udp"}, {"port":"0-65535"}, or {"ip":["0.0.0.0/0","::/0"]}) without any
+// narrowing selector. Dropping such terminal rules keeps client split-tunneling, geo bypasses,
+// ad-blocking, and the client's own fallback outbound reachable.
+func isCatchAllProviderMatch(match map[string]any) bool {
+    if len(match) == 0 {
+        return true
+    }
+    for k, v := range match {
+        if isNarrowingProviderCondition(k, v) {
+            return false
+        }
+    }
+    return true
+}
+
+func isNarrowingProviderCondition(key string, val any) bool {
+    switch key {
+    case "network":
+        hasTCP, hasUDP := false, false
+        for _, entry := range providerStringEntries(val) {
+            for _, part := range strings.Split(entry, ",") {
+                switch strings.ToLower(strings.TrimSpace(part)) {
+                case "tcp":
+                    hasTCP = true
+                case "udp":
+                    hasUDP = true
+                }
+            }
+        }
+        return !(hasTCP && hasUDP)
+    case "port", "sourcePort":
+        switch val.(type) {
+        case float64, int, int64, uint16:
+            return true
+        }
+        entries := providerStringEntries(val)
+        if len(entries) == 0 {
+            return false
+        }
+        for _, entry := range entries {
+            for _, part := range strings.Split(entry, ",") {
+                compact := strings.ReplaceAll(strings.TrimSpace(part), " ", "")
+                if compact == "0-65535" || compact == "1-65535" {
+                    return false
+                }
+            }
+        }
+        return true
+    case "ip", "source", "sourceIP":
+        entries := providerStringEntries(val)
+        if len(entries) == 0 {
+            return false
+        }
+        for _, entry := range entries {
+            if strings.ToLower(strings.TrimSpace(entry)) == "0.0.0.0/0" {
+                return false
+            }
+        }
+        return true
+    case "domain", "protocol":
+        return len(providerStringEntries(val)) > 0
+    case "attrs":
+        if m, ok := val.(map[string]any); ok {
+            return len(m) > 0
+        }
+        return false
+    default:
+        return true
+    }
+}
+
+func providerStringEntries(val any) []string {
+    switch v := val.(type) {
+    case string:
+        if s := strings.TrimSpace(v); s != "" {
+            return []string{s}
+        }
+    case []string:
+        out := make([]string, 0, len(v))
+        for _, item := range v {
+            if s := strings.TrimSpace(item); s != "" {
+                out = append(out, s)
+            }
+        }
+        return out
+    case []any:
+        out := make([]string, 0, len(v))
+        for _, item := range v {
+            if raw, ok := item.(string); ok {
+                if s := strings.TrimSpace(raw); s != "" {
+                    out = append(out, s)
+                }
+            }
+        }
+        return out
+    }
+    return nil
+}
+
 func carryProvider(pp *ProviderProfileSpec, geo bool, cats geoCategories) (rules []obj, dnsServers []any, queryStrategy string) {
     if pp == nil {
         return nil, nil, ""
     }
     for _, rule := range pp.Rules {
+        if isCatchAllProviderMatch(rule.Match) {
+            continue
+        }
         conds := obj{"type": "field"}
         drop := false
         for k, val := range rule.Match {
@@ -971,13 +1074,6 @@ func buildConfigWithGeoForOS(goos string, r Request, port int, user, password st
             }
         }
     }
-    if len(providerRules) > 0 {
-        rules = append(rules, providerRules...)
-    }
-    if geo && o.BlockAds && cats.knows("geosite:category-ads-all") {
-        rules = append(rules, obj{"type": "field", "domain": []string{"geosite:category-ads-all"}, "outboundTag": "block"})
-    }
-
     apps := applicationVariants(o.Applications)
     if o.SplitMode == "ExceptSelected" && !o.KillSwitch {
         for _, self := range applicationVariants(selfBypassAppsForOS(goos)) {
@@ -988,8 +1084,25 @@ func buildConfigWithGeoForOS(goos string, r Request, port int, user, password st
     if o.SplitMode == "ExceptSelected" {
         appRule()
         if bypassRU { rules = append(rules, obj{"type": "field", "domain": proxiedDespiteRussianAddress, "outboundTag": "proxy-node"}) }
-    } else if bypassRU && len(apps) > 0 {
-        rules = append(rules, obj{"type": "field", "domain": proxiedDespiteRussianAddress, "process": apps, "outboundTag": "proxy-node"})
+        if len(providerRules) > 0 {
+            rules = append(rules, providerRules...)
+        }
+    } else {
+        if bypassRU && len(apps) > 0 {
+            rules = append(rules, obj{"type": "field", "domain": proxiedDespiteRussianAddress, "process": apps, "outboundTag": "proxy-node"})
+        }
+        for _, pr := range providerRules {
+            if pr["outboundTag"] == "direct" {
+                rules = append(rules, pr)
+            } else if len(apps) > 0 {
+                scoped := cloneJSONMap(pr)
+                scoped["process"] = apps
+                rules = append(rules, scoped)
+            }
+        }
+    }
+    if geo && o.BlockAds && cats.knows("geosite:category-ads-all") {
+        rules = append(rules, obj{"type": "field", "domain": []string{"geosite:category-ads-all"}, "outboundTag": "block"})
     }
     if bypassRU {
         rules = append(rules,

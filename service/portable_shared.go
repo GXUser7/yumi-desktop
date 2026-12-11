@@ -273,8 +273,13 @@ func buildProxyConfigWithGeo(r Request, httpPort, socksPort, probePort int, user
 			}
 		}
 	}
-	if len(providerRules) > 0 {
-		rules = append(rules, providerRules...)
+	for _, pr := range providerRules {
+		// When OnlySelected routes only explicit domains/networks through the proxy, unselected
+		// destinations fall through to direct — never let provider proxy/block rules hijack them.
+		if fallback == "direct" && pr["outboundTag"] != "direct" {
+			continue
+		}
+		rules = append(rules, pr)
 	}
 	if geo && o.BlockAds && cats.knows("geosite:category-ads-all") {
 		rules = append(rules, obj{"type": "field", "domain": []string{"geosite:category-ads-all"}, "outboundTag": "block"})

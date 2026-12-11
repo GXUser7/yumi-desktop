@@ -10,14 +10,18 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	xrouter "github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/geodata"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	xoutbound "github.com/xtls/xray-core/features/outbound"
+	frouting "github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	"google.golang.org/protobuf/proto"
 )
@@ -311,5 +315,190 @@ func TestReadTailFromFileAndSupervisorLogsIPC(t *testing.T) {
 	reply := s.handle(Request{Version: 1, Command: "logs"})
 	if reply.Error != "" || reply.State != "disconnected" {
 		t.Fatalf("unexpected logs IPC reply: %+v", reply)
+	}
+}
+
+type routeProbeCtx struct {
+	testRoutingContext
+	domain   string
+	ips      []xnet.IP
+	protocol string
+}
+
+func (c *routeProbeCtx) GetTargetDomain() string { return c.domain }
+func (c *routeProbeCtx) GetTargetIPs() []xnet.IP { return c.ips }
+func (c *routeProbeCtx) GetProtocol() string     { return c.protocol }
+
+func TestProviderRoutingDoesNotBreakSplitTunneling(t *testing.T) {
+	geoDir := t.TempDir()
+	sites, err := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{
+		{Code: "CATEGORY-RU", Domain: []*geodata.Domain{
+			{Type: geodata.Domain_Domain, Value: "ru"},
+			{Type: geodata.Domain_Domain, Value: "2ip.ru"},
+		}},
+		{Code: "CATEGORY-ADS-ALL", Domain: []*geodata.Domain{{Type: geodata.Domain_Domain, Value: "ads.example"}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ips, err := proto.Marshal(&geodata.GeoIPList{Entry: []*geodata.GeoIP{
+		{Code: "RU", Cidr: []*geodata.CIDR{{Ip: []byte{5, 8, 0, 0}, Prefix: 16}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.WriteFile(filepath.Join(geoDir, "geosite.dat"), sites, 0o644) != nil || os.WriteFile(filepath.Join(geoDir, "geoip.dat"), ips, 0o644) != nil {
+		t.Fatal("write geo")
+	}
+	t.Setenv("XRAY_LOCATION_ASSET", geoDir)
+	cats := loadGeoCategories(geoDir)
+
+	provider := &ProviderProfileSpec{
+		Rules: []ProviderRuleSpec{
+			{Match: map[string]any{"domain": []any{"domain:2ip.ru"}}, Target: "proxy"},
+			{Match: map[string]any{"ip": []any{"10.0.0.0/8"}}, Target: "direct"},
+			{Match: map[string]any{"protocol": []any{"quic"}}, Target: "block"},
+			{Match: map[string]any{"protocol": []any{"bittorrent"}}, Target: "direct"},
+			{Match: map[string]any{"domain": []any{"max.ru", "geosite:category-ru"}}, Target: "direct"},
+			{Match: map[string]any{"network": "tcp,udp"}, Target: "proxy"},
+			{Match: map[string]any{"port": "0-65535"}, Target: "proxy"},
+			{Match: map[string]any{"ip": []any{"0.0.0.0/0", "::/0"}}, Target: "proxy"},
+		},
+	}
+
+	buildRouter := func(doc obj) *xrouter.Router {
+		t.Helper()
+		stripped := cloneJSONMap(doc)
+		stripped["inbounds"] = []obj{}
+		raw, err := json.Marshal(stripped)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := serial.LoadJSONConfig(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("LoadJSONConfig failed: %v", err)
+		}
+		rCfg, _, err := extractRouterAndDNSConfigs(cfg)
+		if err != nil || rCfg == nil {
+			t.Fatalf("extractRouterAndDNSConfigs failed: %v", err)
+		}
+		rt := new(xrouter.Router)
+		if err := rt.Init(context.Background(), rCfg, nil, nil, nil); err != nil {
+			t.Fatalf("router Init failed: %v", err)
+		}
+		return rt
+	}
+	pick := func(rt *xrouter.Router, ctx frouting.Context) string {
+		t.Helper()
+		route, err := rt.PickRoute(ctx)
+		if err != nil {
+			t.Fatalf("PickRoute failed: %v", err)
+		}
+		return route.GetOutboundTag()
+	}
+
+	// 1. OnlySelected with selected apps: provider catch-all is dropped, provider proxy/block rules
+	// are scoped to selected apps only, and unselected processes fall through to direct.
+	reqOnly := fixture()
+	reqOnly.Options.SplitMode = "OnlySelected"
+	reqOnly.Options.Applications = []string{"chrome.exe", "Masaki.exe"}
+	reqOnly.Options.BlockAds = true
+	reqOnly.Options.ProviderProfile = provider
+	docOnly := buildConfigWithGeoForOS("windows", reqOnly, 19090, "u", "p", true, true, cats, "")
+	parse(t, docOnly)
+	rulesOnly := docOnly["routing"].(obj)["rules"].([]obj)
+
+	catchAllCount := 0
+	found2ipScoped := false
+	foundQuicScoped := false
+	for _, r := range rulesOnly {
+		if r["network"] == "tcp,udp" && r["domain"] == nil && r["ip"] == nil && r["process"] == nil && r["protocol"] == nil && r["port"] == nil {
+			catchAllCount++
+		}
+		if d, ok := r["domain"].([]string); ok && slices.Contains(d, "domain:2ip.ru") {
+			procs, _ := r["process"].([]string)
+			if outbound(r) == "proxy-node" && slices.Contains(procs, "chrome") && slices.Contains(procs, "Masaki") {
+				found2ipScoped = true
+			}
+		}
+		if p, ok := r["protocol"].([]any); ok && len(p) == 1 && p[0] == "quic" {
+			procs, _ := r["process"].([]string)
+			if outbound(r) == "block" && slices.Contains(procs, "chrome") {
+				foundQuicScoped = true
+			}
+		}
+	}
+	if catchAllCount != 1 || outbound(rulesOnly[len(rulesOnly)-1]) != "direct" {
+		t.Fatalf("OnlySelected: expected single terminal direct catch-all, got count=%d last=%v", catchAllCount, rulesOnly[len(rulesOnly)-1])
+	}
+	if !found2ipScoped {
+		t.Fatal("OnlySelected: provider domain:2ip.ru proxy rule must be scoped to selected apps")
+	}
+	if !foundQuicScoped {
+		t.Fatal("OnlySelected: provider quic block rule must be scoped to selected apps")
+	}
+	rtOnly := buildRouter(docOnly)
+	if got := pick(rtOnly, &routeProbeCtx{testRoutingContext: testRoutingContext{port: 443}, domain: "api.ipify.org"}); got != "direct" {
+		t.Fatalf("OnlySelected unselected process to api.ipify.org routed to %q, want direct", got)
+	}
+	if got := pick(rtOnly, &routeProbeCtx{testRoutingContext: testRoutingContext{port: 443}, domain: "2ip.ru"}); got != "direct" {
+		t.Fatalf("OnlySelected unselected process to 2ip.ru routed to %q, want direct", got)
+	}
+
+	// 2. OnlySelected with domains only (no apps): provider proxy/block rules must not leak into routing.
+	reqSitesOnly := fixture()
+	reqSitesOnly.Options.SplitMode = "OnlySelected"
+	reqSitesOnly.Options.Domains = []string{"selected.example"}
+	reqSitesOnly.Options.ProviderProfile = provider
+	docSitesOnly := buildConfigWithGeoForOS("windows", reqSitesOnly, 19090, "u", "p", true, true, cats, "")
+	parse(t, docSitesOnly)
+	rtSitesOnly := buildRouter(docSitesOnly)
+	if got := pick(rtSitesOnly, &routeProbeCtx{testRoutingContext: testRoutingContext{port: 443}, domain: "selected.example"}); got != "proxy-node" {
+		t.Fatalf("OnlySelected chosen domain routed to %q, want proxy-node", got)
+	}
+	if got := pick(rtSitesOnly, &routeProbeCtx{testRoutingContext: testRoutingContext{port: 443}, domain: "2ip.ru"}); got != "direct" {
+		t.Fatalf("OnlySelected domains-only 2ip.ru routed to %q, want direct", got)
+	}
+	if got := pick(rtSitesOnly, &routeProbeCtx{testRoutingContext: testRoutingContext{port: 443}, domain: "api.ipify.org"}); got != "direct" {
+		t.Fatalf("OnlySelected domains-only api.ipify.org routed to %q, want direct", got)
+	}
+
+	// 3. ExceptSelected: excluded apps precede provider proxy/block rules, and provider catch-all
+	// never shadows BlockAds or bypassRU (geoip:ru).
+	reqExcept := fixture()
+	reqExcept.Options.SplitMode = "ExceptSelected"
+	reqExcept.Options.Applications = []string{"msedge.exe"}
+	reqExcept.Options.BlockAds = true
+	reqExcept.Options.ProviderProfile = provider
+	docExcept := buildConfigWithGeoForOS("windows", reqExcept, 19090, "u", "p", true, true, cats, "")
+	parse(t, docExcept)
+	rulesExcept := docExcept["routing"].(obj)["rules"].([]obj)
+	idxApps, idx2ip, idxAds, idxGeoIP := -1, -1, -1, -1
+	for i, r := range rulesExcept {
+		if procs, ok := r["process"].([]string); ok && slices.Contains(procs, "msedge") && r["domain"] == nil {
+			idxApps = i
+		}
+		if d, ok := r["domain"].([]string); ok && slices.Contains(d, "domain:2ip.ru") {
+			idx2ip = i
+		}
+		if d, ok := r["domain"].([]string); ok && slices.Contains(d, "geosite:category-ads-all") {
+			idxAds = i
+		}
+		if ip, ok := r["ip"].([]string); ok && slices.Contains(ip, "geoip:ru") {
+			idxGeoIP = i
+		}
+	}
+	if !(idxApps >= 0 && idx2ip > idxApps && idxAds > idx2ip && idxGeoIP > idxAds) {
+		t.Fatalf("ExceptSelected rule ordering broken: apps=%d 2ip=%d ads=%d geoip=%d", idxApps, idx2ip, idxAds, idxGeoIP)
+	}
+	rtExcept := buildRouter(docExcept)
+	if got := pick(rtExcept, &routeProbeCtx{testRoutingContext: testRoutingContext{port: 443}, domain: "ads.example"}); got != "block" {
+		t.Fatalf("ExceptSelected ads.example routed to %q, want block", got)
+	}
+	if got := pick(rtExcept, &routeProbeCtx{testRoutingContext: testRoutingContext{port: 443}, ips: []xnet.IP{xnet.ParseAddress("5.8.0.1").IP()}}); got != "direct" {
+		t.Fatalf("ExceptSelected geoip:ru IP routed to %q, want direct", got)
+	}
+	if got := pick(rtExcept, &routeProbeCtx{testRoutingContext: testRoutingContext{port: 443}, domain: "2ip.ru"}); got != "proxy-node" {
+		t.Fatalf("ExceptSelected 2ip.ru routed to %q, want proxy-node", got)
 	}
 }

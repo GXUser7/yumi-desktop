@@ -219,4 +219,38 @@ class XrayProviderRoutingTest {
         assertEquals(before.json, after.json)
         assertEquals(0, after.providerRules)
     }
+
+    @Test
+    fun `stored catch-all provider rules are dropped before adblock and geo routing`() {
+        val stale = ProviderProfile(
+            rules = listOf(
+                com.mydrop.vpn.core.model.ProviderRule(
+                    match = kotlinx.serialization.json.buildJsonObject {
+                        put("domain", kotlinx.serialization.json.JsonArray(listOf(kotlinx.serialization.json.JsonPrimitive("domain:2ip.ru"))))
+                    },
+                    target = com.mydrop.vpn.core.model.ProviderTarget.Proxy,
+                ),
+                com.mydrop.vpn.core.model.ProviderRule(
+                    match = kotlinx.serialization.json.buildJsonObject {
+                        put("network", kotlinx.serialization.json.JsonPrimitive("tcp,udp"))
+                    },
+                    target = com.mydrop.vpn.core.model.ProviderTarget.Proxy,
+                ),
+            ),
+        )
+        val built = document(
+            provider = stale,
+            settings = AppSettings(blockAds = true, routingMode = RoutingMode.Rules),
+        )
+        val rules = built.root().rules()
+        val networkCatchAlls = rules.filter {
+            it["network"]?.jsonPrimitive?.content == "tcp,udp" &&
+                it.keys == setOf("type", "network", "balancerTag")
+        }
+
+        assertEquals(1, built.providerRules)
+        assertEquals(1, built.providerRulesDropped)
+        assertEquals(1, networkCatchAlls.size)
+        assertEquals(rules.last(), networkCatchAlls.single())
+    }
 }

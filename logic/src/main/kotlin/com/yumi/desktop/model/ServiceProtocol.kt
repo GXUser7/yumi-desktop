@@ -3,6 +3,7 @@
 package com.yumi.desktop.model
 
 import com.mydrop.vpn.core.model.*
+import com.mydrop.vpn.core.parse.ProviderProfileParser
 import com.mydrop.vpn.core.xray.XrayConfigFactory
 import com.mydrop.vpn.data.ServerAddressResolver
 import kotlinx.serialization.Serializable
@@ -250,7 +251,7 @@ object ConnectRequestFactory {
             blockQuic = settings.blockQuic,
             blockAds = settings.blockAds,
             customRules = customRules,
-            providerProfile = appliedProvider?.toSpec(),
+            providerProfile = appliedProvider?.toSpec()?.takeIf { it.rules.isNotEmpty() || it.dns != null },
             outboundAdapter = desktop.outboundAdapter,
             resolveServerAddress = settings.resolveServerAddress,
             resolveDohUrl = settings.resolveDohUrl,
@@ -316,12 +317,14 @@ object ConnectRequestFactory {
     )
 
     private fun ProviderProfile.toSpec(): ProviderProfileSpec = ProviderProfileSpec(
-        rules = rules.map { rule ->
-            ProviderRuleSpec(
-                match = rule.match,
-                target = rule.target.name.lowercase(),
-            )
-        },
+        rules = rules
+            .filterNot { ProviderProfileParser.isCatchAllMatch(it.match) }
+            .map { rule ->
+                ProviderRuleSpec(
+                    match = rule.match,
+                    target = rule.target.name.lowercase(),
+                )
+            },
         dns = dns?.let { d ->
             ProviderDnsSpec(
                 servers = d.servers,

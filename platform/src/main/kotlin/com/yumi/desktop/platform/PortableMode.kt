@@ -34,7 +34,7 @@ object PortableDetector {
 
     fun currentOs(osName: String = System.getProperty("os.name").orEmpty()): PlatformOs = when {
         osName.startsWith("Windows", ignoreCase = true) -> PlatformOs.Windows
-        osName.equals("Mac OS X", ignoreCase = true) || osName.contains("Darwin", ignoreCase = true) -> PlatformOs.Mac
+        osName.contains("Mac", ignoreCase = true) || osName.contains("Darwin", ignoreCase = true) -> PlatformOs.Mac
         else -> PlatformOs.Linux
     }
 

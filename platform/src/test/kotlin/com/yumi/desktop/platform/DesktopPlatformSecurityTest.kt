@@ -74,13 +74,122 @@ class DesktopPlatformSecurityTest {
             expectedSha256 = digest,
             pid = 123L,
             owner = "501",
-            currentServicePath = "/Users/alice/Yumi.app/Contents/Resources/service/yumi-service",
+            currentServicePath = "/Users/alice/Yumi.app/Contents/app/resources/service/yumi-service",
             macOs = true,
         ) { staged -> "installer -pkg $staged -target /" }
         assertTrue(macScript.contains("shasum -a 256 -c -"))
         assertTrue(macScript.contains("installer -pkg \"\$stage/update.pkg\" -target /"))
-        assertTrue(macScript.contains("'/Applications/Yumi.app/Contents/Resources/service/yumi-service'"))
-        assertTrue(macScript.contains("'/Users/alice/Yumi.app/Contents/Resources/service/yumi-service'"))
+        val primaryIdx = macScript.indexOf("'/Applications/Yumi.app/Contents/app/resources/service/yumi-service'")
+        val legacyIdx = macScript.indexOf("'/Applications/Yumi.app/Contents/Resources/service/yumi-service'")
+        val chmodIdx = macScript.indexOf("chmod 755 \"\$svc\"")
+        val installIdx = macScript.indexOf("\"\$svc\" --install --owner 501")
+        assertTrue("Expected MAC_POST_INSTALL_SERVICE in update script: $macScript", primaryIdx >= 0)
+        assertTrue("Expected legacy fallback after primary path: $macScript", legacyIdx > primaryIdx)
+        assertTrue("Expected chmod 755 before --install: $macScript", chmodIdx in 0 until installIdx)
+        assertTrue(macScript.contains("'/Users/alice/Yumi.app/Contents/app/resources/service/yumi-service'"))
+        assertTrue(linuxScript.contains("chmod 755 '/opt/yumi/service/yumi-service'"))
+    }
+
+    @Test fun classifiesLocalizedMacOsascriptCancellationAndTechnicalErrors() {
+        assertEquals(ServiceRepair.Done, DesktopPlatform.classifyElevatedRunResult(0, ""))
+        assertEquals(ServiceRepair.Declined, DesktopPlatform.classifyElevatedRunResult(126, ""))
+        assertEquals(
+            ServiceRepair.Declined,
+            DesktopPlatform.classifyElevatedRunResult(1, "execution error: User canceled. (-128)"),
+        )
+        assertEquals(
+            ServiceRepair.Declined,
+            DesktopPlatform.classifyElevatedRunResult(1, "execution error: Пользователь отменил действие. (-128)"),
+        )
+        assertEquals(
+            ServiceRepair.Unavailable,
+            DesktopPlatform.classifyElevatedRunResult(1, "execution error: sh: /Applications/Yumi.app/...: Permission denied (1260)"),
+        )
+        assertEquals(
+            ServiceRepair.Unavailable,
+            DesktopPlatform.classifyElevatedRunResult(1, "execution error: failed with code -1280"),
+        )
+    }
+
+    @Test fun buildsSafeUnixRepairCommandForNonExecutableAndReadOnlyBinariesAndFallsBackUid() {
+        val exePath = "/Volumes/Yumi's DMG/Yumi.app/Contents/app/resources/service/yumi-service"
+        val execCmd = DesktopPlatform.buildUnixRepairInstallCommand(exePath, "501", canExecute = true)
+        assertEquals("'/Volumes/Yumi'\\''s DMG/Yumi.app/Contents/app/resources/service/yumi-service' --install --owner 501", execCmd)
+
+        val nonExecCmd = DesktopPlatform.buildUnixRepairInstallCommand(exePath, "501", canExecute = false)
+        assertTrue(nonExecCmd.contains("chmod 755 '/Volumes/Yumi'\\''s DMG/Yumi.app/Contents/app/resources/service/yumi-service'"))
+        assertTrue(nonExecCmd.contains("if [ -x '/Volumes/Yumi'\\''s DMG/Yumi.app/Contents/app/resources/service/yumi-service' ]"))
+        assertTrue(nonExecCmd.contains("mktemp /tmp/yumi-service.XXXXXX"))
+        assertTrue(nonExecCmd.contains("chmod 700 \"\$tmp\""))
+        assertTrue(nonExecCmd.contains("trap 'rm -f \"\$tmp\"' EXIT"))
+        assertTrue(nonExecCmd.contains("\"\$tmp\" --install --owner 501"))
+
+        assertEquals("501", DesktopPlatform.parseUnixUid("501\n"))
+        assertNull(DesktopPlatform.parseUnixUid(""))
+        assertNull(DesktopPlatform.parseUnixUid("root"))
+        assertNull(DesktopPlatform.parseUnixUid("501; id"))
+        assertNull(DesktopPlatform.parseUnixUid("12345678901"))
+
+        val fakeNonExec = File.createTempFile("yumi-nonexec-", ".bin").apply { deleteOnExit() }
+        assertEquals(
+            "501",
+            DesktopPlatform.currentUserOwner(
+                exe = fakeNonExec,
+                windows = false,
+                canExecute = false,
+                unixUidFallback = { "501\n" },
+            ),
+        )
+        assertNull(
+            DesktopPlatform.currentUserOwner(
+                exe = fakeNonExec,
+                windows = false,
+                canExecute = false,
+                unixUidFallback = { "not-a-uid" },
+            ),
+        )
+    }
+
+    @Test fun probeServiceExecutableSkipsNonExecutableBundledBinaryAndUsesInstalledHelperFallback() {
+        val dir = Files.createTempDirectory("yumi-probe-fallback-").toFile()
+        try {
+            val bundled = File(dir, "bundled/yumi-service").apply { parentFile.mkdirs(); writeText("bin") }
+            val installedHelper = File(dir, "helper/app.yumi.desktop.tunnel").apply { parentFile.mkdirs(); writeText("helper") }
+
+            val pickedWhenNonExec = resolveProbeServiceExecutable(
+                bundled = bundled,
+                windows = false,
+                macOs = true,
+                launcherDir = null,
+                cwd = dir,
+                installedFallbacks = listOf(installedHelper),
+                canExec = { it == installedHelper },
+            )
+            assertEquals(installedHelper, pickedWhenNonExec)
+
+            val pickedWhenExec = resolveProbeServiceExecutable(
+                bundled = bundled,
+                windows = false,
+                macOs = true,
+                launcherDir = null,
+                cwd = dir,
+                installedFallbacks = listOf(installedHelper),
+                canExec = { true },
+            )
+            assertEquals(bundled, pickedWhenExec)
+
+            assertTrue(DesktopPlatform.isMacOsName("Mac OS X"))
+            assertTrue(DesktopPlatform.isMacOsName("macOS"))
+            assertTrue(DesktopPlatform.isMacOsName("Darwin"))
+            assertFalse(DesktopPlatform.isMacOsName("Linux"))
+            assertFalse(DesktopPlatform.isMacOsName("Windows 11"))
+            assertEquals(
+                "/Applications/Yumi.app/Contents/app/resources/service/yumi-service",
+                DesktopPlatform.MAC_POST_INSTALL_SERVICE,
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test fun escapesXmlAndDesktopAutostartEntries() {

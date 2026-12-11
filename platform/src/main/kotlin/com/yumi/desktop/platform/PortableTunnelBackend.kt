@@ -34,6 +34,12 @@ enum class PortableHelperStartOutcome {
     Failed,
 }
 
+internal enum class ElevatedStartResult {
+    Started,
+    Declined,
+    Failed,
+}
+
 /**
  * Ephemeral portable service controller and [TunnelBackend].
  *
@@ -41,7 +47,7 @@ enum class PortableHelperStartOutcome {
  * - Never registers a Windows SCM service, Linux systemd unit, or macOS launchd plist.
  * - Uses per-session pipe / socket endpoints and stores service state under `<portableData>/service`.
  * - Launches elevated TUN on demand on first Connect; falls back cleanly to unprivileged
- *   `yumi-service --portable --proxy` (System Proxy mode) when elevation is declined or unavailable.
+ *   `yumi-service --portable --proxy` (System Proxy / local proxy mode) when elevation is declined or unavailable.
  */
 class PortableTunnelBackend(
     val portable: PortableEnvironment,
@@ -50,6 +56,8 @@ class PortableTunnelBackend(
     private val ownerProvider: (File) -> String? = { DesktopPlatform.currentUserOwner(it) },
     private val elevatedCheck: () -> Boolean = { DesktopPlatform.isProcessElevated() },
     private val disconnectedGeoUpdater: ((File, File) -> String?)? = null,
+    private val macElevatedRunner: (String) -> ServiceRepair = { DesktopPlatform.elevatedRunMac(it) },
+    private val unprivilegedProxyStarter: (suspend (File, String, File, Long) -> Boolean)? = null,
 ) : StreamingProbeBackend {
     private val lifecycleLock = Mutex()
     private val random = SecureRandom()
@@ -160,18 +168,23 @@ class PortableTunnelBackend(
         val stateDir = serviceStateDirectory().apply { mkdirs() }
         val parentPid = ProcessHandle.current().pid()
 
-        // 1. Try elevated TUN unless the user already declined elevation in this session.
+        // 1. Try elevated TUN unless the user explicitly declined elevation in this session.
+        // Technical launch failures (e.g. ServiceRepair.Unavailable) fall back for this connect
+        // without locking out future elevation attempts for the entire session.
         if (!elevationDeclinedThisSession) {
-            val tunStarted = startElevatedTunLocked(exe, owner, stateDir, parentPid)
-            if (tunStarted) {
-                activeMode = "tun"
-                return@withLock PortableHelperStartOutcome.StartedTun
+            when (startElevatedTunLocked(exe, owner, stateDir, parentPid)) {
+                ElevatedStartResult.Started -> {
+                    activeMode = "tun"
+                    return@withLock PortableHelperStartOutcome.StartedTun
+                }
+                ElevatedStartResult.Declined -> elevationDeclinedThisSession = true
+                ElevatedStartResult.Failed -> Unit
             }
-            elevationDeclinedThisSession = true
         }
 
-        // 2. Graceful non-admin fallback: unprivileged System Proxy mode (--portable --proxy).
-        val proxyStarted = startUnprivilegedProxyLocked(exe, owner, stateDir, parentPid)
+        // 2. Graceful non-admin fallback: unprivileged proxy mode (--portable --proxy).
+        val proxyStarted = unprivilegedProxyStarter?.invoke(exe, owner, stateDir, parentPid)
+            ?: startUnprivilegedProxyLocked(exe, owner, stateDir, parentPid)
         if (proxyStarted) {
             activeMode = "proxy"
             return@withLock PortableHelperStartOutcome.StartedProxyFallback
@@ -263,7 +276,12 @@ class PortableTunnelBackend(
         )
     }
 
-    private suspend fun startElevatedTunLocked(exe: File, owner: String, stateDir: File, parentPid: Long): Boolean {
+    private suspend fun startElevatedTunLocked(
+        exe: File,
+        owner: String,
+        stateDir: File,
+        parentPid: Long,
+    ): ElevatedStartResult {
         val sessionId = randomHex(16)
         return when (os) {
             PlatformOs.Windows -> {
@@ -284,20 +302,22 @@ class PortableTunnelBackend(
                             "--pipe", pipeName,
                             "--parent-pid", parentPid.toString(),
                         ).start()
-                    }.getOrNull() ?: return false
+                    }.getOrNull() ?: return ElevatedStartResult.Failed
                     helperProcess = proc
                     activeBackend = backend
-                    if (awaitHelperReady(backend, proc)) return true
+                    if (awaitHelperReady(backend, proc)) return ElevatedStartResult.Started
                     cleanupLocked()
-                    false
+                    ElevatedStartResult.Failed
                 } else {
                     val params = buildWindowsPortableArgs(owner, stateDir, pipeName, parentPid, proxy = false)
-                    val launched = withContext(Dispatchers.IO) { launchWindowsElevated(exe, params) }
-                    if (!launched) return false
+                    val launch = withContext(Dispatchers.IO) { launchWindowsElevated(exe, params) }
+                    if (launch != ServiceRepair.Done) {
+                        return if (launch == ServiceRepair.Declined) ElevatedStartResult.Declined else ElevatedStartResult.Failed
+                    }
                     activeBackend = backend
-                    if (awaitHelperReady(backend, null)) return true
+                    if (awaitHelperReady(backend, null)) return ElevatedStartResult.Started
                     cleanupLocked()
-                    false
+                    ElevatedStartResult.Failed
                 }
             }
             PlatformOs.Linux -> {
@@ -318,13 +338,14 @@ class PortableTunnelBackend(
                 val proc = runCatching { ProcessBuilder(cmd).redirectErrorStream(true).start() }.getOrNull()
                 if (proc == null) {
                     cleanupLocked()
-                    return false
+                    return ElevatedStartResult.Failed
                 }
                 helperProcess = proc
                 activeBackend = backend
-                if (awaitHelperReady(backend, proc, maxAttempts = 60)) return true
+                if (awaitHelperReady(backend, proc, maxAttempts = 60)) return ElevatedStartResult.Started
+                val declined = !alreadyRoot && !proc.isAlive && runCatching { proc.exitValue() == 126 }.getOrDefault(false)
                 cleanupLocked()
-                false
+                if (declined) ElevatedStartResult.Declined else ElevatedStartResult.Failed
             }
             PlatformOs.Mac -> {
                 val (socketPath, tempDir) = allocateUnixSocketPath(sessionId)
@@ -333,6 +354,7 @@ class PortableTunnelBackend(
                 val backend = UnixTunnelBackend(socketPath)
                 val alreadyRoot = withContext(Dispatchers.IO) { elevatedCheck() }
                 if (alreadyRoot) {
+                    val logFile = File(stateDir, ELEVATED_LAUNCH_LOG_NAME)
                     val proc = runCatching {
                         ProcessBuilder(
                             exe.absolutePath,
@@ -341,30 +363,51 @@ class PortableTunnelBackend(
                             "--state-dir", stateDir.absolutePath,
                             "--socket", socketPath.toString(),
                             "--parent-pid", parentPid.toString(),
-                        ).start()
+                        )
+                            .redirectErrorStream(true)
+                            .redirectOutput(ProcessBuilder.Redirect.appendTo(logFile))
+                            .start()
                     }.getOrNull()
                     if (proc == null) {
+                        appendElevatedLaunchLog(stateDir, "failed to launch portable helper directly as root")
                         cleanupLocked()
-                        return false
+                        return ElevatedStartResult.Failed
                     }
                     helperProcess = proc
                     activeBackend = backend
-                    if (awaitHelperReady(backend, proc)) return true
+                    if (awaitHelperReady(backend, proc)) return ElevatedStartResult.Started
+                    appendElevatedLaunchLog(stateDir, "portable helper launched as root did not open socket in time")
                     cleanupLocked()
-                    false
+                    ElevatedStartResult.Failed
                 } else {
                     val shellCmd = buildMacPortableElevateShellCommand(exe, owner, stateDir, socketPath, parentPid)
-                    val repair = withContext(Dispatchers.IO) { DesktopPlatform.elevatedRunMac(shellCmd) }
+                    val repair = withContext(Dispatchers.IO) { macElevatedRunner(shellCmd) }
                     if (repair != ServiceRepair.Done) {
+                        if (repair == ServiceRepair.Unavailable) {
+                            appendElevatedLaunchLog(
+                                stateDir,
+                                DesktopPlatform.lastElevationError() ?: "elevated macOS portable launch failed",
+                            )
+                        }
                         cleanupLocked()
-                        return false
+                        return if (repair == ServiceRepair.Declined) ElevatedStartResult.Declined else ElevatedStartResult.Failed
                     }
                     activeBackend = backend
-                    if (awaitHelperReady(backend, null)) return true
+                    if (awaitHelperReady(backend, null)) return ElevatedStartResult.Started
+                    appendElevatedLaunchLog(stateDir, "elevated macOS portable helper did not open socket in time")
                     cleanupLocked()
-                    false
+                    ElevatedStartResult.Failed
                 }
             }
+        }
+    }
+
+    private fun appendElevatedLaunchLog(stateDir: File, line: String) {
+        runCatching {
+            stateDir.mkdirs()
+            val logFile = File(stateDir, ELEVATED_LAUNCH_LOG_NAME)
+            val stamp = java.time.Instant.now().toString()
+            logFile.appendText("[$stamp] $line\n", Charsets.UTF_8)
         }
     }
 
@@ -510,19 +553,26 @@ class PortableTunnelBackend(
         return data.joinToString("") { "%02x".format(it) }
     }
 
-    private fun launchWindowsElevated(exe: File, params: String): Boolean = runCatching {
+    private fun launchWindowsElevated(exe: File, params: String): ServiceRepair = runCatching {
         val request = ShellAPI.SHELLEXECUTEINFO()
         request.lpVerb = "runas"
         request.lpFile = exe.absolutePath
         request.lpParameters = params
         request.nShow = WinUser.SW_HIDE
         request.fMask = 0x00000040 // SEE_MASK_NOCLOSEPROCESS
-        if (!Shell32.INSTANCE.ShellExecuteEx(request)) return false
+        if (!Shell32.INSTANCE.ShellExecuteEx(request)) {
+            return if (Kernel32.INSTANCE.GetLastError() == 1223 /* ERROR_CANCELLED */) {
+                ServiceRepair.Declined
+            } else {
+                ServiceRepair.Unavailable
+            }
+        }
         request.hProcess?.let { Kernel32.INSTANCE.CloseHandle(it) }
-        true
-    }.getOrDefault(false)
+        ServiceRepair.Done
+    }.getOrDefault(ServiceRepair.Unavailable)
 
     companion object {
+        internal const val ELEVATED_LAUNCH_LOG_NAME = "elevated-launch.log"
         internal fun windowsQuoteArg(value: String): String {
             if (value.isEmpty()) return "\"\""
             if (value.none { it == ' ' || it == '\t' || it == '"' }) return value
@@ -585,6 +635,7 @@ class PortableTunnelBackend(
             parentPid: Long,
         ): String {
             val q = DesktopPlatform::shellQuote
+            val logPath = stateDirPath.trimEnd('/') + "/$ELEVATED_LAUNCH_LOG_NAME"
             val cmd = listOf(
                 q(exePath),
                 "--portable",
@@ -593,7 +644,7 @@ class PortableTunnelBackend(
                 "--socket", q(socketPath),
                 "--parent-pid", parentPid.toString(),
             ).joinToString(" ")
-            return "nohup $cmd >/dev/null 2>&1 </dev/null & exit 0"
+            return "mkdir -p ${q(stateDirPath)} && nohup $cmd >>${q(logPath)} 2>&1 </dev/null & exit 0"
         }
     }
 }

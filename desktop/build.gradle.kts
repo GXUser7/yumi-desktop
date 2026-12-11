@@ -1,4 +1,7 @@
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+import org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask
 plugins { kotlin("jvm"); id("org.jetbrains.kotlin.plugin.compose"); id("org.jetbrains.compose") }
 
 // The release version, as the four-file version gate reads it.
@@ -33,18 +36,88 @@ val serviceOs = when {
     else -> "linux"
 }
 val serviceName = if ("win" in hostOs) "yumi-service.exe" else "yumi-service"
+val isUnixHost = serviceOs != "windows"
+val isMacHost = serviceOs == "macos"
+val isLinuxHost = serviceOs == "linux"
+
+fun ensureExecutableUnix(file: File) {
+    if (!file.isFile) return
+    runCatching {
+        Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("rwxr-xr-x"))
+    }
+    file.setExecutable(true, false)
+    check(file.canExecute()) { "Failed to mark bundled service binary executable: ${file.absolutePath}" }
+}
+
 val stageServiceBinary = tasks.register<Copy>("stageServiceBinary") {
     from(rootProject.layout.projectDirectory.file("runtime/$serviceName"))
     into(layout.projectDirectory.dir("resources/$serviceOs/service"))
     rename { serviceName }
+    if (isUnixHost) {
+        doLast {
+            ensureExecutableUnix(destinationDir.resolve(serviceName))
+        }
+    }
 }
-tasks.whenTaskAdded {
-    if (name in setOf("createDistributable", "packageDistributionForCurrentOS", "packageMsi", "packageDeb", "packageRpm", "packageDmg", "packagePkg")) {
+tasks.configureEach {
+    if (name in setOf(
+            "createDistributable", "createReleaseDistributable",
+            "packageDistributionForCurrentOS", "packageReleaseDistributionForCurrentOS",
+            "packageMsi", "packageDeb", "packageRpm", "packageDmg", "packagePkg",
+            "packageReleaseMsi", "packageReleaseDeb", "packageReleaseRpm", "packageReleaseDmg", "packageReleasePkg",
+        )
+    ) {
         dependsOn(stageServiceBinary)
     }
     // prepareAppResources copies the resources tree into the image, so the service binary has to
     // be staged before it runs, not after.
-    if (name == "prepareAppResources") { dependsOn(stageServiceBinary) }
+    if (name == "prepareAppResources") {
+        dependsOn(stageServiceBinary)
+        if (isUnixHost) {
+            doLast {
+                outputs.files.asFileTree
+                    .matching { include("**/service/yumi-service") }
+                    .forEach { ensureExecutableUnix(it) }
+            }
+        }
+    }
+}
+// Compose 1.11.1's AbstractJPackageTask.prepareWorkingDir copies appResourcesDir into its staging
+// directory via Kotlin File.copyTo(), stripping POSIX +x bits (0755 -> 0644) before jpackage runs.
+// Restore 0755 on the created app-image immediately after createDistributable (and re-sign Yumi.app
+// on macOS before packageDmg/packagePkg consume it via --app-image). On Linux, also feed that fixed
+// app-image into packageDeb/packageRpm so .deb and .rpm preserve 0755 on yumi-service.
+if (isUnixHost) {
+    tasks.withType<AbstractJPackageTask>().configureEach {
+        if (name == "createDistributable" || name == "createReleaseDistributable") {
+            doLast {
+                val dest = destinationDir.get().asFile
+                val serviceBinaries = dest.walkTopDown()
+                    .filter { it.isFile && it.name == "yumi-service" }
+                    .toList()
+                check(serviceBinaries.isNotEmpty()) {
+                    "Expected bundled yumi-service inside ${dest.absolutePath}"
+                }
+                serviceBinaries.forEach { ensureExecutableUnix(it) }
+                if (isMacHost) {
+                    val appBundle = dest.listFiles()?.firstOrNull { it.isDirectory && it.name.endsWith(".app") }
+                        ?: error("Expected .app bundle inside ${dest.absolutePath}")
+                    val sign = ProcessBuilder("codesign", "--force", "--deep", "--sign", "-", appBundle.absolutePath)
+                        .redirectErrorStream(true)
+                        .start()
+                    val signOut = sign.inputStream.bufferedReader().use { it.readText() }
+                    check(sign.waitFor() == 0) {
+                        "codesign failed for ${appBundle.absolutePath}: $signOut"
+                    }
+                }
+            }
+        } else if (isLinuxHost && name in setOf("packageDeb", "packageRpm", "packageReleaseDeb", "packageReleaseRpm")) {
+            val distName = if (name.startsWith("packageRelease")) "createReleaseDistributable" else "createDistributable"
+            val distTask = tasks.named<AbstractJPackageTask>(distName)
+            dependsOn(distTask)
+            appImage.set(distTask.flatMap { it.destinationDir.dir("Yumi") })
+        }
+    }
 }
 
 compose.desktop {

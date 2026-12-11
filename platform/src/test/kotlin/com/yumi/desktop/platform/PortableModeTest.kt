@@ -364,16 +364,18 @@ class PortableModeTest {
             assertTrue(winArgs.contains("--state-dir \""))
             assertTrue(winArgs.contains("--parent-pid 1234"))
 
-            // macOS osascript shell quoting with spaces, apostrophes, and $
+            // macOS osascript shell quoting with spaces, apostrophes, and $ — must log stderr to stateDir, never /dev/null
             val macShell = PortableTunnelBackend.buildMacPortableElevateShellCommand(
-                exePath = "/Volumes/Bob's Drive/Yumi \$1/Yumi.app/Contents/Resources/service/yumi-service",
+                exePath = "/Volumes/Bob's Drive/Yumi \$1/Yumi.app/Contents/app/resources/service/yumi-service",
                 owner = "501",
                 stateDirPath = "/Volumes/Bob's Drive/Yumi \$1/data/service",
                 socketPath = "/tmp/yumi-p/t.sock",
                 parentPid = 555L,
             )
-            assertTrue(macShell.contains("'/Volumes/Bob'\\''s Drive/Yumi \$1/Yumi.app/Contents/Resources/service/yumi-service'"))
+            assertTrue(macShell.contains("'/Volumes/Bob'\\''s Drive/Yumi \$1/Yumi.app/Contents/app/resources/service/yumi-service'"))
             assertTrue(macShell.contains("--parent-pid 555"))
+            assertTrue(macShell.contains("'/Volumes/Bob'\\''s Drive/Yumi \$1/data/service/elevated-launch.log'"))
+            assertFalse("Elevated launch must not discard stderr to /dev/null", macShell.contains(">/dev/null"))
             assertTrue(macShell.endsWith("& exit 0"))
 
             // Missing service binary -> honest service_missing
@@ -587,6 +589,68 @@ class PortableModeTest {
                 assertNull(probeReply.probeResults)
                 assertEquals("", backend.activeMode)
                 assertFalse(backend.elevationDeclinedThisSession)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun portableMacOnlyMarksElevationDeclinedOnExplicitUserCancelAndLogsTechnicalErrors() {
+        assertEquals(PlatformOs.Mac, PortableDetector.currentOs("macOS"))
+        assertEquals(PlatformOs.Mac, PortableDetector.currentOs("Mac OS X"))
+
+        val dir = Files.createTempDirectory("yumi-port-mac-elev-").toFile()
+        val dataDir = File(dir, "data").apply { mkdirs() }
+        val fakeExe = File(dir, "yumi-service").apply { writeText("stub") }
+        try {
+            val env = PortableEnvironment(enabled = true, rootDirectory = dir, dataDirectory = dataDir)
+
+            // 1. Technical launch error (ServiceRepair.Unavailable) falls back to proxy without locking out future elevation.
+            var runnerCalls = 0
+            val techFailBackend = PortableTunnelBackend(
+                portable = env,
+                os = PlatformOs.Mac,
+                serviceExeProvider = { fakeExe },
+                ownerProvider = { "501" },
+                elevatedCheck = { false },
+                macElevatedRunner = {
+                    runnerCalls++
+                    ServiceRepair.Unavailable
+                },
+                unprivilegedProxyStarter = { _, _, _, _ -> true },
+            )
+            runBlocking {
+                val outcome = techFailBackend.ensureStarted()
+                assertEquals(PortableHelperStartOutcome.StartedProxyFallback, outcome)
+                assertEquals(1, runnerCalls)
+                assertFalse(
+                    "Technical elevation failure must not mark elevationDeclinedThisSession",
+                    techFailBackend.elevationDeclinedThisSession,
+                )
+            }
+            val elevLog = File(dataDir, "service/${PortableTunnelBackend.ELEVATED_LAUNCH_LOG_NAME}")
+            assertTrue("Expected elevated-launch.log to record technical failure", elevLog.isFile && elevLog.readText().isNotBlank())
+
+            // 2. Explicit user cancel (ServiceRepair.Declined) marks elevationDeclinedThisSession = true.
+            var declineCalls = 0
+            val declinedBackend = PortableTunnelBackend(
+                portable = env,
+                os = PlatformOs.Mac,
+                serviceExeProvider = { fakeExe },
+                ownerProvider = { "501" },
+                elevatedCheck = { false },
+                macElevatedRunner = {
+                    declineCalls++
+                    ServiceRepair.Declined
+                },
+                unprivilegedProxyStarter = { _, _, _, _ -> false },
+            )
+            runBlocking {
+                assertEquals(PortableHelperStartOutcome.Failed, declinedBackend.ensureStarted())
+                assertTrue("Explicit cancel must set elevationDeclinedThisSession", declinedBackend.elevationDeclinedThisSession)
+                // Second attempt must skip macElevatedRunner now that user declined.
+                assertEquals(PortableHelperStartOutcome.Failed, declinedBackend.ensureStarted())
+                assertEquals(1, declineCalls)
             }
         } finally {
             dir.deleteRecursively()

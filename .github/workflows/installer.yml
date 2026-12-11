@@ -156,6 +156,8 @@ jobs:
           test -f "dist/Yumi-Desktop-$VERSION-linux-amd64.rpm"
           test -f "dist/Yumi-Desktop-$VERSION-linux-amd64-portable.tar.gz"
           (cd dist && for s in *.sha256; do sha256sum -c "$s"; done)
+          dpkg-deb -c "dist/Yumi-Desktop-$VERSION-linux-amd64.deb" | grep -Eq '^-rwx.+yumi-service$'
+          tar -tzvf "dist/Yumi-Desktop-$VERSION-linux-amd64-portable.tar.gz" | grep -Eq '^-rwx.+yumi-service$'
       - name: Service races and isolated nftables syntax
         run: |
           go -C service test -race ./... -count=1
@@ -210,6 +212,28 @@ jobs:
           test -f "dist/Yumi-Desktop-$VERSION-macos-arm64.pkg"
           test -f "dist/Yumi-Desktop-$VERSION-macos-arm64-portable.zip"
           (cd dist && for s in *.sha256; do shasum -a 256 -c "$s"; done)
+          VERIFY_TMP=$(mktemp -d)
+          DMG_MNT="$VERIFY_TMP/dmg"
+          mkdir -p "$DMG_MNT"
+          cleanup() {
+            hdiutil detach "$DMG_MNT" -force >/dev/null 2>&1 || true
+            rm -rf "$VERIFY_TMP"
+          }
+          trap cleanup EXIT
+          hdiutil attach "dist/Yumi-Desktop-$VERSION-macos-arm64.dmg" -nobrowse -readonly -mountpoint "$DMG_MNT"
+          test -x "$DMG_MNT/Yumi.app/Contents/app/resources/service/yumi-service"
+          codesign --verify --deep --strict "$DMG_MNT/Yumi.app"
+          hdiutil detach "$DMG_MNT"
+          pkgutil --expand-full "dist/Yumi-Desktop-$VERSION-macos-arm64.pkg" "$VERIFY_TMP/pkg"
+          PKG_APP=$(find "$VERIFY_TMP/pkg" -name 'Yumi.app' -type d | head -n 1)
+          test -n "$PKG_APP"
+          test -x "$PKG_APP/Contents/app/resources/service/yumi-service"
+          codesign --verify --deep --strict "$PKG_APP"
+          ditto -x -k "dist/Yumi-Desktop-$VERSION-macos-arm64-portable.zip" "$VERIFY_TMP/portable"
+          PORT_APP=$(find "$VERIFY_TMP/portable" -name 'Yumi.app' -type d | head -n 1)
+          test -n "$PORT_APP"
+          test -x "$PORT_APP/Contents/app/resources/service/yumi-service"
+          codesign --verify --deep --strict "$PORT_APP"
       - name: Service races and PF syntax
         run: |
           go -C service test -race ./... -count=1

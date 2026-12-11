@@ -468,8 +468,13 @@ data class LocalAddress(val label: String, val address: Inet4Address)
 enum class ServiceRepair { Done, Declined, Unavailable }
 
 object DesktopPlatform {
-    val isWindows = System.getProperty("os.name").startsWith("Windows")
-    val isMac = System.getProperty("os.name") == "Mac OS X"
+    internal fun isMacOsName(osName: String = System.getProperty("os.name").orEmpty()): Boolean {
+        val lower = osName.lowercase(java.util.Locale.ROOT)
+        return lower.contains("mac") || lower.contains("darwin")
+    }
+
+    val isWindows = System.getProperty("os.name").orEmpty().startsWith("Windows")
+    val isMac = isMacOsName()
 
     @Volatile private var cachedPortable: PortableEnvironment? = null
 
@@ -830,8 +835,8 @@ object DesktopPlatform {
             if (isMac) {
                 resources?.let { add(File(it, "service/yumi-service")) }
                 bundle?.let {
-                    add(File(it, "Contents/Resources/service/yumi-service"))
                     add(File(it, "Contents/app/resources/service/yumi-service"))
+                    add(File(it, "Contents/Resources/service/yumi-service"))
                 }
                 portableRoot?.let { add(File(it, "service/yumi-service")) }
             } else {
@@ -975,10 +980,12 @@ object DesktopPlatform {
         }
         val installServiceStep = if (macOs && file.name.endsWith(".pkg")) {
             val installedSvc = shellQuote(MAC_POST_INSTALL_SERVICE)
+            val legacySvc = shellQuote(MAC_LEGACY_POST_INSTALL_SERVICE)
             val fallbackSvc = shellQuote(currentServicePath)
-            "svc=$installedSvc; [ -x \"\$svc\" ] || svc=$fallbackSvc; \"\$svc\" --install --owner $owner"
+            "svc=$installedSvc; [ -f \"\$svc\" ] || svc=$legacySvc; [ -f \"\$svc\" ] || svc=$fallbackSvc; chmod 755 \"\$svc\" 2>/dev/null; \"\$svc\" --install --owner $owner"
         } else {
-            "${shellQuote(currentServicePath)} --install --owner $owner"
+            val svc = shellQuote(currentServicePath)
+            "chmod 755 $svc 2>/dev/null; $svc --install --owner $owner"
         }
         val installPkgStep = installCommandForStagePath(stagedExpr)
         val worker = "( trap 'rm -rf \"\$stage\"' EXIT; trap '' HUP; while kill -0 $pid 2>/dev/null; do sleep 1; done; $installPkgStep && { $installServiceStep; } ) >/dev/null 2>&1 </dev/null & exit 0"
@@ -999,7 +1006,8 @@ object DesktopPlatform {
         installCommandForStagePath: (String) -> String,
     ): Boolean = runCatching {
         val currentService = serviceExecutable()
-        val macPostInstall = File(MAC_POST_INSTALL_SERVICE).takeIf { isMac && file.name.endsWith(".pkg") && it.isFile }
+        val macPostInstall = listOf(File(MAC_POST_INSTALL_SERVICE), File(MAC_LEGACY_POST_INSTALL_SERVICE))
+            .firstOrNull { isMac && file.name.endsWith(".pkg") && it.isFile }
         val ownerExe = currentService ?: macPostInstall ?: return false
         val owner = currentUserOwner(ownerExe) ?: return false
         if (!owner.all(Char::isDigit)) return false
@@ -1016,34 +1024,54 @@ object DesktopPlatform {
         elevatedRun(script) == ServiceRepair.Done
     }.getOrDefault(false)
 
+    @Volatile private var lastElevationDiagnostic: String? = null
+
+    fun lastElevationError(): String? = lastElevationDiagnostic
+
+    private val appleScriptCancelCode = Regex("""(?<!\d)-128(?!\d)""")
+
+    internal fun classifyElevatedRunResult(exitCode: Int, diagnostic: String): ServiceRepair {
+        if (exitCode == 0) return ServiceRepair.Done
+        val cancelled = exitCode == 126 ||
+            diagnostic.contains("User canceled", ignoreCase = true) ||
+            appleScriptCancelCode.containsMatchIn(diagnostic)
+        return if (cancelled) ServiceRepair.Declined else ServiceRepair.Unavailable
+    }
+
     /*
      * One elevation prompt on every non-Windows platform: polkit on Linux, the administrator
      * dialog on macOS. The command runs inside the elevated shell, so the answer comes back only
      * when the work is actually done. Declining the prompt is an answer, not a fault: pkexec
-     * answers 126 and osascript reports the cancellation in its error text, and both become
-     * [ServiceRepair.Declined].
+     * answers 126 and osascript reports error -128 (or "User canceled") in its error text, and
+     * both become [ServiceRepair.Declined].
      */
-    private fun elevatedRun(command: String): ServiceRepair = runCatching {
-        val process = if (isMac) {
-            val appleScript = "do shell script " + "\"" + command.replace("\\", "\\\\").replace("\"", "\\\"") + "\" with administrator privileges"
-            ProcessBuilder("osascript", "-e", appleScript).redirectErrorStream(true).start()
-        } else {
-            ProcessBuilder("pkexec", "sh", "-c", command).redirectErrorStream(true).start()
+    private fun elevatedRun(command: String): ServiceRepair {
+        lastElevationDiagnostic = null
+        return try {
+            val process = if (isMac) {
+                val appleScript = "do shell script " + "\"" + command.replace("\\", "\\\\").replace("\"", "\\\"") + "\" with administrator privileges"
+                ProcessBuilder("osascript", "-e", appleScript).redirectErrorStream(true).start()
+            } else {
+                ProcessBuilder("pkexec", "sh", "-c", command).redirectErrorStream(true).start()
+            }
+            val output = CompletableFuture.supplyAsync { process.inputStream.bufferedReader().use { it.readText() } }
+            val done = process.waitFor(10, TimeUnit.MINUTES)
+            if (!done) {
+                process.destroyForcibly()
+                lastElevationDiagnostic = "elevation prompt timed out"
+                return ServiceRepair.Unavailable
+            }
+            val diagnostic = runCatching { output.get(5, TimeUnit.SECONDS) }.getOrDefault("").trim()
+            val result = classifyElevatedRunResult(process.exitValue(), diagnostic)
+            if (result == ServiceRepair.Unavailable) {
+                lastElevationDiagnostic = diagnostic.ifBlank { "elevation exited with code ${process.exitValue()}" }
+            }
+            result
+        } catch (error: Exception) {
+            lastElevationDiagnostic = error.message?.takeIf { it.isNotBlank() } ?: error::class.simpleName
+            ServiceRepair.Unavailable
         }
-        val output = CompletableFuture.supplyAsync { process.inputStream.bufferedReader().use { it.readText() } }
-        val done = process.waitFor(10, TimeUnit.MINUTES)
-        if (!done) {
-            process.destroyForcibly()
-            return ServiceRepair.Unavailable
-        }
-        val diagnostic = output.get(5, TimeUnit.SECONDS)
-        val cancelled = process.exitValue() == 126 || diagnostic.contains("User canceled", ignoreCase = true)
-        when {
-            process.exitValue() == 0 -> ServiceRepair.Done
-            cancelled -> ServiceRepair.Declined
-            else -> ServiceRepair.Unavailable
-        }
-    }.getOrDefault(ServiceRepair.Unavailable)
+    }
 
     /**
      * This account's owner id, asked of the service binary rather than worked out here.
@@ -1085,18 +1113,52 @@ object DesktopPlatform {
         }
     }.getOrDefault(false)
 
+    internal fun parseUnixUid(raw: String): String? =
+        raw.trim().takeIf { it.isNotEmpty() && it.all(Char::isDigit) && it.length <= 10 }
+
+    internal fun resolveUnixCurrentUid(uidReader: () -> String? = ::readUnixUidFromIdCommand): String? =
+        uidReader()?.let(::parseUnixUid)
+
+    private fun readUnixUidFromIdCommand(): String? = runCatching {
+        val proc = ProcessBuilder("id", "-u").start()
+        if (!proc.waitFor(3, TimeUnit.SECONDS)) {
+            proc.destroyForcibly()
+            return@runCatching null
+        }
+        if (proc.exitValue() != 0) return@runCatching null
+        proc.inputStream.bufferedReader().use { it.readText() }
+    }.getOrNull()
+
     fun currentUserOwner(): String? = serviceExecutable()?.let(::currentUserOwner)
 
-    internal fun currentUserOwner(exe: File): String? = runCatching {
-        val process = ProcessBuilder(exe.absolutePath, "--print-owner").start()
-        if (!process.waitFor(5, TimeUnit.SECONDS)) { process.destroyForcibly(); return@runCatching null }
-        if (process.exitValue() != 0) return@runCatching null
-        val text = process.inputStream.bufferedReader().use { it.readText() }.trim()
-        when {
-            isWindows -> text.takeIf { it.startsWith("S-") && it.length in 8..184 }
-            else -> text.takeIf { it.isNotEmpty() && it.all(Char::isDigit) && it.length <= 10 }
-        }
-    }.getOrNull()
+    internal fun currentUserOwner(
+        exe: File,
+        windows: Boolean = isWindows,
+        canExecute: Boolean = exe.canExecute(),
+        unixUidFallback: () -> String? = { resolveUnixCurrentUid() },
+    ): String? {
+        val fromBinary = if (windows || canExecute) {
+            runCatching {
+                val process = ProcessBuilder(exe.absolutePath, "--print-owner").start()
+                if (!process.waitFor(5, TimeUnit.SECONDS)) { process.destroyForcibly(); return@runCatching null }
+                if (process.exitValue() != 0) return@runCatching null
+                val text = process.inputStream.bufferedReader().use { it.readText() }.trim()
+                when {
+                    windows -> text.takeIf { it.startsWith("S-") && it.length in 8..184 }
+                    else -> parseUnixUid(text)
+                }
+            }.getOrNull()
+        } else null
+        if (fromBinary != null) return fromBinary
+        return if (!windows) unixUidFallback()?.let(::parseUnixUid) else null
+    }
+
+    internal fun buildUnixRepairInstallCommand(exePath: String, owner: String, canExecute: Boolean): String {
+        require(parseUnixUid(owner) != null) { "Invalid unix owner uid" }
+        val qExe = shellQuote(exePath)
+        if (canExecute) return "$qExe --install --owner $owner"
+        return "chmod 755 $qExe 2>/dev/null; if [ -x $qExe ]; then $qExe --install --owner $owner; else tmp=\$(mktemp /tmp/yumi-service.XXXXXX) || exit 1; trap 'rm -f \"\$tmp\"' EXIT; cp -- $qExe \"\$tmp\" && chmod 700 \"\$tmp\" && \"\$tmp\" --install --owner $owner; fi"
+    }
 
     internal fun waitForWindowsProcessSuccess(handle: WinNT.HANDLE?, timeoutMillis: Int = 60_000): ServiceRepair {
         val process = handle ?: return ServiceRepair.Unavailable
@@ -1130,7 +1192,7 @@ object DesktopPlatform {
         val exe = serviceExecutable() ?: return ServiceRepair.Unavailable
         val owner = currentUserOwner(exe) ?: return ServiceRepair.Unavailable
         if (!isWindows) {
-            return elevatedRun("${quote(exe)} --install --owner $owner")
+            return elevatedRun(buildUnixRepairInstallCommand(exe.absolutePath, owner, exe.canExecute()))
         }
         return runCatching {
             val request = ShellAPI.SHELLEXECUTEINFO()
@@ -1155,9 +1217,12 @@ object DesktopPlatform {
     internal const val PIPE_NAME = "\\\\.\\pipe\\YumiTunnel-v1"
     internal const val LOCAL_SYSTEM_SID = "S-1-5-18"
     internal const val BUILTIN_ADMINISTRATORS_SID = "S-1-5-32-544"
-    private const val MAC_POST_INSTALL_SERVICE = "/Applications/Yumi.app/Contents/Resources/service/yumi-service"
+    internal const val MAC_POST_INSTALL_SERVICE = "/Applications/Yumi.app/Contents/app/resources/service/yumi-service"
+    internal const val MAC_LEGACY_POST_INSTALL_SERVICE = "/Applications/Yumi.app/Contents/Resources/service/yumi-service"
+    internal const val MAC_INSTALLED_SERVICE_HELPER = "/Library/PrivilegedHelperTools/app.yumi.desktop.tunnel"
+    internal const val LINUX_INSTALLED_SERVICE_HELPER = "/usr/local/libexec/yumi-desktop/yumi-service"
     internal val SOCKET_PATH: String =
-        if (System.getProperty("os.name") == "Mac OS X") "/var/run/yumi/tunnel.sock" else "/run/yumi/tunnel.sock"
+        if (isMac) "/var/run/yumi/tunnel.sock" else "/run/yumi/tunnel.sock"
 
     private const val ERROR_FILE_NOT_FOUND = 2
     private const val ERROR_PATH_NOT_FOUND = 3
@@ -1200,12 +1265,22 @@ internal fun effectiveRequestTimeout(request: ServiceRequest, defaultMillis: Lon
         defaultMillis
     }
 
-fun probeServiceExecutable(): File? {
-    DesktopPlatform.serviceExecutable()?.takeIf { it.isFile }?.let { return it }
-    val windows = System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)
+internal fun resolveProbeServiceExecutable(
+    bundled: File?,
+    windows: Boolean,
+    macOs: Boolean,
+    launcherDir: File?,
+    cwd: File,
+    installedFallbacks: List<File> = if (windows) {
+        emptyList()
+    } else {
+        listOf(File(if (macOs) DesktopPlatform.MAC_INSTALLED_SERVICE_HELPER else DesktopPlatform.LINUX_INSTALLED_SERVICE_HELPER))
+    },
+    canExec: (File) -> Boolean = { it.canExecute() },
+): File? {
+    fun usable(file: File): Boolean = file.isFile && (windows || canExec(file))
+    bundled?.takeIf(::usable)?.let { return it }
     val binary = if (windows) "yumi-service.exe" else "yumi-service"
-    val launcherDir = System.getProperty("jpackage.app-path")?.let(::File)?.parentFile
-    val cwd = File(System.getProperty("user.dir") ?: ".")
     val candidates = buildList {
         if (launcherDir != null) {
             add(File(launcherDir, "service/$binary"))
@@ -1215,8 +1290,24 @@ fun probeServiceExecutable(): File? {
         add(File(cwd, "../runtime/$binary"))
         add(File(cwd, "service/$binary"))
         add(File(cwd, "../service/$binary"))
+        addAll(installedFallbacks)
     }
-    return candidates.firstOrNull { it.isFile && (windows || it.canExecute()) }
+    return candidates.firstOrNull(::usable)
+}
+
+fun probeServiceExecutable(): File? {
+    val osName = System.getProperty("os.name").orEmpty()
+    val windows = osName.contains("win", ignoreCase = true)
+    val macOs = DesktopPlatform.isMacOsName(osName)
+    val launcherDir = System.getProperty("jpackage.app-path")?.let(::File)?.parentFile
+    val cwd = File(System.getProperty("user.dir") ?: ".")
+    return resolveProbeServiceExecutable(
+        bundled = DesktopPlatform.serviceExecutable(),
+        windows = windows,
+        macOs = macOs,
+        launcherDir = launcherDir,
+        cwd = cwd,
+    )
 }
 
 fun openExternalUrl(url: String): Boolean {

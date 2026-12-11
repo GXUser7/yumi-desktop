@@ -135,6 +135,9 @@ class DesktopModel(
     @Volatile private var startupConnectPending = desktop.value.connectOnLaunch
     @Volatile private var settingsReconnectPending = false
     @Volatile private var proxyFallbackNotified = false
+    @Volatile private var localProxyNotified = false
+    private val tunnelLogLock = Any()
+    private var lastLoggedTunnelFailure: Triple<String, String?, String?>? = null
     private val subscriptionService = SubscriptionService(logs, strings, identity = {
         DeviceIdentity(settings.value.deviceId, System.getProperty("os.name"), System.getProperty("os.version"), "Yumi Desktop")
     }, probeEndpoint = { status.value.probe() })
@@ -343,7 +346,11 @@ class DesktopModel(
      * when the server is the thing that is broken. The service lowers it on any disconnect.
      */
     fun releaseKillSwitch() = action {
-        commands.withLock { cancelSpeed(); updateStatus(backend.request(ServiceRequest(command = "disconnect"))) }
+        commands.withLock {
+            cancelSpeed()
+            logs.trace(TUNNEL_TAG, "disconnect: requested reason=release_kill_switch")
+            updateStatus(backend.request(ServiceRequest(command = "disconnect")))
+        }
     }
 
     /** The programs on this machine, for the split-tunnelling picker. Read off the UI thread. */
@@ -357,6 +364,68 @@ class DesktopModel(
         try { block() } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { message.value = text("Не удалось выполнить действие. Проверьте данные и повторите.", "Operation failed. Check your input and retry.") }
     }
+    private fun sanitizeTunnelLogDetail(raw: String?): String? =
+        raw?.replace(Regex("\\s+"), " ")?.trim()?.take(300)?.takeIf { it.isNotEmpty() }
+
+    internal fun proxyFallbackNotice(status: ServiceStatus, macOs: Boolean = DesktopPlatform.isMac): String {
+        val endpoints = listOfNotNull(
+            status.proxyAddress.takeIf { it.isNotBlank() }?.let { "HTTP $it" },
+            status.socksAddress.takeIf { it.isNotBlank() }?.let { "SOCKS5 $it" },
+        ).joinToString(", ")
+        val endpointSuffix = if (endpoints.isNotEmpty()) " ($endpoints)" else ""
+        val localOnly = status.mode == "local_proxy" || (macOs && status.mode == "proxy")
+        return if (localOnly) {
+            text(
+                "Запущен портативный локальный прокси$endpointSuffix без прав администратора. Системный прокси ОС не настроен автоматически — укажите этот адрес в браузере или приложении. Для полного TUN-туннеля, килл свитча и раздельного туннелирования приложений нужны права администратора.",
+                "Started portable local proxy$endpointSuffix without administrator privileges. OS system-wide proxy was not configured automatically — set this address in your browser or app. Full TUN mode, kill switch, and per-app split tunneling require administrator privileges.",
+            )
+        } else {
+            val httpEndpoint = status.proxyAddress.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+            text(
+                "Подключение в портативном режиме системного прокси$httpEndpoint без прав администратора. Для полного TUN-туннеля, килл свитча и раздельного туннелирования приложений нужны права администратора.",
+                "Connected in portable System Proxy mode$httpEndpoint without administrator privileges. Full TUN mode, kill switch, and per-app split tunneling require administrator privileges.",
+            )
+        }
+    }
+
+    private fun recordTunnelStatusTransition(old: ServiceStatus, next: ServiceStatus) {
+        when (next.state) {
+            "failed", "unavailable" -> {
+                val failureKey = Triple(next.state, next.error, next.detail)
+                val shouldLog = synchronized(tunnelLogLock) {
+                    if (lastLoggedTunnelFailure == failureKey) {
+                        false
+                    } else {
+                        lastLoggedTunnelFailure = failureKey
+                        true
+                    }
+                }
+                if (shouldLog) {
+                    val errCode = next.error?.takeIf { it.isNotBlank() } ?: "none"
+                    val modePart = next.mode.takeIf { it.isNotBlank() }?.let { " mode=$it" }.orEmpty()
+                    val ksPart = if (next.killSwitch) " killSwitch=true" else ""
+                    val detailPart = sanitizeTunnelLogDetail(next.detail)?.let { " detail=$it" }.orEmpty()
+                    logs.trace(TUNNEL_TAG, "status: state=${next.state} error=$errCode$modePart$ksPart$detailPart")
+                }
+            }
+            "connected" -> {
+                synchronized(tunnelLogLock) { lastLoggedTunnelFailure = null }
+                if (old.state != "connected") {
+                    val modePart = next.mode.takeIf { it.isNotBlank() }?.let { " mode=$it" }.orEmpty()
+                    logs.trace(TUNNEL_TAG, "status: state=connected$modePart")
+                }
+                if (next.mode == "local_proxy" && !localProxyNotified && (proxyFallbackNotified || backend is PortableTunnelBackend)) {
+                    localProxyNotified = true
+                    proxyFallbackNotified = true
+                    message.value = proxyFallbackNotice(next)
+                }
+            }
+            "disconnected" -> {
+                synchronized(tunnelLogLock) { lastLoggedTunnelFailure = null }
+            }
+        }
+    }
+
     private fun updateStatus(next: ServiceStatus) {
         val old = status.value
         val saved = connection.value
@@ -377,6 +446,7 @@ class DesktopModel(
             if (next.connectedAt == old.connectedAt) (next.upload - old.upload).coerceAtLeast(0) else 0,
             if (next.connectedAt == old.connectedAt) (next.download - old.download).coerceAtLeast(0) else 0)
         status.value = next
+        recordTunnelStatusTransition(old, next)
         if (next.state in listOf("connecting", "disconnecting") && old.state != next.state) {
             statusPollWakeup.trySend(Unit)
         }
@@ -615,6 +685,7 @@ class DesktopModel(
                     logs.trace(PING_TAG, "continuation: cancelled reason=disconnect")
                     cancelPing()
                 }
+                logs.trace(TUNNEL_TAG, "disconnect: requested reason=user")
                 updateStatus(backend.request(ServiceRequest(command = "disconnect")))
             } else connectSelected()
         }
@@ -1119,16 +1190,20 @@ class DesktopModel(
         if (node == null) { message.value = text("Добавьте подписку и выберите сервер.", "Add a subscription and choose a server."); return }
         settingsReconnectPending = false
         synchronized(settingsLock) { settingsBurstBaseKey = null }
+        synchronized(tunnelLogLock) { lastLoggedTunnelFailure = null }
         var startedProxyFallback = false
         if (backend is PortableTunnelBackend) {
             serviceInstalling.value = true
             val outcome = try { backend.ensureStarted() } finally { serviceInstalling.value = false }
             when (outcome) {
                 PortableHelperStartOutcome.MissingService -> {
+                    logs.trace(TUNNEL_TAG, "portable: start failed reason=service_missing")
                     updateStatus(ServiceStatus(state = "unavailable", error = "service_missing", mode = "portable"))
                     return
                 }
                 PortableHelperStartOutcome.Failed -> {
+                    val detail = sanitizeTunnelLogDetail(DesktopPlatform.lastElevationError())?.let { " detail=$it" }.orEmpty()
+                    logs.trace(TUNNEL_TAG, "portable: start failed reason=helper_unavailable$detail")
                     updateStatus(ServiceStatus(state = "unavailable", error = "service_unavailable", mode = "portable"))
                     message.value = text(
                         "Не удалось запустить портативный туннель или прокси-режим Yumi.",
@@ -1136,20 +1211,32 @@ class DesktopModel(
                     )
                     return
                 }
-                PortableHelperStartOutcome.StartedProxyFallback -> startedProxyFallback = true
+                PortableHelperStartOutcome.StartedProxyFallback -> {
+                    startedProxyFallback = true
+                    logs.trace(TUNNEL_TAG, "portable: started fallback=proxy")
+                }
                 PortableHelperStartOutcome.StartedTun, PortableHelperStartOutcome.AlreadyRunning -> Unit
             }
         }
-        val request = ConnectRequestFactory.create(
-            node = node,
-            settings = settings.value,
-            desktop = desktop.value,
-            providerProfile = profiles.providerProfileFor(node),
-            dnsOverride = profiles.selectedDnsProfile()?.url,
-        )
+        val request = try {
+            ConnectRequestFactory.create(
+                node = node,
+                settings = settings.value,
+                desktop = desktop.value,
+                providerProfile = profiles.providerProfileFor(node),
+                dnsOverride = profiles.selectedDnsProfile()?.url,
+            )
+        } catch (error: Exception) {
+            logs.trace(TUNNEL_TAG, "connect: request_failed error=${error::class.simpleName}")
+            throw error
+        }
         // Preserve geo/service metadata while the connect command is in flight. Dropping it
         // makes afterStatus mistake the next poll for newly downloaded databases and reconnect.
         val hotSwap = status.value.state == "connected"
+        logs.trace(
+            TUNNEL_TAG,
+            "connect: start protocol=${node.protocol.label} hotSwap=$hotSwap mode=${if (isPortable) "portable" else "service"}",
+        )
         if (hotSwap) {
             switching.value = true
         } else updateStatus(status.value.copy(state = "connecting", nodeId = node.id, error = null, detail = null))
@@ -1159,16 +1246,19 @@ class DesktopModel(
             updateStatus(reply)
             if (startedProxyFallback && !proxyFallbackNotified) {
                 proxyFallbackNotified = true
-                val endpoint = reply.proxyAddress.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
-                message.value = text(
-                    "Подключение в портативном режиме системного прокси$endpoint без прав администратора. Для полного TUN-туннеля, килл свитча и раздельного туннелирования приложений нужны права администратора.",
-                    "Connected in portable System Proxy mode$endpoint without administrator privileges. Full TUN mode, kill switch, and per-app split tunneling require administrator privileges.",
-                )
+                if (reply.mode == "local_proxy" || DesktopPlatform.isMac) {
+                    localProxyNotified = true
+                }
+                message.value = proxyFallbackNotice(reply)
             }
             if (reply.error == "hot_swap_failed") {
                 if (reply.nodeId != node.id) requestedNode = null
                 val summary = text("Не удалось сменить сервер. Предыдущее соединение сохранено.", "Could not switch servers. The previous connection is still active.")
                 val detail = reply.detail?.trim()?.takeIf { it.isNotEmpty() }
+                logs.trace(
+                    TUNNEL_TAG,
+                    "connect: hot_swap_failed" + (sanitizeTunnelLogDetail(detail)?.let { " detail=$it" } ?: ""),
+                )
                 message.value = if (detail != null) "$summary\n\n$detail" else summary
             }
         } finally { switching.value = false }
@@ -1595,20 +1685,31 @@ class DesktopModel(
     private suspend fun prepareService(): Boolean {
         serviceInstalling.value = true
         try {
+            logs.trace(TUNNEL_TAG, "repair: start")
             when (serviceInstaller?.invoke() ?: DesktopPlatform.repairService()) {
                 ServiceRepair.Done -> {
                     repeat(155) { attempt ->
                         updateStatus(backend.request(ServiceRequest(command = "status")))
-                        if (status.value.state != "unavailable") return true
+                        if (status.value.state != "unavailable") {
+                            logs.trace(TUNNEL_TAG, "repair: done state=${status.value.state}")
+                            return true
+                        }
                         delay(if (attempt < 10) 50L else 100L)
                     }
+                    logs.trace(TUNNEL_TAG, "repair: failed reason=service_unresponsive_after_install")
                     message.value = text("Служба установлена, но не ответила. Повторите подключение.", "The service was installed but did not respond. Retry the connection.")
                 }
-                ServiceRepair.Declined -> Unit
-                ServiceRepair.Unavailable -> message.value = text(
-                    "Не удалось установить или запустить службу Yumi.",
-                    "Could not install or start the Yumi service.",
-                )
+                ServiceRepair.Declined -> {
+                    logs.trace(TUNNEL_TAG, "repair: declined")
+                }
+                ServiceRepair.Unavailable -> {
+                    val detail = sanitizeTunnelLogDetail(DesktopPlatform.lastElevationError())?.let { " detail=$it" }.orEmpty()
+                    logs.trace(TUNNEL_TAG, "repair: failed reason=unavailable$detail")
+                    message.value = text(
+                        "Не удалось установить или запустить службу Yumi.",
+                        "Could not install or start the Yumi service.",
+                    )
+                }
             }
             return false
         } finally { serviceInstalling.value = false }
@@ -1640,6 +1741,7 @@ class DesktopModel(
             (status.value.state in listOf("connecting", "connected", "disconnecting") || status.value.killSwitch)
         ) {
             cancelSpeed()
+            logs.trace(TUNNEL_TAG, "disconnect: requested reason=active_node_removed")
             updateStatus(backend.request(ServiceRequest(command = "disconnect")))
         }
     }
@@ -2085,6 +2187,7 @@ class DesktopModel(
         const val PROBE_TAG = "YumiProbe"
         const val FAILOVER_TAG = "YumiFailover"
         const val SUB_TAG = "YumiSub"
+        const val TUNNEL_TAG = "YumiTunnel"
         const val DEFAULT_SETTINGS_DEBOUNCE_MILLIS = 120L
         const val FAST_STATUS_POLL_MILLIS = 60L
         const val GEO_STATUS_POLL_MILLIS = 250L

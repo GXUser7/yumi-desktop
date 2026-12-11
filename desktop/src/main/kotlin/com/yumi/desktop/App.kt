@@ -256,7 +256,15 @@ enum class Page(val ru: String, val en: String, val icon: ImageVector) {
             if (blocked) add(m.text("Килл свитч удерживает интернет. Открой подключение, чтобы снять блокировку.", "The kill switch is holding traffic. Open Connection to lift the block."))
         }.joinToString("\n\n")
         checking -> m.text("Проверяем соединение…", "Checking connection…")
-        connected -> m.text("Защищено", "Protected")
+        connected -> if (status.mode == "local_proxy") {
+            val addr = status.proxyAddress.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+            m.text(
+                "Локальный прокси$addr — системный прокси ОС не настроен",
+                "Local proxy$addr — OS system proxy not configured",
+            )
+        } else {
+            m.text("Защищено", "Protected")
+        }
         status.state == "connecting" -> m.text("Подключение…", "Connecting…")
         status.state == "disconnecting" -> m.text("Отключение…", "Disconnecting…")
         else -> m.text("Не защищено", "Unprotected")
@@ -386,21 +394,22 @@ private val ReadingWidth = 860.dp
                     Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         ServerRow(m, node, latency, onServers, running)
                         ControlTile(m, status, node != null, Modifier.weight(1f), m::toggleConnection)
+                        val killSwitchHolding = status.killSwitch && status.state != "connected" && status.state != "connecting"
+                        val hasProblem = status.state in listOf("failed", "unavailable")
+                        val localProxyOnly = status.state == "connected" && status.mode == "local_proxy"
                         when {
-                            // A kill switch holding a dead tunnel is the one thing on this screen the user
-                            // must not miss: their internet is off on purpose, and here is how to turn it on.
-                            status.killSwitch && status.state != "connected" && status.state != "connecting" -> TroubleNote(
-                                Icons.Rounded.GppMaybe,
-                                m.text("Интернет закрыт килл свитчем", "The kill switch is holding traffic"),
-                                m.text(
-                                    "Туннель не работает, поэтому всё, что шло бы мимо него, заблокировано. Переподключись или сними блокировку.",
-                                    "The tunnel is down, so everything that would leave around it is blocked. Reconnect, or lift the block.",
-                                ),
+                            // A kill switch holding a dead tunnel must stay front and center, while
+                            // still surfacing the underlying ConnectionProblem error and detail.
+                            killSwitchHolding && hasProblem -> Column(
                                 Modifier.fillMaxWidth(),
-                                action = m.text("Снять блокировку", "Lift the block"),
-                                onAction = { m.releaseKillSwitch() },
-                            )
-                            status.state in listOf("failed", "unavailable") -> ConnectionProblem(m, status)
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                KillSwitchHoldingNote(m)
+                                ConnectionProblem(m, status)
+                            }
+                            killSwitchHolding -> KillSwitchHoldingNote(m)
+                            hasProblem -> ConnectionProblem(m, status)
+                            localProxyOnly -> LocalProxyOnlyNote(m, status)
                             !running && profiles.nodes.isEmpty() && profiles.subscriptions.isEmpty() -> TransferCard(m, onPair)
                             else -> LiveSessionTile(m)
                         }
@@ -431,15 +440,33 @@ private val ReadingWidth = 860.dp
             }
         }
         FlowFigure(m, status, node, Modifier.weight(1f).fillMaxWidth())
-        if (status.killSwitch && status.state !in listOf("connected", "connecting")) {
-            QuietButton(m.text("Снять блокировку интернета", "Lift the network block"), Modifier.fillMaxWidth(), Icons.Rounded.GppMaybe) { m.releaseKillSwitch() }
-        } else if (status.state in listOf("failed", "unavailable")) {
-            ConnectionProblem(m, status)
-        } else if (status.state !in listOf("connected", "connecting", "disconnecting") &&
-            profiles.nodes.isEmpty() && profiles.subscriptions.isEmpty()) {
-            QuietButton(m.text("Перенести с телефона", "Transfer from phone"), Modifier.fillMaxWidth(), Icons.Rounded.QrCodeScanner, onClick = onPair)
-        } else {
-            CompactSessionRates(m)
+        val killSwitchHolding = status.killSwitch && status.state !in listOf("connected", "connecting")
+        val hasProblem = status.state in listOf("failed", "unavailable")
+        val localProxyOnly = status.state == "connected" && status.mode == "local_proxy"
+        when {
+            killSwitchHolding && hasProblem -> {
+                QuietButton(
+                    m.text("Снять блокировку интернета", "Lift the network block"),
+                    Modifier.fillMaxWidth().testTag("lift-kill-switch"),
+                    Icons.Rounded.GppMaybe,
+                ) { m.releaseKillSwitch() }
+                ConnectionProblem(m, status)
+            }
+            killSwitchHolding -> QuietButton(
+                m.text("Снять блокировку интернета", "Lift the network block"),
+                Modifier.fillMaxWidth().testTag("lift-kill-switch"),
+                Icons.Rounded.GppMaybe,
+            ) { m.releaseKillSwitch() }
+            hasProblem -> ConnectionProblem(m, status)
+            localProxyOnly -> LocalProxyOnlyNote(m, status)
+            status.state !in listOf("connected", "connecting", "disconnecting") &&
+                profiles.nodes.isEmpty() && profiles.subscriptions.isEmpty() -> QuietButton(
+                m.text("Перенести с телефона", "Transfer from phone"),
+                Modifier.fillMaxWidth(),
+                Icons.Rounded.QrCodeScanner,
+                onClick = onPair,
+            )
+            else -> CompactSessionRates(m)
         }
     }
 }
@@ -578,6 +605,10 @@ private val ReadingWidth = 860.dp
     Column(modifier) {
         Kicker(
             when {
+                connected && status.mode == "local_proxy" -> {
+                    val addr = status.proxyAddress.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                    m.text("Локальный прокси$addr", "Local proxy$addr")
+                }
                 connected && node != null -> m.text("Туннель · ${node.protocol.label}", "Tunnel · ${node.protocol.label}")
                 else -> m.text("Туннель", "Tunnel")
             },
@@ -633,6 +664,37 @@ private val ReadingWidth = 860.dp
     Text(formatDuration(now - connectedAt), style = style, color = color, maxLines = 1)
 }
 
+@Composable private fun KillSwitchHoldingNote(m: DesktopModel) {
+    TroubleNote(
+        Icons.Rounded.GppMaybe,
+        m.text("Интернет закрыт килл свитчем", "The kill switch is holding traffic"),
+        m.text(
+            "Туннель не работает, поэтому всё, что шло бы мимо него, заблокировано. Переподключись или сними блокировку.",
+            "The tunnel is down, so everything that would leave around it is blocked. Reconnect, or lift the block.",
+        ),
+        Modifier.fillMaxWidth().testTag("kill-switch-note"),
+        action = m.text("Снять блокировку", "Lift the block"),
+        onAction = { m.releaseKillSwitch() },
+    )
+}
+
+@Composable private fun LocalProxyOnlyNote(m: DesktopModel, status: ServiceStatus) {
+    val endpoints = listOfNotNull(
+        status.proxyAddress.takeIf { it.isNotBlank() }?.let { "HTTP $it" },
+        status.socksAddress.takeIf { it.isNotBlank() }?.let { "SOCKS5 $it" },
+    ).joinToString(" · ").takeIf { it.isNotEmpty() }
+    TroubleNote(
+        Icons.Rounded.Info,
+        m.text("Локальный прокси (не системный)", "Local proxy only"),
+        m.text(
+            "Системный прокси ОС не настроен автоматически. Укажите этот адрес в браузере или приложении, либо подключитесь с правами администратора для TUN.",
+            "OS system proxy is not configured automatically. Set this address in your browser or app, or connect with administrator privileges for full TUN.",
+        ),
+        Modifier.fillMaxWidth().testTag("local-proxy-note"),
+        detail = endpoints,
+    )
+}
+
 /** Keep diagnostics outside the fixed poster, so the dock grid also holds for service errors. */
 @Composable private fun ConnectionProblem(m: DesktopModel, status: ServiceStatus) {
     val installing by m.serviceInstalling.collectAsState()
@@ -651,7 +713,7 @@ private val ReadingWidth = 860.dp
         Icons.Rounded.Warning,
         if (status.state == "failed") m.text("Не удалось подключиться", "Could not connect") else m.text("Служба недоступна", "Service unavailable"),
         subtitle,
-        Modifier.fillMaxWidth(),
+        Modifier.fillMaxWidth().testTag("connection-problem"),
         action = when {
             installing -> null
             status.state != "unavailable" -> null

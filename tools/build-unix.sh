@@ -196,6 +196,15 @@ if [ "$BUILD_PACKAGES" -eq 1 ]; then
         cp "$BINARIES/deb/yumi_${VERSION}_${DEB_ARCH}.deb"     "dist/Yumi-Desktop-$VERSION-linux-$DIST_ARCH.deb"
         cp "$BINARIES/rpm/yumi-$VERSION-1.${RPM_ARCH}.rpm"     "dist/Yumi-Desktop-$VERSION-linux-$DIST_ARCH.rpm"
     else
+        PKG_APP="$BINARIES/app/Yumi.app"
+        if [ -d "$PKG_APP" ]; then
+            PKG_SVC="$PKG_APP/Contents/app/resources/service/yumi-service"
+            [ -x "$PKG_SVC" ] || {
+                echo "Expected executable yumi-service missing at $PKG_SVC" >&2
+                exit 1
+            }
+            codesign --verify --deep --strict "$PKG_APP"
+        fi
         cp "$BINARIES/dmg/Yumi-$VERSION.dmg"                   "dist/Yumi-Desktop-$VERSION-macos-$DIST_ARCH.dmg"
         cp "$BINARIES/pkg/Yumi-$VERSION.pkg"                   "dist/Yumi-Desktop-$VERSION-macos-$DIST_ARCH.pkg"
     fi
@@ -298,6 +307,10 @@ EOF
         SVC_COUNT=0
         while IFS= read -r svc; do
             chmod 755 "$svc"
+            [ -x "$svc" ] || {
+                echo "Failed to mark bundled yumi-service executable: $svc" >&2
+                exit 1
+            }
             SVC_COUNT=$((SVC_COUNT + 1))
         done < <(find "$PORTABLE_DIR/Yumi.app" -name 'yumi-service' -type f)
         if [ "$SVC_COUNT" -eq 0 ]; then
@@ -310,6 +323,11 @@ EOF
         mkdir -p "$PORTABLE_DIR/Yumi.app/Contents/Resources"
         printf '%s\n' "$MARKER_TEXT" > "$PORTABLE_DIR/Yumi.app/Contents/Resources/yumi.portable"
         printf '%s\n' "$MARKER_TEXT" > "$PORTABLE_DIR/yumi.portable"
+
+        # Re-sign the bundle ad-hoc after modifying permissions and adding yumi.portable
+        # inside Contents/Resources so macOS arm64 does not reject the invalidated seal.
+        codesign --force --deep --sign - "$PORTABLE_DIR/Yumi.app"
+        codesign --verify --deep --strict "$PORTABLE_DIR/Yumi.app"
 
         cp -Rp runtime/licenses "$PORTABLE_DIR/licenses"
         cp LICENSE "$PORTABLE_DIR/LICENSE"

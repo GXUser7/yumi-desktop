@@ -58,6 +58,7 @@ type supervisor struct {
 	ackSeq                 uint64
 	ackNotify              chan struct{}
 	swapAckTimeout         time.Duration
+	workerStopTimeout      time.Duration
 	routeMonitorInterval   time.Duration
 	resolveDefaultOutbound func(string) (string, error)
 	onRouteRoam            func(Request) error
@@ -428,10 +429,18 @@ func (s *supervisor) stop() {
 		_ = input.Close()
 	}
 	if child != nil {
+		stopTimeout := s.workerStopTimeout
+		if stopTimeout <= 0 {
+			stopTimeout = 3 * time.Second
+		}
+		timer := time.NewTimer(stopTimeout)
 		select {
 		case <-done:
-		case <-time.After(8 * time.Second):
-			_ = child.Process.Kill()
+			timer.Stop()
+		case <-timer.C:
+			if child.Process != nil {
+				_ = child.Process.Kill()
+			}
 			<-done
 		}
 	}

@@ -217,7 +217,7 @@ class AutoSelectAndFailoverTest {
         val deSlow = makeNode("DE", "Slow", "198.51.100.10")
         val deFast = makeNode("DE", "Fast", "198.51.100.11")
         val nlExcluded = makeNode("NL", "Excluded", "198.51.100.12")
-        val probedIds = mutableListOf<String>()
+        val probedIds = CopyOnWriteArrayList<String>()
 
         withModel(
             nodes = listOf(deSlow, deFast, nlExcluded),

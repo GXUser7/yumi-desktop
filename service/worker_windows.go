@@ -67,6 +67,10 @@ func worker() {
 		fail("core_initialization_failed", err)
 		return
 	}
+	// Activate probeCallState socket tracking and fail-fast cancellation inside workers too so
+	// groupOutbound health probes abort promptly on hot-swap and disconnect even across
+	// context.WithoutCancel boundaries (fragment/XHTTP/gRPC).
+	installDesktopSystemDialer()
 	// The worker owns only Yumi's adapter. It never rewrites physical-adapter DNS or default routes.
 	defer cleanAdapter()
 	instance, err := core.New(config)
@@ -82,7 +86,13 @@ func worker() {
 		return
 	}
 	dns := newTunnelDNSProtection(initial.BlockIPv6, initial.BypassLAN)
-	defer func() { cleanAdapter(); instance.Close(); dns.close() }()
+	// Lift WFP DNS/IPv6 protection and flush TUN routes BEFORE closing the Xray instance so a
+	// slow outbound or Wintun teardown never leaves physical DNS blocked during disconnect.
+	defer func() {
+		dns.close()
+		cleanAdapter()
+		closeInstanceBounded(instance, 2*time.Second)
+	}()
 	if err = dns.enable(); err != nil {
 		fail("dns_configuration_failed", err)
 		return

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/xtls/xray-core/core"
 	xoutbound "github.com/xtls/xray-core/features/outbound"
@@ -233,4 +234,30 @@ func applyWorkerControl(
 		live.resetProxySessions()
 	}
 	return nil
+}
+
+// closeInstanceBounded prevents a stalled outbound or Wintun/utun driver teardown from hanging
+// worker exit past the supervisor's stop timeout; on timeout the process exits and the OS reclaims
+// any remaining handles immediately.
+func closeInstanceBounded(instance interface{ Close() error }, timeout time.Duration) bool {
+	if instance == nil {
+		return true
+	}
+	if timeout <= 0 {
+		_ = instance.Close()
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = instance.Close()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }

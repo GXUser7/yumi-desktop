@@ -134,8 +134,15 @@ fun main(args: Array<String>) {
             val strings = remember(language) { Strings { language } }
             val activeNodeId = (activeNode?.id ?: status.nodeId).takeIf { status.state in listOf("connected", "connecting", "disconnecting") }
             Item(strings.text("Открыть Yumi","Open Yumi"),onClick=open)
-            Item(if(status.state in listOf("connected","connecting"))strings.text("Отключить","Disconnect") else strings.text("Подключиться","Connect"),
-                enabled=status.state!="unavailable",onClick={model.toggleConnection()})
+            Item(
+                when (status.state) {
+                    "connected", "connecting" -> strings.text("Отключить", "Disconnect")
+                    "disconnecting" -> strings.text("Отключение…", "Disconnecting…")
+                    else -> strings.text("Подключиться", "Connect")
+                },
+                enabled = status.state !in listOf("unavailable", "disconnecting"),
+                onClick = { model.toggleConnection() },
+            )
             Separator()
             TrayServers(
                 profiles = profiles,

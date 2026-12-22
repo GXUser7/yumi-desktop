@@ -19,8 +19,10 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 enum class ConnectionHealth { Unchecked, Checking, Reachable, Unreachable }
 
@@ -98,8 +100,14 @@ class DesktopModel(
     }
     private val commands = Mutex()
     private val subscriptions = Mutex()
+    private val toggleLock = Any()
     private val settingsLock = Any()
     private val speedLock = Any()
+    private val connectionGen = AtomicLong(0)
+    private val activeConnectJob = AtomicReference<Job?>(null)
+    private val activeSwitchJob = AtomicReference<Job?>(null)
+    private val activeDisconnectJob = AtomicReference<Job?>(null)
+    private val disconnectInFlight = AtomicBoolean(false)
     private val settingsApplyGen = AtomicLong(0)
     private val selectNodeGen = AtomicLong(0)
     private var pendingSettingsWake: CompletableDeferred<Unit>? = null
@@ -242,21 +250,27 @@ class DesktopModel(
             var trafficAccumMs = STEADY_STATUS_POLL_MILLIS
             while (isActive) {
                 try {
-                    commands.withLock {
-                        updateStatus(backend.request(ServiceRequest(command = "status")))
-                        if (settingsReconnectPending && status.value.state == "connected") {
-                            settingsReconnectPending = false
-                            val base = synchronized(settingsLock) {
-                                val captured = settingsBurstBaseKey
-                                settingsBurstBaseKey = null
-                                captured
+                    val genBeforeStatus = connectionGen.get()
+                    if (!disconnectInFlight.get()) {
+                        commands.withLock {
+                            if (connectionGen.get() != genBeforeStatus || disconnectInFlight.get()) return@withLock
+                            val polled = backend.request(ServiceRequest(command = "status"))
+                            if (connectionGen.get() != genBeforeStatus || disconnectInFlight.get()) return@withLock
+                            updateStatus(polled)
+                            if (settingsReconnectPending && status.value.state == "connected") {
+                                settingsReconnectPending = false
+                                val base = synchronized(settingsLock) {
+                                    val captured = settingsBurstBaseKey
+                                    settingsBurstBaseKey = null
+                                    captured
+                                }
+                                if (base == null || currentReconnectKey() != base) {
+                                    cancelSpeed()
+                                    reconnectActive()
+                                }
+                            } else if (status.value.state in listOf("disconnected", "failed")) {
+                                settingsReconnectPending = false
                             }
-                            if (base == null || currentReconnectKey() != base) {
-                                cancelSpeed()
-                                reconnectActive()
-                            }
-                        } else if (status.value.state in listOf("disconnected", "failed")) {
-                            settingsReconnectPending = false
                         }
                     }
                     if (startupConnectPending && status.value.state == "disconnected") {
@@ -671,28 +685,108 @@ class DesktopModel(
                 if (reachable) millis.coerceAtLeast(1) else 0, System.currentTimeMillis(), failed = !reachable)
         }
     }
-    fun toggleConnection() = action {
-        commands.withLock {
+    fun toggleConnection(): Job {
+        val jobToStart: Job
+        synchronized(toggleLock) {
+            val currentState = status.value.state
+            if (currentState == "disconnecting" || disconnectInFlight.get()) {
+                return activeDisconnectJob.get() ?: CompletableDeferred(Unit)
+            }
             startupConnectPending = false
-            failoverSwitchJob?.cancel()
-            failoverSwitchJob = null
-            cancelSpeed()
-            if (status.value.state == "unavailable" && canInstallService && !prepareService()) return@withLock
-            if (status.value.state in listOf("connected", "connecting")) {
+            val gen = connectionGen.incrementAndGet()
+            if (currentState in listOf("connected", "connecting")) {
+                disconnectInFlight.set(true)
+                // Cancel any in-flight connect, Wave 1 sweep, server switch, or failover BEFORE
+                // waiting for `commands` so Disconnect never queues behind a slow probe or dead server.
+                activeConnectJob.getAndSet(null)?.cancel()
+                activeSwitchJob.getAndSet(null)?.cancel()
+                failoverSwitchJob?.cancel()
+                failoverSwitchJob = null
                 cancelPendingSwitchesAndApplies()
                 resetFailoverSession()
+                cancelSpeed()
                 if (pingRequests.value.isAutoContinuation && pinging.value) {
                     logs.trace(PING_TAG, "continuation: cancelled reason=disconnect")
                     cancelPing()
                 }
-                logs.trace(TUNNEL_TAG, "disconnect: requested reason=user")
-                updateStatus(backend.request(ServiceRequest(command = "disconnect")))
-            } else connectSelected()
+                val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                    try {
+                        commands.withLock {
+                            if (connectionGen.get() != gen) return@withLock
+                            logs.trace(TUNNEL_TAG, "disconnect: requested reason=user")
+                            updateStatus(backend.request(ServiceRequest(command = "disconnect")))
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        message.value = text(
+                            "Не удалось выполнить действие. Проверьте данные и повторите.",
+                            "Operation failed. Check your input and retry.",
+                        )
+                    }
+                }
+                job.invokeOnCompletion {
+                    disconnectInFlight.set(false)
+                    activeDisconnectJob.compareAndSet(job, null)
+                    if (status.value.state == "disconnecting") {
+                        statusPollWakeup.trySend(Unit)
+                    }
+                }
+                activeDisconnectJob.set(job)
+                jobToStart = job
+                // Move UI state to "disconnecting" eagerly so ControlTile shows progress at once
+                // and disables repeat clicks that would otherwise queue an immediate reconnect.
+                updateStatus(status.value.copy(state = "disconnecting", error = null, detail = null))
+            } else {
+                activeConnectJob.getAndSet(null)?.cancel()
+                failoverSwitchJob?.cancel()
+                failoverSwitchJob = null
+                lateinit var job: Job
+                job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                    try {
+                        commands.withLock {
+                            if (connectionGen.get() != gen) return@withLock
+                            failoverSwitchJob?.cancel()
+                            failoverSwitchJob = null
+                            cancelSpeed()
+                            if (status.value.state == "unavailable" && canInstallService && !prepareService()) return@withLock
+                            if (connectionGen.get() != gen) return@withLock
+                            if (status.value.state in listOf("connected", "connecting")) {
+                                cancelPendingSwitchesAndApplies()
+                                resetFailoverSession()
+                                if (pingRequests.value.isAutoContinuation && pinging.value) {
+                                    logs.trace(PING_TAG, "continuation: cancelled reason=disconnect")
+                                    cancelPing()
+                                }
+                                logs.trace(TUNNEL_TAG, "disconnect: requested reason=user")
+                                updateStatus(backend.request(ServiceRequest(command = "disconnect")))
+                            } else {
+                                connectSelected(expectedGen = gen)
+                            }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        message.value = text(
+                            "Не удалось выполнить действие. Проверьте данные и повторите.",
+                            "Operation failed. Check your input and retry.",
+                        )
+                    } finally {
+                        activeConnectJob.compareAndSet(job, null)
+                    }
+                }
+                activeConnectJob.set(job)
+                jobToStart = job
+            }
         }
+        jobToStart.start()
+        return jobToStart
     }
-    private suspend fun connectSelected(silentWhenEmpty: Boolean = false) {
+    private suspend fun connectSelected(silentWhenEmpty: Boolean = false, expectedGen: Long? = null) {
         val resolved = resolveForConnect(silentWhenEmpty) ?: return
+        if (expectedGen != null && connectionGen.get() != expectedGen) return
         connectNode(resolved.node)
+        if (expectedGen != null && connectionGen.get() != expectedGen) return
         if (!resolved.checkContinuation) return
 
         val currentSettings = settings.value
@@ -1272,27 +1366,39 @@ class DesktopModel(
 
     fun selectNode(id: String): Job {
         val gen = selectNodeGen.incrementAndGet()
-        return action {
-            val target = synchronized(settingsLock) {
-                if (selectNodeGen.get() != gen) return@action
-                val node = profiles.nodes.firstOrNull { it.id == id } ?: return@action
-                profiles.selectNode(id)
-                node
-            }
-            failoverSwitchJob?.cancel()
-            failoverSwitchJob = null
-            forgetFailoverHome()
-            if (status.value.state !in listOf("connected", "connecting") && !serviceInstalling.value) return@action
-            commands.withLock {
-                if (selectNodeGen.get() != gen) return@withLock
-                if (status.value.state !in listOf("connected", "connecting")) return@withLock
+        lateinit var job: Job
+        job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            try {
+                val target = synchronized(settingsLock) {
+                    if (selectNodeGen.get() != gen) return@launch
+                    val node = profiles.nodes.firstOrNull { it.id == id } ?: return@launch
+                    profiles.selectNode(id)
+                    node
+                }
                 failoverSwitchJob?.cancel()
                 failoverSwitchJob = null
                 forgetFailoverHome()
-                cancelSpeed()
-                connectNode(target)
+                if (status.value.state !in listOf("connected", "connecting") && !serviceInstalling.value) return@launch
+                commands.withLock {
+                    if (selectNodeGen.get() != gen) return@withLock
+                    if (status.value.state !in listOf("connected", "connecting")) return@withLock
+                    failoverSwitchJob?.cancel()
+                    failoverSwitchJob = null
+                    forgetFailoverHome()
+                    cancelSpeed()
+                    connectNode(target)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                message.value = text("Не удалось выполнить действие. Проверьте данные и повторите.", "Operation failed. Check your input and retry.")
+            } finally {
+                activeSwitchJob.compareAndSet(job, null)
             }
         }
+        activeSwitchJob.set(job)
+        job.start()
+        return job
     }
     private fun currentReconnectKey(
         appSettings: AppSettings = settings.value,
@@ -2146,6 +2252,9 @@ class DesktopModel(
         }
     }
     suspend fun close() {
+        connectionGen.incrementAndGet()
+        activeConnectJob.getAndSet(null)?.cancel()
+        activeSwitchJob.getAndSet(null)?.cancel()
         cancelPendingSwitchesAndApplies()
         pairingStartJob?.cancel()
         runCatching { pairing.stop() }

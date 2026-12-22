@@ -83,6 +83,7 @@ func worker() {
 		fail("core_initialization_failed", err)
 		return
 	}
+	installDesktopSystemDialer()
 	instance, err := core.New(config)
 	if err != nil {
 		fail("core_initialization_failed", err)
@@ -95,7 +96,7 @@ func worker() {
 		fail("core_initialization_failed", err)
 		return
 	}
-	defer instance.Close()
+	defer closeInstanceBounded(instance, 2*time.Second)
 	if err = instance.Start(); err != nil {
 		fail("tunnel_start_failed", err)
 		return

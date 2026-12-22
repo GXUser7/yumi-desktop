@@ -253,3 +253,96 @@ func TestGroupUsesWorkingCredentialsInsteadOfItsListeningFirstMember(t *testing.
 		t.Fatalf("group did not relay traffic: %q %v", result, err)
 	}
 }
+
+type stuckDispatchHandler struct {
+	entered chan struct{}
+	unblock chan struct{}
+	closed  chan struct{}
+}
+
+func (h *stuckDispatchHandler) Tag() string                           { return "proxy-node" }
+func (h *stuckDispatchHandler) Start() error                          { return nil }
+func (h *stuckDispatchHandler) SenderSettings() *cserial.TypedMessage { return nil }
+func (h *stuckDispatchHandler) ProxySettings() *cserial.TypedMessage  { return nil }
+func (h *stuckDispatchHandler) Close() error {
+	select {
+	case <-h.closed:
+	default:
+		close(h.closed)
+	}
+	select {
+	case <-h.unblock:
+	default:
+		close(h.unblock)
+	}
+	return nil
+}
+func (h *stuckDispatchHandler) Dispatch(_ context.Context, _ *transport.Link) {
+	// Deliberately ignores ctx.Done() until Close() unblocks it, mimicking a transport stuck
+	// across context.WithoutCancel on a dead server.
+	select {
+	case h.entered <- struct{}{}:
+	default:
+	}
+	<-h.unblock
+}
+
+func TestGroupCloseDoesNotHangWhenDeadMemberIgnoresContextCancel(t *testing.T) {
+	h := &stuckDispatchHandler{
+		entered: make(chan struct{}, 1),
+		unblock: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+	group := &groupOutbound{
+		members:     []xoutbound.Handler{h},
+		spec:        OutboundGroup{Members: make([]map[string]any, 1), Strategy: "cost"},
+		probeURL:    "http://198.51.100.1/generate_204",
+		initialWait: 20 * time.Millisecond,
+		closeWait:   60 * time.Millisecond,
+	}
+	if err := group.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-h.entered:
+	case <-time.After(time.Second):
+		t.Fatal("stuck member did not enter Dispatch")
+	}
+
+	started := time.Now()
+	if err := group.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("group.Close() stalled for %v on a member ignoring ctx cancel", elapsed)
+	}
+	select {
+	case <-h.closed:
+	default:
+		t.Fatal("stuck member was not closed after closeWait expired")
+	}
+}
+
+type blockingCloser struct {
+	unblock chan struct{}
+}
+
+func (b *blockingCloser) Close() error {
+	<-b.unblock
+	return nil
+}
+
+func TestCloseInstanceBoundedReturnsOnStalledClose(t *testing.T) {
+	b := &blockingCloser{unblock: make(chan struct{})}
+	defer close(b.unblock)
+
+	started := time.Now()
+	completed := closeInstanceBounded(b, 50*time.Millisecond)
+	elapsed := time.Since(started)
+	if completed {
+		t.Fatal("expected closeInstanceBounded to report timeout on stalled closer")
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("closeInstanceBounded stalled for %v", elapsed)
+	}
+}

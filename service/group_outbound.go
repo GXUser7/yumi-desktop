@@ -44,6 +44,7 @@ type groupOutbound struct {
 	refreshMu   sync.Mutex
 	probeURL    string
 	initialWait time.Duration
+	closeWait   time.Duration
 }
 
 func pickGroupMember(spec OutboundGroup, delays map[int]int) int {
@@ -193,7 +194,18 @@ func (g *groupOutbound) Retire() {
 func (g *groupOutbound) Close() error {
 	g.Retire()
 	if g.done != nil {
-		<-g.done
+		wait := time.Second
+		if g.closeWait > 0 {
+			wait = g.closeWait
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-g.done:
+			timer.Stop()
+		case <-timer.C:
+			// A dead member's transport may ignore ctx cancellation; proceed to close members
+			// so underlying sockets unblock instead of stalling hot-swap or worker teardown.
+		}
 	}
 	var err error
 	g.close.Do(func() {

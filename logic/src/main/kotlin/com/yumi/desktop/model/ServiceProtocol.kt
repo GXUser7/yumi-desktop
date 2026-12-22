@@ -316,18 +316,64 @@ object ConnectRequestFactory {
         maxSplit = maxSplit,
     )
 
+    private val PROVIDER_LIST_KEYS = setOf("domain", "ip", "source", "sourceIP")
+
+    private fun sanitizeProviderList(element: JsonElement): JsonArray? {
+        val raw = when (element) {
+            is JsonArray -> element.map { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content ?: return null }
+            is JsonPrimitive -> if (element.isString) listOf(element.content) else return null
+            else -> return null
+        }
+        val kept = raw
+            .map(String::trim)
+            .filter { it.isNotEmpty() && !it.startsWith("ext:", ignoreCase = true) }
+        return if (kept.isEmpty()) null else JsonArray(kept.map(::JsonPrimitive))
+    }
+
+    private fun sanitizeProviderMatch(match: JsonObject): JsonObject? {
+        if (ProviderProfileParser.isCatchAllMatch(match)) return null
+        val out = LinkedHashMap<String, JsonElement>(match.size)
+        for ((key, value) in match) {
+            if (key in PROVIDER_LIST_KEYS) {
+                val cleaned = sanitizeProviderList(value) ?: return null
+                out[key] = cleaned
+            } else {
+                out[key] = value
+            }
+        }
+        val normalized = JsonObject(out)
+        return if (normalized.isEmpty() || ProviderProfileParser.isCatchAllMatch(normalized)) null else normalized
+    }
+
+    private fun sanitizeProviderDnsServer(server: JsonElement): JsonElement? = when (server) {
+        is JsonPrimitive -> server.takeIf { it.isString && it.content.isNotBlank() }
+        is JsonObject -> {
+            val out = LinkedHashMap<String, JsonElement>(server.size)
+            for ((key, value) in server) {
+                if (key == "domains" || key == "expectIPs") {
+                    val cleaned = sanitizeProviderList(value) ?: return null
+                    out[key] = cleaned
+                } else {
+                    out[key] = value
+                }
+            }
+            JsonObject(out)
+        }
+        else -> null
+    }
+
     private fun ProviderProfile.toSpec(): ProviderProfileSpec = ProviderProfileSpec(
-        rules = rules
-            .filterNot { ProviderProfileParser.isCatchAllMatch(it.match) }
-            .map { rule ->
-                ProviderRuleSpec(
-                    match = rule.match,
-                    target = rule.target.name.lowercase(),
-                )
-            },
+        rules = rules.mapNotNull { rule ->
+            val sanitized = sanitizeProviderMatch(rule.match) ?: return@mapNotNull null
+            ProviderRuleSpec(
+                match = sanitized,
+                target = rule.target.name.lowercase(),
+            )
+        },
         dns = dns?.let { d ->
-            ProviderDnsSpec(
-                servers = d.servers,
+            val keptServers = d.servers.mapNotNull(::sanitizeProviderDnsServer)
+            if (keptServers.isEmpty()) null else ProviderDnsSpec(
+                servers = keptServers,
                 queryStrategy = d.queryStrategy,
             )
         },

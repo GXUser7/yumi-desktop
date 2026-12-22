@@ -502,3 +502,124 @@ func TestProviderRoutingDoesNotBreakSplitTunneling(t *testing.T) {
 		t.Fatalf("ExceptSelected 2ip.ru routed to %q, want proxy-node", got)
 	}
 }
+
+func TestProviderRoutingLargeDomainAndIPListsPassValidationAndXray(t *testing.T) {
+	domains := make([]any, 0, 1002)
+	for i := 0; i < 1000; i++ {
+		domains = append(domains, "domain:site"+strconv.Itoa(i)+".example.ru")
+	}
+	domains = append(domains, "ext:custom.dat:ru", "   ")
+
+	cidrs := make([]any, 0, 200)
+	for i := 0; i < 200; i++ {
+		cidrs = append(cidrs, "198.18."+strconv.Itoa(i)+".0/24")
+	}
+
+	req := fixture()
+	req.Options.SplitMode = "OnlySelected"
+	req.Options.Applications = []string{"chrome.exe"}
+	req.Options.ProviderProfile = &ProviderProfileSpec{
+		Rules: []ProviderRuleSpec{
+			{Match: map[string]any{"domain": []any{"domain:2ip.ru"}}, Target: "proxy"},
+			{Match: map[string]any{"port": 443}, Target: "proxy"},
+			{Match: map[string]any{"attrs": map[string]any{":method": "GET"}}, Target: "direct"},
+			{Match: map[string]any{"domain": domains}, Target: "direct"},
+			{Match: map[string]any{"ip": cidrs}, Target: "direct"},
+			{Match: map[string]any{"ip": []any{"ext:only-ext.dat:ru"}}, Target: "direct"},
+		},
+		DNS: &ProviderDnsSpec{
+			Servers:       []any{"8.8.8.8", "1.1.1.1"},
+			QueryStrategy: "UseIP",
+		},
+	}
+
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	decoded, err := decodeRequest(raw)
+	if err != nil {
+		t.Fatalf("decodeRequest rejected large real-world provider profile: %v", err)
+	}
+	doc := buildConfigWithGeoForOS("windows", decoded, 19090, "u", "p", false, false, geoCategories{}, "")
+	parse(t, doc)
+
+	// Verify Xray's router compiles all 1000 domains + 200 CIDRs and ext: entries were dropped cleanly.
+	stripped := cloneJSONMap(doc)
+	stripped["inbounds"] = []obj{}
+	cfgBytes, err := json.Marshal(stripped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cfgBytes), "ext:") {
+		t.Fatal("ext: reference leaked into built Xray config")
+	}
+	cfg, err := serial.LoadJSONConfig(bytes.NewReader(cfgBytes))
+	if err != nil {
+		t.Fatalf("LoadJSONConfig failed on 1000-domain provider profile: %v", err)
+	}
+	rCfg, _, err := extractRouterAndDNSConfigs(cfg)
+	if err != nil || rCfg == nil {
+		t.Fatalf("extractRouterAndDNSConfigs failed: %v", err)
+	}
+	rt := new(xrouter.Router)
+	if err := rt.Init(context.Background(), rCfg, nil, nil, nil); err != nil {
+		t.Fatalf("router Init failed: %v", err)
+	}
+	route, err := rt.PickRoute(&routeProbeCtx{testRoutingContext: testRoutingContext{port: 443}, domain: "site863.example.ru"})
+	if err != nil || route.GetOutboundTag() != "direct" {
+		t.Fatalf("expected 864th provider domain to route direct, got tag=%v err=%v", route, err)
+	}
+}
+
+func TestRejectedConnectPersistsFailureAndJournalsWithoutClobberingConnected(t *testing.T) {
+	t.Setenv("ProgramData", t.TempDir())
+	origState := stateDirOverride
+	stateDirOverride = t.TempDir()
+	t.Cleanup(func() { stateDirOverride = origState })
+
+	oversized := make([]any, maxProviderListEntries+1)
+	for i := range oversized {
+		oversized[i] = "domain:a" + strconv.Itoa(i) + ".example"
+	}
+	req := fixture()
+	req.Options.ProviderProfile = &ProviderProfileSpec{
+		Rules: []ProviderRuleSpec{
+			{Match: map[string]any{"domain": oversized}, Target: "direct"},
+		},
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Disconnected -> rejected connect must persist State:"failed" with Detail so status polls
+	// do not wipe the error banner back to "disconnected", and must write to worker.log.
+	s := newSupervisor()
+	reply := s.handleDecodedOrRejected(raw)
+	if reply.State != "failed" || reply.Error != "invalid_provider_rule" || !strings.Contains(reply.Detail, "entries") {
+		t.Fatalf("unexpected rejected reply: %+v", reply)
+	}
+	snap := s.snapshot()
+	if snap.State != "failed" || snap.Error != "invalid_provider_rule" || snap.Detail == "" {
+		t.Fatalf("expected persisted failed status for status poll, got %+v", snap)
+	}
+	tail := readWorkerJournalTail(64 * 1024)
+	if !strings.Contains(tail, "request rejected (connect): invalid_provider_rule") {
+		t.Fatalf("worker.log missing rejected connect entry:\n%s", tail)
+	}
+
+	// 2. Already connected -> rejected hot-swap must preserve State:"connected" (with Error+Detail
+	// in the reply) and log it, without clobbering the live connected tunnel state in s.snapshot().
+	s.mu.Lock()
+	s.status = Status{Version: 1, State: "connected", NodeID: "live-node"}
+	s.mu.Unlock()
+	reply2 := s.handleDecodedOrRejected(raw)
+	if reply2.State != "connected" || reply2.NodeID != "live-node" || reply2.Error != "invalid_provider_rule" || reply2.Detail == "" {
+		t.Fatalf("unexpected hot-swap rejected reply: %+v", reply2)
+	}
+	snap2 := s.snapshot()
+	if snap2.State != "connected" || snap2.NodeID != "live-node" {
+		t.Fatalf("rejected hot-swap clobbered connected status: %+v", snap2)
+	}
+}

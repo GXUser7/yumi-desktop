@@ -67,7 +67,7 @@ class DesktopModel(
         readOnlyPortable = portable.isReadOnly,
     )
     val strings = Strings { settings.value.language }
-    val logs = LogRepository(strings)
+    val logs = LogRepository(strings, logFile = if (backend !is DemoBackend) File(directory, "app.log") else null)
     val status = MutableStateFlow(ServiceStatus(state = "unavailable"))
     /** Status without 1 Hz byte/second-resolution ticks so screens that do not display them stay idle. */
     val uiStatus: Flow<ServiceStatus> = status
@@ -1327,9 +1327,15 @@ class DesktopModel(
         // Preserve geo/service metadata while the connect command is in flight. Dropping it
         // makes afterStatus mistake the next poll for newly downloaded databases and reconnect.
         val hotSwap = status.value.state == "connected"
+        val opts = request.options
+        val provRules = opts?.providerProfile?.rules?.size ?: 0
+        val provDns = opts?.providerProfile?.dns?.servers?.size ?: 0
         logs.trace(
             TUNNEL_TAG,
-            "connect: start protocol=${node.protocol.label} hotSwap=$hotSwap mode=${if (isPortable) "portable" else "service"}",
+            "connect: start protocol=${node.protocol.label} hotSwap=$hotSwap " +
+                "mode=${if (isPortable) "portable" else "service"} " +
+                "split=${opts?.splitMode ?: "none"} apps=${opts?.applications?.size ?: 0} " +
+                "providerRules=$provRules providerDns=$provDns",
         )
         if (hotSwap) {
             switching.value = true
@@ -1345,13 +1351,23 @@ class DesktopModel(
                 }
                 message.value = proxyFallbackNotice(reply)
             }
-            if (reply.error == "hot_swap_failed") {
+            val replyError = reply.error?.takeIf { it.isNotBlank() }
+            if (replyError == "hot_swap_failed") {
                 if (reply.nodeId != node.id) requestedNode = null
                 val summary = text("Не удалось сменить сервер. Предыдущее соединение сохранено.", "Could not switch servers. The previous connection is still active.")
                 val detail = reply.detail?.trim()?.takeIf { it.isNotEmpty() }
                 logs.trace(
                     TUNNEL_TAG,
                     "connect: hot_swap_failed" + (sanitizeTunnelLogDetail(detail)?.let { " detail=$it" } ?: ""),
+                )
+                message.value = if (detail != null) "$summary\n\n$detail" else summary
+            } else if (hotSwap && reply.state == "connected" && replyError != null) {
+                if (reply.nodeId != node.id) requestedNode = null
+                val detail = reply.detail?.trim()?.takeIf { it.isNotEmpty() }
+                val summary = serviceError(this, replyError, includeUnknown = detail == null)
+                logs.trace(
+                    TUNNEL_TAG,
+                    "connect: hot_swap_rejected error=$replyError" + (sanitizeTunnelLogDetail(detail)?.let { " detail=$it" } ?: ""),
                 )
                 message.value = if (detail != null) "$summary\n\n$detail" else summary
             }
@@ -2068,6 +2084,32 @@ class DesktopModel(
     }
     fun pingAll() { val nodes = profiles.nodes; pingRequests.update { PingRequest(it.sequence + 1, nodes) } }
     fun cancelPing() { pingRequests.update { PingRequest(it.sequence + 1, emptyList()) } }
+
+    fun diagnosticLogHeader(): String {
+        val st = status.value
+        val app = settings.value
+        val desk = desktop.value
+        val mode = st.mode.ifBlank { if (isPortable) "portable" else "service" }
+        val err = st.error?.takeIf { it.isNotBlank() } ?: "none"
+        return buildString {
+            appendLine("# Yumi Desktop $AppVersion (${System.getProperty("os.name").orEmpty()} ${System.getProperty("os.version").orEmpty()})")
+            append("# mode=$mode state=${st.state} error=$err split=${desk.splitMode} ")
+            append("apps=${if (desk.applicationsEnabled) desk.applications.size else 0} ")
+            append("domains=${if (desk.sitesEnabled) desk.domains.size else 0} ")
+            append("networks=${if (desk.sitesEnabled) desk.networks.size else 0} ")
+            append("providerRouting=${app.providerRouting} bypassRU=${desk.bypassRussia} geoReady=${st.geoReady}")
+        }
+    }
+
+    fun exportDiagnosticLogs(content: String): File? = runCatching {
+        val stamp = java.text.SimpleDateFormat("yyyy-MM-dd-HHmmss", Locale.US).format(java.util.Date())
+        val downloads = File(System.getProperty("user.home").orEmpty(), "Downloads")
+        val targetDir = if (downloads.isDirectory && downloads.canWrite()) downloads else directory
+        targetDir.mkdirs()
+        val out = File(targetDir, "yumi-desktop-$stamp.log.txt")
+        out.writeText(content, Charsets.UTF_8)
+        out
+    }.getOrNull()
 
     fun refreshServiceLogs(): Job {
         serviceLogsRefreshing.value = true

@@ -495,6 +495,7 @@ func (s *supervisor) consumeWorkerOutput(
 	scanner := bufio.NewScanner(output)
 	scanner.Buffer(make([]byte, 4096), maxFrame)
 	loggedFailure := false
+	loggedConnected := false
 	for scanner.Scan() {
 		var status Status
 		if json.Unmarshal(scanner.Bytes(), &status) != nil || status.Version != 1 {
@@ -523,6 +524,13 @@ func (s *supervisor) consumeWorkerOutput(
 			}
 		} else if status.Error != "" {
 			journalLine(formatWorkerFailure("worker error", status.Error, status.Detail))
+		} else if status.State == "connected" && !loggedConnected {
+			loggedConnected = true
+			mode := status.Mode
+			if mode == "" {
+				mode = "tun"
+			}
+			journalLine(fmt.Sprintf("worker connected (mode=%s)", mode))
 		}
 		if status.State == "connected" && onConnected != nil {
 			onConnected()
@@ -699,6 +707,7 @@ func (s *supervisor) connect(r Request) error {
 	}
 
 	if hasChild && !plan.fullRestart {
+		journalLine(fmt.Sprintf("connect: live-reload mode=tun outbound=%t router=%t dns=%t", plan.updateOutbound, plan.updateRouter, plan.updateDNS))
 		if r.Options.KillSwitch {
 			if err := s.raiseShield(workerRef, r.Options.BypassLAN); err != nil {
 				return errorWithDetail{"kill_switch_failed", err}
@@ -777,6 +786,15 @@ func (s *supervisor) connect(r Request) error {
 		return nil
 	}
 
+	provRules, provDns := 0, 0
+	if r.Options.ProviderProfile != nil {
+		provRules = len(r.Options.ProviderProfile.Rules)
+		if r.Options.ProviderProfile.DNS != nil {
+			provDns = len(r.Options.ProviderProfile.DNS.Servers)
+		}
+	}
+	journalLine(fmt.Sprintf("connect: start mode=tun split=%s apps=%d domains=%d networks=%d providerRules=%d providerDns=%d bypassRU=%t geoReady=%t",
+		r.Options.SplitMode, len(r.Options.Applications), len(r.Options.Domains), len(r.Options.Networks), provRules, provDns, r.Options.BypassRussia, geoReady))
 	s.stop()
 	port, err := freePort()
 	if err != nil {
@@ -978,6 +996,7 @@ func (s *supervisor) connectProxy(r Request) error {
 	}
 
 	if hasChild && !plan.fullRestart {
+		journalLine(fmt.Sprintf("connect: live-reload mode=proxy outbound=%t router=%t dns=%t", plan.updateOutbound, plan.updateRouter, plan.updateDNS))
 		bootstrapped := r
 		ranBootstrap := plan.updateOutbound || plan.updateDNS
 		if ranBootstrap {
@@ -1044,6 +1063,15 @@ func (s *supervisor) connectProxy(r Request) error {
 		return nil
 	}
 
+	provRules, provDns := 0, 0
+	if r.Options.ProviderProfile != nil {
+		provRules = len(r.Options.ProviderProfile.Rules)
+		if r.Options.ProviderProfile.DNS != nil {
+			provDns = len(r.Options.ProviderProfile.DNS.Servers)
+		}
+	}
+	journalLine(fmt.Sprintf("connect: start mode=proxy split=%s domains=%d networks=%d providerRules=%d providerDns=%d bypassRU=%t geoReady=%t",
+		r.Options.SplitMode, len(r.Options.Domains), len(r.Options.Networks), provRules, provDns, r.Options.BypassRussia, geoReady))
 	s.stop()
 	probePort, err := freePort()
 	if err != nil {
@@ -1335,10 +1363,12 @@ func (s *supervisor) handle(r Request) Status {
 	defer s.commands.Unlock()
 	switch r.Command {
 	case "disconnect":
+		journalLine("disconnect: requested")
 		s.stop()
 		s.releaseShield()
 		s.releaseLocationMode()
 		s.releaseSystemProxy()
+		journalLine("disconnect: done")
 	case "shutdown":
 		s.stop()
 		s.releaseShield()
@@ -1421,12 +1451,22 @@ func (s *supervisor) releaseLocationMode() {
 	}
 }
 
-/** Where the worker's stderr goes, capped and rotated each time. See the platform journals. */
+/** Where the worker's stderr and service events go, capped and rotated. See the platform journals. */
 func journalLine(line string) {
-	if f := workerJournal(); f != nil {
-		_, _ = f.WriteString(line + "\n")
+	if f := openWorkerJournalAppend(false); f != nil {
+		_, _ = f.WriteString(time.Now().Format("2006-01-02 15:04:05.000") + " [service] " + line + "\n")
 		_ = f.Close()
 	}
+}
+
+func extractRawCommand(data []byte) string {
+	var peek struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(data, &peek) == nil && peek.Command != "" {
+		return peek.Command
+	}
+	return "unknown"
 }
 
 /** A failure code for the app, carrying the sentence the library wrote for the detail line. */
@@ -1515,6 +1555,44 @@ One client connection: authenticated, one request frame in, one status frame out
 of ProbeStreamFrame frames for `probe_stream`). Separate read and write deadlines keep slow
 commands from starving the status reply.
 */
+func (s *supervisor) recordRejectedRequest(data []byte, err error) Status {
+	code := err.Error()
+	detail := ""
+	var detailed errorWithDetail
+	if errors.As(err, &detailed) {
+		code = detailed.code
+		detail = detailOf(detailed.cause)
+	}
+	cmd := extractRawCommand(data)
+	journalLine(formatWorkerFailure("request rejected ("+cmd+")", code, detail))
+	failed := Status{Version: 1, State: "failed", Error: code, Detail: detail, KillSwitch: s.shieldUp.Load()}
+	if cmd == "connect" {
+		// Persist failed connect validation when not connected so the next status poll does not
+		// wipe the error banner back to "disconnected". When already connected, preserve the live
+		// tunnel state in both s.status and the reply while still attaching Error + Detail.
+		s.mu.Lock()
+		if s.status.State == "connected" {
+			kept := s.status
+			kept.Error = code
+			kept.Detail = detail
+			kept.KillSwitch = s.shieldUp.Load()
+			s.mu.Unlock()
+			return kept
+		}
+		s.status = failed
+		s.mu.Unlock()
+	}
+	return failed
+}
+
+func (s *supervisor) handleDecodedOrRejected(data []byte) Status {
+	request, err := decodeRequest(data)
+	if err != nil {
+		return s.recordRejectedRequest(data, err)
+	}
+	return s.handle(request)
+}
+
 func serveClient(conn net.Conn, owner string, s *supervisor) {
 	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
@@ -1522,7 +1600,20 @@ func serveClient(conn net.Conn, owner string, s *supervisor) {
 		return
 	}
 	var size uint32
-	if binary.Read(conn, binary.BigEndian, &size) != nil || size == 0 || size > maxFrame {
+	if binary.Read(conn, binary.BigEndian, &size) != nil || size == 0 {
+		return
+	}
+	if size > maxFrame {
+		detail := fmt.Sprintf("request size %d exceeds %d byte limit", size, maxFrame)
+		journalLine(formatWorkerFailure("request rejected", "frame_too_large", detail))
+		failed := Status{Version: 1, State: "failed", Error: "frame_too_large", Detail: detail, KillSwitch: s.shieldUp.Load()}
+		s.mu.Lock()
+		if s.status.State != "connected" {
+			s.status = failed
+		}
+		s.mu.Unlock()
+		reply, _ := json.Marshal(failed)
+		_ = writeIPCFrame(conn, reply)
 		return
 	}
 	data := make([]byte, size)
@@ -1536,7 +1627,7 @@ func serveClient(conn net.Conn, owner string, s *supervisor) {
 	}
 	var status Status
 	if err != nil {
-		status = Status{Version: 1, State: "failed", Error: err.Error(), KillSwitch: s.shieldUp.Load()}
+		status = s.recordRejectedRequest(data, err)
 	} else {
 		status = s.handle(request)
 	}

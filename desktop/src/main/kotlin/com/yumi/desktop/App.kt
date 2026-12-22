@@ -706,7 +706,7 @@ private val ReadingWidth = 860.dp
             "service_missing" -> m.text("Служба туннеля не установлена или остановлена.", "The tunnel service is not installed, or is not running.")
             else -> m.text("Установите Yumi вместе с VPN-службой, чтобы подключаться.", "Install Yumi with its tunnel service to connect.")
         }
-        status.state == "failed" -> status.error?.let { serviceError(m, it) }
+        status.state == "failed" -> status.error?.let { serviceError(m, it, includeUnknown = status.detail.isNullOrBlank()) }
         else -> null
     }
     TroubleNote(
@@ -1003,17 +1003,20 @@ private val ReadingWidth = 860.dp
 
 /* ── Words for the service's error codes ──────────────────────────────────────────────────── */
 
-private fun serviceError(m: DesktopModel, code: String, includeUnknown: Boolean = false) = when (code) {
+internal fun serviceError(m: DesktopModel, code: String, includeUnknown: Boolean = false) = when (code) {
     "service_denied" -> m.text("Служба туннеля зарегистрирована на другую учётную запись.", "The tunnel service is registered to a different account.")
     "service_missing" -> m.text("Служба туннеля не установлена или остановлена.", "The tunnel service is not installed, or is not running.")
     "service_unavailable" -> m.text("Служба туннеля недоступна.", "The tunnel service is unavailable.")
     "platform_not_supported" -> m.text("Служба туннеля недоступна на этой платформе.", "The tunnel service is not available on this platform.")
     "worker_stopped" -> m.text("Ядро VPN неожиданно остановилось.", "The VPN core stopped unexpectedly.")
     "hot_swap_failed" -> m.text("Не удалось сменить сервер. Предыдущее соединение сохранено.", "Could not switch servers. The previous connection is still active.")
+    "hot_swap_timeout" -> m.text("Смена сервера заняла слишком много времени. Попробуй переподключиться.", "Switching servers timed out. Try reconnecting.")
     "dns_configuration_failed" -> m.text("Не удалось настроить DNS-защиту соединения.", "Could not configure DNS protection for the connection.")
     "invalid_group" -> m.text("Некорректная группа серверов в подписке.", "The subscription contains an invalid server group.")
     "invalid_dns" -> m.text("Проверь адрес DNS-резолвера.", "Check the DNS resolver address.")
     "invalid_application" -> m.text("Одно из приложений в туннелировании записано неправильно.", "One of the split-tunnelling applications is malformed.")
+    "invalid_domain", "invalid_network" ->
+        m.text("Проверь адреса сайтов и подсетей в раздельном туннелировании.", "Check the site domains and networks in split tunneling.")
     "kill_switch_failed" -> m.text("Не удалось включить килл свитч, поэтому туннель не поднят. Выключи его в настройках, чтобы подключиться без него.", "The kill switch could not be raised, so the tunnel was not started. Turn it off in Settings to connect without it.")
     "adapter_unavailable", "invalid_adapter" ->
         m.text("Выбранный адаптер недоступен. Подключи его или выбери «Автоматически» в настройках.", "The selected adapter is unavailable. Connect it or choose Automatic in Settings.")
@@ -1023,8 +1026,16 @@ private fun serviceError(m: DesktopModel, code: String, includeUnknown: Boolean 
         m.text("Проверь параметры фрагментации пакетов.", "Check the packet fragmentation settings.")
     "invalid_doh", "invalid_doh_url" ->
         m.text("Проверь URL DoH-резолвера для адресов серверов.", "Check the DoH resolver URL for server addresses.")
-    "invalid_rules", "invalid_provider_profile" ->
-        m.text("Проверь пользовательские правила или маршрутизацию подписки.", "Check custom routing rules or subscription routing profile.")
+    "invalid_rule", "invalid_rules", "invalid_provider_rule", "invalid_provider_profile", "too_many_rules" ->
+        m.text(
+            "Ошибка в правилах маршрутизации или профиле оператора. Попробуй обновить подписку или временно выключить «Маршрутизацию оператора».",
+            "Invalid routing rules or provider routing profile. Try refreshing the subscription or turning off Provider Routing.",
+        )
+    "frame_too_large", "invalid_request" ->
+        m.text(
+            "Конфигурация туннеля оказалась слишком большой или некорректной для службы.",
+            "The tunnel configuration request was too large or malformed for the service.",
+        )
     "invalid_probe", "invalid_probe_url", "invalid_probe_target" ->
         m.text("Проверь настройки URL-проверки задержки.", "Check latency probe URL and targets.")
     else -> m.text("Не удалось запустить туннель. Проверь VPN-службу и выбранный сервер.", "Could not start the tunnel. Check the service and selected server.") + if (includeUnknown) "\n\n$code" else ""

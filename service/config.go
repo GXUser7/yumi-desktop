@@ -8,6 +8,8 @@ import (
     "encoding/hex"
     "encoding/json"
     "errors"
+    "fmt"
+    "math"
     "net"
     "net/netip"
     "net/url"
@@ -182,7 +184,7 @@ type Status struct {
     Logs string `json:"logs,omitempty"`
 }
 
-const maxFrame = 1024 * 1024
+const maxFrame = 4 * 1024 * 1024
 type obj = map[string]any
 
 func decodeRequest(data []byte) (Request, error) {
@@ -384,88 +386,215 @@ var allowedProviderMatchKeys = map[string]bool{
     "network": true, "source": true, "sourceIP": true, "protocol": true, "attrs": true,
 }
 
+const (
+    maxProviderRules         = 512
+    maxProviderListEntries   = 16384
+    maxProviderTotalEntries  = 32768
+)
+
 func validateProviderProfile(pp *ProviderProfileSpec) error {
     if pp == nil {
         return nil
     }
-    if len(pp.Rules) > 512 {
-        return errors.New("too_many_rules")
+    if len(pp.Rules) > maxProviderRules {
+        return errorWithDetail{
+            code:  "too_many_rules",
+            cause: fmt.Errorf("provider profile has %d rules (max %d)", len(pp.Rules), maxProviderRules),
+        }
     }
-    for _, rule := range pp.Rules {
+    totalEntries := 0
+    for idx, rule := range pp.Rules {
         if rule.Target != "proxy" && rule.Target != "direct" && rule.Target != "block" {
-            return errors.New("invalid_provider_rule")
+            return errorWithDetail{
+                code:  "invalid_provider_rule",
+                cause: fmt.Errorf("provider rule #%d has unsupported target %q", idx+1, rule.Target),
+            }
         }
         if len(rule.Match) == 0 || len(rule.Match) > 16 {
-            return errors.New("invalid_provider_rule")
+            return errorWithDetail{
+                code:  "invalid_provider_rule",
+                cause: fmt.Errorf("provider rule #%d has %d match keys", idx+1, len(rule.Match)),
+            }
         }
         for key, val := range rule.Match {
             if !allowedProviderMatchKeys[key] {
-                return errors.New("invalid_provider_rule")
+                return errorWithDetail{
+                    code:  "invalid_provider_rule",
+                    cause: fmt.Errorf("provider rule #%d uses unsupported match key %q", idx+1, key),
+                }
             }
-            if err := validateProviderMatchValue(val); err != nil {
+            if err := validateProviderMatchValue(idx+1, key, val, &totalEntries); err != nil {
                 return err
             }
         }
     }
     if pp.DNS != nil {
         if len(pp.DNS.Servers) > 16 {
-            return errors.New("invalid_dns")
+            return errorWithDetail{
+                code:  "invalid_dns",
+                cause: fmt.Errorf("provider dns has %d servers (max 16)", len(pp.DNS.Servers)),
+            }
         }
         if qs := pp.DNS.QueryStrategy; qs != "" && qs != "UseIP" && qs != "UseIPv4" && qs != "UseIPv6" && qs != "UseSystem" {
-            return errors.New("invalid_dns")
+            return errorWithDetail{
+                code:  "invalid_dns",
+                cause: fmt.Errorf("provider dns has unsupported queryStrategy %q", qs),
+            }
         }
-        for _, srv := range pp.DNS.Servers {
+        for idx, srv := range pp.DNS.Servers {
             switch v := srv.(type) {
             case string:
                 if strings.TrimSpace(v) != "" && validateSingleDNS(v) != nil {
-                    return errors.New("invalid_dns")
+                    return errorWithDetail{
+                        code:  "invalid_dns",
+                        cause: fmt.Errorf("provider dns server #%d failed address validation", idx+1),
+                    }
                 }
             case map[string]any:
                 addr, _ := v["address"].(string)
                 if addr != "" && validateSingleDNS(addr) != nil {
-                    return errors.New("invalid_dns")
+                    return errorWithDetail{
+                        code:  "invalid_dns",
+                        cause: fmt.Errorf("provider dns server #%d failed address validation", idx+1),
+                    }
                 }
                 for dk := range v {
                     switch dk {
                     case "address", "port", "domains", "expectIPs", "skipFallback", "clientIP":
                     default:
-                        return errors.New("invalid_dns")
+                        return errorWithDetail{
+                            code:  "invalid_dns",
+                            cause: fmt.Errorf("provider dns server #%d uses unsupported field %q", idx+1, dk),
+                        }
                     }
                 }
             default:
-                return errors.New("invalid_dns")
+                return errorWithDetail{
+                    code:  "invalid_dns",
+                    cause: fmt.Errorf("provider dns server #%d has unsupported JSON type", idx+1),
+                }
             }
         }
     }
     return nil
 }
 
-func validateProviderMatchValue(v any) error {
+func validateProviderMatchValue(ruleNum int, key string, v any, totalEntries *int) error {
     checkStr := func(s string) error {
-        if len(s) > 512 || strings.ContainsAny(s, "\x00\r\n") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(s)), "ext:") {
-            return errors.New("invalid_provider_rule")
+        // Note: ext: references are dropped cleanly in carryProvider/filterListEntries
+        // rather than failing the whole tunnel connection.
+        if len(s) > 512 || strings.ContainsAny(s, "\x00\r\n") {
+            return errorWithDetail{
+                code:  "invalid_provider_rule",
+                cause: fmt.Errorf("provider rule #%d (%s) contains invalid string entry", ruleNum, key),
+            }
+        }
+        return nil
+    }
+    checkCount := func(n int) error {
+        if n > maxProviderListEntries {
+            return errorWithDetail{
+                code:  "invalid_provider_rule",
+                cause: fmt.Errorf("provider rule #%d (%s) has %d entries (max %d)", ruleNum, key, n, maxProviderListEntries),
+            }
+        }
+        *totalEntries += n
+        if *totalEntries > maxProviderTotalEntries {
+            return errorWithDetail{
+                code:  "too_many_rules",
+                cause: fmt.Errorf("provider profile exceeds %d total match entries", maxProviderTotalEntries),
+            }
         }
         return nil
     }
     switch x := v.(type) {
     case string:
+        if err := checkCount(1); err != nil {
+            return err
+        }
         return checkStr(x)
     case []any:
-        if len(x) > 512 {
-            return errors.New("invalid_provider_rule")
+        if err := checkCount(len(x)); err != nil {
+            return err
         }
         for _, elem := range x {
             s, ok := elem.(string)
             if !ok {
-                return errors.New("invalid_provider_rule")
+                return errorWithDetail{
+                    code:  "invalid_provider_rule",
+                    cause: fmt.Errorf("provider rule #%d (%s) contains non-string list element", ruleNum, key),
+                }
             }
             if err := checkStr(s); err != nil {
                 return err
             }
         }
         return nil
+    case []string:
+        if err := checkCount(len(x)); err != nil {
+            return err
+        }
+        for _, s := range x {
+            if err := checkStr(s); err != nil {
+                return err
+            }
+        }
+        return nil
+    case float64:
+        if (key == "port" || key == "sourcePort") && !math.IsNaN(x) && !math.IsInf(x, 0) && x == math.Trunc(x) && x >= 0 && x <= 65535 {
+            return checkCount(1)
+        }
+        return errorWithDetail{
+            code:  "invalid_provider_rule",
+            cause: fmt.Errorf("provider rule #%d (%s) has invalid numeric value", ruleNum, key),
+        }
+    case int:
+        if (key == "port" || key == "sourcePort") && x >= 0 && x <= 65535 {
+            return checkCount(1)
+        }
+        return errorWithDetail{
+            code:  "invalid_provider_rule",
+            cause: fmt.Errorf("provider rule #%d (%s) has invalid integer value", ruleNum, key),
+        }
+    case int64:
+        if (key == "port" || key == "sourcePort") && x >= 0 && x <= 65535 {
+            return checkCount(1)
+        }
+        return errorWithDetail{
+            code:  "invalid_provider_rule",
+            cause: fmt.Errorf("provider rule #%d (%s) has invalid integer value", ruleNum, key),
+        }
+    case map[string]any:
+        if key != "attrs" || len(x) > 64 {
+            return errorWithDetail{
+                code:  "invalid_provider_rule",
+                cause: fmt.Errorf("provider rule #%d (%s) has unsupported object value", ruleNum, key),
+            }
+        }
+        if err := checkCount(len(x)); err != nil {
+            return err
+        }
+        for ak, av := range x {
+            if err := checkStr(ak); err != nil {
+                return err
+            }
+            as, ok := av.(string)
+            if !ok {
+                return errorWithDetail{
+                    code:  "invalid_provider_rule",
+                    cause: fmt.Errorf("provider rule #%d (attrs) has non-string value", ruleNum),
+                }
+            }
+            if err := checkStr(as); err != nil {
+                return err
+            }
+        }
+        return nil
     default:
-        return errors.New("invalid_provider_rule")
+        return errorWithDetail{
+            code:  "invalid_provider_rule",
+            cause: fmt.Errorf("provider rule #%d (%s) has unsupported value type %T", ruleNum, key, v),
+        }
     }
 }
 
@@ -755,20 +884,24 @@ func formatDnsServerEntry(raw string) any {
 }
 
 func filterListEntries(raw any, geo bool, cats geoCategories) ([]string, bool) {
-    filterStr := func(s string) bool {
-        lower := strings.ToLower(strings.TrimSpace(s))
+    filterStr := func(s string) (string, bool) {
+        trimmed := strings.TrimSpace(s)
+        if trimmed == "" {
+            return "", false
+        }
+        lower := strings.ToLower(trimmed)
         if strings.HasPrefix(lower, "ext:") {
-            return false
+            return "", false
         }
         if strings.HasPrefix(lower, "geosite:") || strings.HasPrefix(lower, "geoip:") {
-            return geo && cats.knows(s)
+            return trimmed, geo && cats.knows(trimmed)
         }
-        return true
+        return trimmed, true
     }
     switch v := raw.(type) {
     case string:
-        if filterStr(v) {
-            return []string{v}, true
+        if kept, ok := filterStr(v); ok {
+            return []string{kept}, true
         }
         return nil, false
     case []any:
@@ -778,8 +911,16 @@ func filterListEntries(raw any, geo bool, cats geoCategories) ([]string, bool) {
             if !ok {
                 return nil, false
             }
-            if filterStr(s) {
-                out = append(out, s)
+            if kept, ok := filterStr(s); ok {
+                out = append(out, kept)
+            }
+        }
+        return out, len(out) > 0
+    case []string:
+        out := make([]string, 0, len(v))
+        for _, s := range v {
+            if kept, ok := filterStr(s); ok {
+                out = append(out, kept)
             }
         }
         return out, len(out) > 0

@@ -222,6 +222,10 @@ write into Program Files, but a program directory that changes under a running i
 kind of thing installers and anti-malware both take badly.
 */
 func workerJournal() *os.File {
+	return openWorkerJournalAppend(true)
+}
+
+func openWorkerJournalAppend(writeHeader bool) *os.File {
 	journalMu.Lock()
 	defer journalMu.Unlock()
 	dir := programDataRoot()
@@ -256,7 +260,9 @@ func workerJournal() *os.File {
 		_ = windows.CloseHandle(handle)
 		return nil
 	}
-	_, _ = file.WriteString("\n--- " + time.Now().Format(time.RFC3339) + " ---\n")
+	if writeHeader {
+		_, _ = file.WriteString("\n--- " + time.Now().Format(time.RFC3339) + " ---\n")
+	}
 	return file
 }
 

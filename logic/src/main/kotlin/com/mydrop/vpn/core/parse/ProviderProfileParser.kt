@@ -115,11 +115,24 @@ object ProviderProfileParser {
         return settings.keys.all { it == "domainStrategy" }
     }
 
+    private val LIST_CONDITIONS = setOf("domain", "ip", "source", "sourceIP", "protocol")
+
     private fun translate(rule: JsonObject, roles: Map<String, ProviderTarget?>): ProviderRule? {
         val tag = rule.str("balancerTag") ?: rule.str("outboundTag") ?: return null
         val target = roles[tag] ?: return null
         if (rule.keys.any { it !in CARRIED_CONDITIONS && it !in STRUCTURAL_KEYS }) return null
-        val match = JsonObject(rule.filterKeys { it in CARRIED_CONDITIONS })
+        val rawMatch = LinkedHashMap<String, JsonElement>()
+        for ((key, value) in rule) {
+            if (key !in CARRIED_CONDITIONS) continue
+            if (key in LIST_CONDITIONS) {
+                val entries = stringEntriesOf(value).map(String::trim).filter(String::isNotEmpty)
+                if (entries.isEmpty()) return null
+                rawMatch[key] = JsonArray(entries.map(::JsonPrimitive))
+            } else {
+                rawMatch[key] = value
+            }
+        }
+        val match = JsonObject(rawMatch)
         if (match.isEmpty() || isCatchAllMatch(match)) return null
         return ProviderRule(match = match, target = target)
     }

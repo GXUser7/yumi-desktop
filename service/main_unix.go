@@ -81,6 +81,10 @@ func geoDirectory() string {
 // Windows: a program directory that changes under a running install is the kind of thing
 // installers and package managers both take badly.
 func workerJournal() *os.File {
+	return openWorkerJournalAppend(true)
+}
+
+func openWorkerJournalAppend(writeHeader bool) *os.File {
 	journalMu.Lock()
 	defer journalMu.Unlock()
 	root := systemStateDirectory()
@@ -106,7 +110,9 @@ func workerJournal() *os.File {
 	if err != nil {
 		return nil
 	}
-	_, _ = file.WriteString("\n--- " + time.Now().Format(time.RFC3339) + " ---\n")
+	if writeHeader {
+		_, _ = file.WriteString("\n--- " + time.Now().Format(time.RFC3339) + " ---\n")
+	}
 	return file
 }
 

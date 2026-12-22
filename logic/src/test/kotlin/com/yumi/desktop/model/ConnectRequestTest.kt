@@ -190,4 +190,38 @@ class ConnectRequestTest {
         val stripped = ConnectRequestFactory.options(AppSettings(providerRouting = true), DesktopSettings(), providerProfile = catchAllOnly)
         assertEquals(null, stripped.providerProfile)
     }
+
+    @Test fun providerSpecSanitizesExtAndCarriesLargeDomainLists() {
+        val manyDomains = (1..1000).map { kotlinx.serialization.json.JsonPrimitive("domain:site-$it.example.ru") }
+        val provider = com.mydrop.vpn.core.model.ProviderProfile(
+            rules = listOf(
+                com.mydrop.vpn.core.model.ProviderRule(
+                    match = kotlinx.serialization.json.buildJsonObject {
+                        put(
+                            "domain",
+                            kotlinx.serialization.json.JsonArray(
+                                manyDomains + listOf(
+                                    kotlinx.serialization.json.JsonPrimitive("ext:custom.dat:ru"),
+                                    kotlinx.serialization.json.JsonPrimitive("   "),
+                                ),
+                            ),
+                        )
+                    },
+                    target = com.mydrop.vpn.core.model.ProviderTarget.Direct,
+                ),
+                com.mydrop.vpn.core.model.ProviderRule(
+                    match = kotlinx.serialization.json.buildJsonObject {
+                        put("ip", kotlinx.serialization.json.JsonArray(listOf(kotlinx.serialization.json.JsonPrimitive("ext:custom.dat:ip"))))
+                    },
+                    target = com.mydrop.vpn.core.model.ProviderTarget.Direct,
+                ),
+            ),
+        )
+        val opts = ConnectRequestFactory.options(AppSettings(providerRouting = true), DesktopSettings(), providerProfile = provider)
+        val carried = opts.providerProfile!!
+        assertEquals(1, carried.rules.size)
+        val domains = carried.rules.single().match["domain"] as kotlinx.serialization.json.JsonArray
+        assertEquals(1000, domains.size)
+        assertTrue(domains.none { (it as kotlinx.serialization.json.JsonPrimitive).content.startsWith("ext:") })
+    }
 }

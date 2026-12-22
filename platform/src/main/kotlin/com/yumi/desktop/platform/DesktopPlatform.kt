@@ -70,7 +70,7 @@ travel — a named pipe on Windows, a unix socket on Linux and macOS.
 */
 private val tunnelJson = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
-private const val MAX_FRAME = 1_048_576
+private const val MAX_FRAME = 4 * 1024 * 1024
 
 private fun frameOf(bytes: ByteArray): ByteBuffer {
     val frame = ByteBuffer.allocate(4 + bytes.size)

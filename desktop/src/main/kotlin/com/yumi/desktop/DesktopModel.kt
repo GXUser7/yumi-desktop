@@ -40,6 +40,7 @@ class DesktopModel(
     private val monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     private val sweepBudgetMillis: Long = AUTO_SELECT_SWEEP_BUDGET_MILLIS,
     private val fetchSubscription: (suspend (Subscription) -> SubscriptionUpdate)? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     val isPortable get() = portable.enabled
     val canInstallService get() = serviceInstaller != null
@@ -54,7 +55,7 @@ class DesktopModel(
     val serverSourceFilter = MutableStateFlow<String?>(null)
     val serverAutoOnly = MutableStateFlow(false)
     val serverGroupByCountry = MutableStateFlow(false)
-    private var requestedNode: ProxyNode? = null
+    @Volatile private var requestedNode: ProxyNode? = null
     val desktop = JsonStore(File(directory, "desktop.json"), DesktopSettings.serializer(), DesktopSettings(), scope)
     val updates = DesktopUpdater(
         scope,
@@ -127,9 +128,9 @@ class DesktopModel(
         val checkContinuation: Boolean = false,
     )
     private val pingRequests = MutableStateFlow(PingRequest())
-    private var connectionProbe: Job? = null
-    private var tunnelMonitor: Job? = null
-    private var failoverSwitchJob: Job? = null
+    @Volatile private var connectionProbe: Job? = null
+    @Volatile private var tunnelMonitor: Job? = null
+    @Volatile private var failoverSwitchJob: Job? = null
     @Volatile private var failoverHomeNode: ProxyNode? = null
     @Volatile private var failoverAutoChosenId: String? = null
     @Volatile private var failoverLastSwitchAtMillis: Long? = null
@@ -374,7 +375,7 @@ class DesktopModel(
     val knownApps = MutableStateFlow<List<DesktopApp>>(emptyList())
 
     fun text(ru: String, en: String) = strings.text(ru, en)
-    fun action(block: suspend () -> Unit) = scope.launch(Dispatchers.IO) {
+    fun action(block: suspend () -> Unit) = scope.launch(ioDispatcher) {
         try { block() } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { message.value = text("Не удалось выполнить действие. Проверьте данные и повторите.", "Operation failed. Check your input and retry.") }
     }
@@ -709,7 +710,7 @@ class DesktopModel(
                     logs.trace(PING_TAG, "continuation: cancelled reason=disconnect")
                     cancelPing()
                 }
-                val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                val job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
                     try {
                         commands.withLock {
                             if (connectionGen.get() != gen) return@withLock
@@ -742,7 +743,7 @@ class DesktopModel(
                 failoverSwitchJob?.cancel()
                 failoverSwitchJob = null
                 lateinit var job: Job
-                job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
                     try {
                         commands.withLock {
                             if (connectionGen.get() != gen) return@withLock
@@ -1383,7 +1384,7 @@ class DesktopModel(
     fun selectNode(id: String): Job {
         val gen = selectNodeGen.incrementAndGet()
         lateinit var job: Job
-        job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+        job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
             try {
                 val target = synchronized(settingsLock) {
                     if (selectNodeGen.get() != gen) return@launch
@@ -2113,7 +2114,7 @@ class DesktopModel(
 
     fun refreshServiceLogs(): Job {
         serviceLogsRefreshing.value = true
-        return scope.launch(Dispatchers.IO) {
+        return scope.launch(ioDispatcher) {
             try {
                 val reply = runCatching { backend.request(ServiceRequest(command = "logs")) }.getOrNull()
                 if (reply?.logs != null) {

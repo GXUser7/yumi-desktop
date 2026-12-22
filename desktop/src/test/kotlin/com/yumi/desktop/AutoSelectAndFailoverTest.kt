@@ -30,15 +30,15 @@ import kotlin.test.*
 class AutoSelectAndFailoverTest {
 
     private class MockBackend : TunnelBackend {
-        var state = "disconnected"
-        var nodeId: String? = null
-        var connectedAt = 0L
-        var connects = mutableListOf<String>()
-        var downloadBytes = 0L
-        var failNextConnect = false
-        var crashNextHotSwapToState: String? = null
-        var onConnect: (() -> Unit)? = null
-        var forceConnectState: String? = null
+        @Volatile var state = "disconnected"
+        @Volatile var nodeId: String? = null
+        @Volatile var connectedAt = 0L
+        val connects = CopyOnWriteArrayList<String>()
+        @Volatile var downloadBytes = 0L
+        @Volatile var failNextConnect = false
+        @Volatile var crashNextHotSwapToState: String? = null
+        @Volatile var onConnect: (() -> Unit)? = null
+        @Volatile var forceConnectState: String? = null
 
         override suspend fun request(request: ServiceRequest): ServiceStatus {
             when (request.command) {
@@ -154,6 +154,8 @@ class AutoSelectAndFailoverTest {
                 profiles.flush()
             }
             val backend = MockBackend()
+            val testDispatcher = backgroundScope.coroutineContext[kotlin.coroutines.ContinuationInterceptor]
+                as? kotlinx.coroutines.CoroutineDispatcher ?: Dispatchers.IO
             val model = DesktopModel(
                 backend = backend,
                 directory = dir,
@@ -163,6 +165,7 @@ class AutoSelectAndFailoverTest {
                 clock = clock,
                 monotonicMillis = { testScheduler.currentTime },
                 sweepBudgetMillis = 5_000L,
+                ioDispatcher = testDispatcher,
             )
             try {
                 runCurrent()

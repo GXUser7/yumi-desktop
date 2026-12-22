@@ -13,6 +13,8 @@ import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Constraints
 import kotlin.test.Test
@@ -138,5 +140,61 @@ class BackdropRenderingTest {
             frames()
             assertEquals(restored, state.frame, "A restored frozen backdrop must settle again")
         } finally { scene.close() }
+    }
+
+    @Test fun pacedBackdropPausesAnimationWhenWindowIsUnfocused() {
+        val palette = mutableStateOf(Palette.Glacier)
+        val focused = mutableStateOf(false)
+        var backdrop: BackdropState? = null
+        val scene = ImageComposeScene(width = 600, height = 400) {
+            val baseWindowInfo = LocalWindowInfo.current
+            val windowInfo = object : WindowInfo by baseWindowInfo {
+                override val isWindowFocused: Boolean get() = focused.value
+            }
+            CompositionLocalProvider(
+                LocalBackdropDispatcher provides Dispatchers.Unconfined,
+                LocalAnimationsActive provides true,
+                LocalFramePacing provides true,
+                LocalWindowInfo provides windowInfo,
+            ) {
+                YumiTheme(AppSettings(themeMode = ThemeMode.Dark), palette.value) {
+                    ExpressiveBackdrop(animated = true) { backdrop = LocalBackdrop.current }
+                }
+            }
+        }
+        try {
+            var time = 0L
+            fun frames(count: Int = 8) {
+                repeat(count) {
+                    Snapshot.sendApplyNotifications()
+                    scene.render(time).close()
+                    time += 16_666_667L
+                }
+            }
+            frames()
+            val state = checkNotNull(backdrop)
+            val initial = state.frame
+            assertTrue(initial > 0, "Unfocused paced window must still publish its initial backdrop frame")
+            frames(20)
+            assertEquals(initial, state.frame, "Unfocused paced backdrop must pause instead of ticking in the background")
+            palette.value = Palette.Indigo
+            frames()
+            assertTrue(state.frame > initial, "Palette change on a visible unfocused window must still repaint once")
+            val afterPalette = state.frame
+            frames(10)
+            assertEquals(afterPalette, state.frame, "Unfocused backdrop must return to sleep after repainting")
+            focused.value = true
+            frames()
+            assertTrue(state.frame > afterPalette, "Regaining focus must resume paced backdrop animation")
+        } finally { scene.close() }
+    }
+
+    @Test fun shouldAnimateWindowRequiresVisibleUnminimizedAndFocusedUnlessSmoke() {
+        assertTrue(shouldAnimateWindow(visible = true, minimized = false, focused = true, smoke = false))
+        assertFalse(shouldAnimateWindow(visible = true, minimized = false, focused = false, smoke = false))
+        assertFalse(shouldAnimateWindow(visible = false, minimized = false, focused = true, smoke = false))
+        assertFalse(shouldAnimateWindow(visible = true, minimized = true, focused = true, smoke = false))
+        assertTrue(shouldAnimateWindow(visible = true, minimized = false, focused = false, smoke = true))
+        assertFalse(shouldAnimateWindow(visible = false, minimized = false, focused = false, smoke = true))
     }
 }

@@ -3,6 +3,7 @@ package com.yumi.desktop
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.loadSvgPainter
 import androidx.compose.ui.res.useResource
 import androidx.compose.ui.unit.DpSize
@@ -197,9 +198,15 @@ fun main(args: Array<String>) {
                 window.addComponentListener(listener)
                 onDispose { window.removeComponentListener(listener) }
             }
+            val windowFocused = LocalWindowInfo.current.isWindowFocused
             CompositionLocalProvider(
                 LocalWindowMotion provides windowMotion,
-                LocalAnimationsActive provides (visible && !windowState.isMinimized),
+                LocalAnimationsActive provides shouldAnimateWindow(
+                    visible = visible,
+                    minimized = windowState.isMinimized,
+                    focused = windowFocused,
+                    smoke = smoke,
+                ),
                 LocalFramePacing provides true,
                 LocalUiFrameProbe provides frameProbe,
             ) { YumiApp(model,smokePage, onInstallUpdate = installUpdate) }
@@ -290,6 +297,13 @@ internal fun shouldMinimizeToTrayOnClose(
     smoke: Boolean,
     trayFailed: Boolean,
 ): Boolean = minimizeToTrayOnClose && traySupported && !smoke && !trayFailed
+
+internal fun shouldAnimateWindow(
+    visible: Boolean,
+    minimized: Boolean,
+    focused: Boolean,
+    smoke: Boolean,
+): Boolean = visible && !minimized && (focused || smoke)
 
 private fun isWritableDirectory(dir: File): Boolean = runCatching {
     if (!dir.exists() && !dir.mkdirs()) return@runCatching false

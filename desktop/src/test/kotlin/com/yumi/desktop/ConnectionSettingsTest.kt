@@ -302,6 +302,60 @@ class ConnectionSettingsTest {
         }
     }
 
+    @Test fun startupMigratesInheritedAndroidDefaultMtuTo1500AndPreservesCustomMtu() = runTest {
+        val migratedDir = Files.createTempDirectory("yumi-mtu-migrate-test-").toFile()
+        val customDir = Files.createTempDirectory("yumi-mtu-custom-test-").toFile()
+        val freshDir = Files.createTempDirectory("yumi-mtu-fresh-test-").toFile()
+        try {
+            SettingsRepository(migratedDir, backgroundScope).update {
+                it.copy(deviceId = "existing-device", mtu = 9000, subscriptionAutoUpdate = false, subscriptionUpdateOnStart = false)
+            }
+            val migratedModel = DesktopModel(
+                Backend(), migratedDir, backgroundScope,
+                measureLatency = { node, _ -> LatencyResult(node.id, 10, 1) }, checkTunnel = { true },
+            )
+            try {
+                assertEquals(1500, migratedModel.settings.value.mtu)
+                assertEquals("existing-device", migratedModel.settings.value.deviceId)
+                val reloaded = SettingsRepository(migratedDir, backgroundScope).value
+                assertEquals(1500, reloaded.mtu)
+                assertEquals("existing-device", reloaded.deviceId)
+            } finally {
+                migratedModel.close()
+            }
+
+            SettingsRepository(customDir, backgroundScope).update {
+                it.copy(deviceId = "custom-device", mtu = 1400, subscriptionAutoUpdate = false, subscriptionUpdateOnStart = false)
+            }
+            val customModel = DesktopModel(
+                Backend(), customDir, backgroundScope,
+                measureLatency = { node, _ -> LatencyResult(node.id, 10, 1) }, checkTunnel = { true },
+            )
+            try {
+                assertEquals(1400, customModel.settings.value.mtu)
+                assertEquals(1400, SettingsRepository(customDir, backgroundScope).value.mtu)
+            } finally {
+                customModel.close()
+            }
+
+            val freshModel = DesktopModel(
+                Backend(), freshDir, backgroundScope,
+                measureLatency = { node, _ -> LatencyResult(node.id, 10, 1) }, checkTunnel = { true },
+            )
+            try {
+                assertTrue(freshModel.settings.value.deviceId.isNotBlank())
+                assertEquals(1500, freshModel.settings.value.mtu)
+                assertEquals(RoutingMode.Global, freshModel.settings.value.routingMode)
+            } finally {
+                freshModel.close()
+            }
+        } finally {
+            migratedDir.deleteRecursively()
+            customDir.deleteRecursively()
+            freshDir.deleteRecursively()
+        }
+    }
+
     @Test fun remoteDnsValidationNormalizesDomainsAndRejectsWildcardsOrLocalTargets() {
         assertEquals("example.com", validateRemoteDns(" Example.COM. "))
         assertEquals("https://dns.google/dns-query", validateRemoteDns("HTTPS://DNS.Google./dns-query"))

@@ -297,9 +297,10 @@ fun ExpressiveBackdrop(animated: Boolean, content: @Composable () -> Unit) {
     val nearIndices = remember { uiShapes.indices.filter { uiShapes[it].depth >= 0.6f } }
     val farLayer = rememberGraphicsLayer()
     val nearLayer = rememberGraphicsLayer()
+    val paced = LocalFramePacing.current
     val focused = LocalUiFrameProbe.current != null || LocalWindowInfo.current.isWindowFocused
     val active = LocalAnimationsActive.current
-    val running = animated && active
+    val running = animated && active && (!paced || focused)
     val window = LocalWindowMotion.current
     val density = LocalDensity.current
     val motion = remember { SceneMotion(uiShapes.size) }
@@ -307,7 +308,6 @@ fun ExpressiveBackdrop(animated: Boolean, content: @Composable () -> Unit) {
     val lighting = remember { arrayOf(Offset(-0.55f, -0.75f)) }
     var dimensions by remember { mutableStateOf(IntSize.Zero) }
     val dispatcher = LocalBackdropDispatcher.current
-    val paced = LocalFramePacing.current
     val currentDimensions by rememberUpdatedState(dimensions)
     val currentDensity by rememberUpdatedState(density)
     val currentPalette by rememberUpdatedState(palette)

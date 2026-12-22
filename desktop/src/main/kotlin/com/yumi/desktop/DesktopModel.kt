@@ -221,8 +221,19 @@ class DesktopModel(
                 }
             }
         }
-        if (settings.value.deviceId.isBlank()) settings.update {
-            it.copy(deviceId = UUID.randomUUID().toString(), mtu = 1500, routingMode = RoutingMode.Global)
+        val initialSettings = settings.value
+        if (initialSettings.deviceId.isBlank() || initialSettings.mtu == ANDROID_DEFAULT_MTU) {
+            settings.update { current ->
+                when {
+                    current.deviceId.isBlank() -> current.copy(
+                        deviceId = UUID.randomUUID().toString(),
+                        mtu = if (current.mtu == ANDROID_DEFAULT_MTU) DESKTOP_DEFAULT_MTU else current.mtu,
+                        routingMode = RoutingMode.Global,
+                    )
+                    current.mtu == ANDROID_DEFAULT_MTU -> current.copy(mtu = DESKTOP_DEFAULT_MTU)
+                    else -> current
+                }
+            }
         }
         if (portable.enabled && desktop.value.launchAtLogin) desktop.update { it.copy(launchAtLogin = false) }
         if (portable.isReadOnly && backend !is DemoBackend) {
@@ -516,14 +527,18 @@ class DesktopModel(
                         if (rtt != null && !runSeparateEndpointProbe && node != null &&
                             profiles.allNodes.any { it.id == node.id }
                         ) {
-                            profiles.recordLatency(
-                                LatencyResult(
-                                    nodeId = node.id,
-                                    millis = rtt.coerceAtLeast(1),
-                                    measuredAtEpochMillis = clock(),
-                                    failed = false,
-                                ),
-                            )
+                            val measuredAt = clock()
+                            val existing = profiles.state.value.latencies[node.id]
+                            if (shouldPersistMonitorLatency(existing, measuredAt)) {
+                                profiles.recordLatency(
+                                    LatencyResult(
+                                        nodeId = node.id,
+                                        millis = rtt.coerceAtLeast(1),
+                                        measuredAtEpochMillis = measuredAt,
+                                        failed = false,
+                                    ),
+                                )
+                            }
                         }
 
                         val failoverEnabled = settings.value.autoFailover
@@ -574,7 +589,12 @@ class DesktopModel(
                                     } catch (cancelled: CancellationException) { throw cancelled }
                                     catch (_: Exception) { LatencyResult(home.id, 0, clock(), failed = true) }
                                     ensureActive()
-                                    if (profiles.allNodes.any { it.id == revived.nodeId }) profiles.recordLatency(revived)
+                                    if (profiles.allNodes.any { it.id == revived.nodeId }) {
+                                        val existing = profiles.state.value.latencies[revived.nodeId]
+                                        if (shouldPersistMonitorLatency(existing, revived.measuredAtEpochMillis, failed = revived.failed)) {
+                                            profiles.recordLatency(revived)
+                                        }
+                                    }
                                     consecutiveHomeRecoveries = if (revived.failed) 0 else consecutiveHomeRecoveries + 1
                                 } else {
                                     consecutiveHomeRecoveries = 0
@@ -2345,6 +2365,9 @@ class DesktopModel(
         const val GEO_STATUS_POLL_MILLIS = 250L
         const val STEADY_STATUS_POLL_MILLIS = 1_000L
         const val CONNECTION_CHECK_MILLIS = 15_000L
+        /** Default TUN MTU for desktop builds; existing profiles stuck on Android's 9000 default migrate once to this. */
+        const val DESKTOP_DEFAULT_MTU = 1500
+        const val ANDROID_DEFAULT_MTU = 9000
         /** Freshness window for cached latency when picking the fastest server before connect. */
         const val AUTO_SELECT_FRESH_WINDOW_MILLIS = 30 * 60_000L
         /** Time budget for the pre-connect ping sweep when cached latencies are missing or stale. */
@@ -2391,6 +2414,22 @@ internal fun reconcileDesktopContinuationTargets(
         }
     }
     return result
+}
+
+/** Minimum interval between steady-state tunnelMonitor latency writes to profiles.json. */
+internal const val MONITOR_LATENCY_PERSIST_INTERVAL_MILLIS = 5 * 60_000L
+
+internal fun shouldPersistMonitorLatency(
+    existing: LatencyResult?,
+    nowMillis: Long,
+    failed: Boolean = false,
+    minPersistIntervalMillis: Long = MONITOR_LATENCY_PERSIST_INTERVAL_MILLIS,
+): Boolean {
+    if (existing == null) return true
+    if (existing.failed != failed) return true
+    if (!failed && existing.millis <= 0) return true
+    val ageMillis = nowMillis - existing.measuredAtEpochMillis
+    return ageMillis < 0L || ageMillis >= minPersistIntervalMillis
 }
 
 internal fun ServiceStatus.forUi(): ServiceStatus = copy(

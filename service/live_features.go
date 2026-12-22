@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	yumitun "github.com/GXUser7/yumi-desktop/service/tun"
 	xdispatcher "github.com/xtls/xray-core/app/dispatcher"
 	xdns "github.com/xtls/xray-core/app/dns"
 	xrouter "github.com/xtls/xray-core/app/router"
@@ -19,6 +20,7 @@ import (
 	fdns "github.com/xtls/xray-core/features/dns"
 	xoutbound "github.com/xtls/xray-core/features/outbound"
 	frouting "github.com/xtls/xray-core/features/routing"
+	xtun "github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"google.golang.org/protobuf/proto"
@@ -34,6 +36,7 @@ const (
 	liveFeatureRouter     = "router"
 	liveFeatureDNS        = "dns"
 	liveFeatureDispatcher = "dispatcher"
+	liveFeatureTun        = "tun"
 )
 
 var (
@@ -169,6 +172,12 @@ func createLiveFeatureObject(ctx context.Context, raw interface{}) (interface{},
 			return nil, errors.New("invalid dispatcher feature")
 		}
 		return &closeWriteDispatcher{inner: inner}, nil
+	case liveFeatureTun:
+		cfg := new(xtun.Config)
+		if err := proto.Unmarshal(payload, cfg); err != nil {
+			return nil, err
+		}
+		return yumitun.NewHandler(ctx, cfg)
 	default:
 		return nil, errors.New("unknown live feature kind: " + kind)
 	}
@@ -498,9 +507,9 @@ func (d *liveDNS) Replace(cfg *xdns.Config) error {
 	return nil
 }
 
-// installLiveFeatures rewrites router, DNS, and dispatcher app configs inside config.App to
-// instantiate atomic-swappable liveRouter/liveDNS wrappers and TCP half-close FIN propagation
-// for TUN connections when core.New(config) runs.
+// installLiveFeatures rewrites router, DNS, dispatcher, and TUN inbound configs inside
+// config so core.New(config) instantiates atomic-swappable liveRouter/liveDNS wrappers,
+// TCP half-close FIN propagation, and Yumi's resilient patched TUN handler.
 func installLiveFeatures(config *core.Config) error {
 	if config == nil {
 		return nil
@@ -508,6 +517,7 @@ func installLiveFeatures(config *core.Config) error {
 	routerTypeName := cserial.GetMessageType((*xrouter.Config)(nil))
 	dnsTypeName := cserial.GetMessageType((*xdns.Config)(nil))
 	dispatcherTypeName := cserial.GetMessageType((*xdispatcher.Config)(nil))
+	tunTypeName := cserial.GetMessageType((*xtun.Config)(nil))
 	for i, app := range config.App {
 		if app == nil {
 			continue
@@ -532,6 +542,16 @@ func installLiveFeatures(config *core.Config) error {
 			}
 			config.App[i] = wrapped
 		}
+	}
+	for _, inb := range config.Inbound {
+		if inb == nil || inb.ProxySettings == nil || inb.ProxySettings.Type != tunTypeName {
+			continue
+		}
+		wrapped, err := makeLiveFeatureTypedMessage(liveFeatureTun, inb.ProxySettings.Value)
+		if err != nil {
+			return err
+		}
+		inb.ProxySettings = wrapped
 	}
 	return nil
 }

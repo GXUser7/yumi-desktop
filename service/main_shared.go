@@ -60,6 +60,9 @@ type supervisor struct {
 	swapAckTimeout         time.Duration
 	workerStopTimeout      time.Duration
 	routeMonitorInterval   time.Duration
+	routeRoamConfirmTicks  int
+	routeRetryTimeout      time.Duration
+	routeRetryInterval     time.Duration
 	resolveDefaultOutbound func(string) (string, error)
 	onRouteRoam            func(Request) error
 	// The live worker's adapter identity outlives a firewall session while VPN is switched off.
@@ -166,7 +169,28 @@ func (s *supervisor) effectiveSwapAckTimeout() time.Duration {
 	if s.swapAckTimeout > 0 {
 		return s.swapAckTimeout
 	}
-	return 2500 * time.Millisecond
+	return 5 * time.Second
+}
+
+func (s *supervisor) effectiveRouteRoamConfirmTicks() int {
+	if s.routeRoamConfirmTicks > 0 {
+		return s.routeRoamConfirmTicks
+	}
+	return 3
+}
+
+func (s *supervisor) effectiveRouteRetryTimeout() time.Duration {
+	if s.routeRetryTimeout > 0 {
+		return s.routeRetryTimeout
+	}
+	return 3 * time.Second
+}
+
+func (s *supervisor) effectiveRouteRetryInterval() time.Duration {
+	if s.routeRetryInterval > 0 {
+		return s.routeRetryInterval
+	}
+	return 250 * time.Millisecond
 }
 
 func (s *supervisor) nextSwapSeq() uint64 {
@@ -232,6 +256,53 @@ func (s *supervisor) resolveOutbound(selected string) (string, error) {
 		return s.resolveDefaultOutbound(selected)
 	}
 	return outboundInterface(selected)
+}
+
+func (s *supervisor) resolveOutboundForConnect(selected string) (string, error) {
+	outbound, err := s.resolveOutbound(selected)
+	if err == nil && outbound != "" {
+		return outbound, nil
+	}
+	if selected != "" {
+		if err == nil {
+			err = errors.New("adapter is unavailable")
+		}
+		return "", err
+	}
+	timeout := s.effectiveRouteRetryTimeout()
+	interval := s.effectiveRouteRetryInterval()
+	deadline := time.Now().Add(timeout)
+	lastErr := err
+	for time.Now().Before(deadline) {
+		wait := interval
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		if wait <= 0 {
+			break
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-s.shutdownCh:
+			timer.Stop()
+			if lastErr == nil {
+				lastErr = errors.New("no active IPv4 default route")
+			}
+			return "", lastErr
+		case <-timer.C:
+		}
+		outbound, err = s.resolveOutbound("")
+		if err == nil && outbound != "" {
+			return outbound, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no active IPv4 default route")
+	}
+	return "", lastErr
 }
 
 func (s *supervisor) snapshot() Status {
@@ -579,9 +650,12 @@ func (s *supervisor) monitorDefaultRoute(generation uint64, done <-chan struct{}
 	if interval <= 0 {
 		interval = 3 * time.Second
 	}
+	confirmTicks := s.effectiveRouteRoamConfirmTicks()
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	currentOutbound := initialOutbound
+	pendingOutbound := ""
+	pendingCount := 0
 	for {
 		select {
 		case <-done:
@@ -598,12 +672,27 @@ func (s *supervisor) monitorDefaultRoute(generation uint64, done <-chan struct{}
 			return
 		}
 		if !connected || !autoAdapter || !hasReq {
+			pendingOutbound = ""
+			pendingCount = 0
 			continue
 		}
 		nextOutbound, err := s.resolveOutbound("")
 		if err != nil || nextOutbound == "" || nextOutbound == currentOutbound {
+			pendingOutbound = ""
+			pendingCount = 0
 			continue
 		}
+		if nextOutbound == pendingOutbound {
+			pendingCount++
+		} else {
+			pendingOutbound = nextOutbound
+			pendingCount = 1
+		}
+		if pendingCount < confirmTicks {
+			continue
+		}
+		pendingOutbound = ""
+		pendingCount = 0
 		s.commands.Lock()
 		s.mu.Lock()
 		stillActive := s.generation == generation && s.status.State == "connected" &&
@@ -622,6 +711,7 @@ func (s *supervisor) monitorDefaultRoute(generation uint64, done <-chan struct{}
 			currentOutbound = curName
 			continue
 		}
+		journalLine(fmt.Sprintf("route monitor: outbound changed %q -> %q after %d checks; reconnecting", curName, nextOutbound, confirmTicks))
 		reconnect := s.connect
 		if s.onRouteRoam != nil {
 			reconnect = s.onRouteRoam
@@ -653,12 +743,9 @@ func (s *supervisor) connect(r Request) error {
 	gInfo := inspectGeo(dir)
 	geoReady := gInfo.Ready
 	geo := r.Options.BypassRussia && geoReady
-	outbound, outboundErr := s.resolveOutbound(r.Options.OutboundAdapter)
+	outbound, outboundErr := s.resolveOutboundForConnect(r.Options.OutboundAdapter)
 	if outboundErr != nil {
-		if r.Options.OutboundAdapter != "" {
-			return errorWithDetail{"adapter_unavailable", outboundErr}
-		}
-		outbound = ""
+		return errorWithDetail{"adapter_unavailable", outboundErr}
 	}
 	reqCopy := cloneRequestForConnect(r)
 	s.mu.Lock()
@@ -733,6 +820,14 @@ func (s *supervisor) connect(r Request) error {
 			// Pure server/fragment hot-swap: send only outbounds so the worker skips re-parsing
 			// routing rules, DNS, TUN, and geo databases.
 			config = buildHotSwapOutboundConfig(bootstrapped)
+		} else if plan.updateOutbound && !plan.updateRouter && plan.updateDNS {
+			// Server hot-swap that also changed bootstrap dnsHosts: send only outbounds + dns so
+			// the worker skips re-parsing routing rules, TUN, and geo databases.
+			var geoCats geoCategories
+			if geoReady && bootstrapped.Options != nil && bootstrapped.Options.ProviderProfile != nil && bootstrapped.Options.ProviderProfile.DNS != nil {
+				geoCats = loadGeoCategories(dir)
+			}
+			config = buildHotSwapOutboundAndDNSConfig(bootstrapped, geoReady, geoCats)
 		} else {
 			var geoCats geoCategories
 			if geoReady && optionsNeedGeoCategories(r.Options) {
@@ -1016,6 +1111,12 @@ func (s *supervisor) connectProxy(r Request) error {
 		var config obj
 		if plan.updateOutbound && !plan.updateRouter && !plan.updateDNS {
 			config = buildHotSwapOutboundConfig(bootstrapped)
+		} else if plan.updateOutbound && !plan.updateRouter && plan.updateDNS {
+			var geoCats geoCategories
+			if geoReady && bootstrapped.Options != nil && bootstrapped.Options.ProviderProfile != nil && bootstrapped.Options.ProviderProfile.DNS != nil {
+				geoCats = loadGeoCategories(dir)
+			}
+			config = buildHotSwapOutboundAndDNSConfig(bootstrapped, geoReady, geoCats)
 		} else {
 			var geoCats geoCategories
 			if geoReady && optionsNeedGeoCategories(r.Options) {

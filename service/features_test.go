@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -322,12 +324,23 @@ type routeProbeCtx struct {
 	testRoutingContext
 	domain   string
 	ips      []xnet.IP
+	srcIPs   []xnet.IP
+	srcPort  xnet.Port
 	protocol string
+	network  xnet.Network
 }
 
 func (c *routeProbeCtx) GetTargetDomain() string { return c.domain }
 func (c *routeProbeCtx) GetTargetIPs() []xnet.IP { return c.ips }
+func (c *routeProbeCtx) GetSourceIPs() []xnet.IP { return c.srcIPs }
+func (c *routeProbeCtx) GetSourcePort() xnet.Port { return c.srcPort }
 func (c *routeProbeCtx) GetProtocol() string     { return c.protocol }
+func (c *routeProbeCtx) GetNetwork() xnet.Network {
+	if c.network != xnet.Network_Unknown {
+		return c.network
+	}
+	return xnet.Network_TCP
+}
 
 func TestProviderRoutingDoesNotBreakSplitTunneling(t *testing.T) {
 	geoDir := t.TempDir()
@@ -622,4 +635,346 @@ func TestRejectedConnectPersistsFailureAndJournalsWithoutClobberingConnected(t *
 	if snap2.State != "connected" || snap2.NodeID != "live-node" {
 		t.Fatalf("rejected hot-swap clobbered connected status: %+v", snap2)
 	}
+}
+
+func TestConfigDNSOutPolicyLevelAndIdleTimeouts(t *testing.T) {
+	req := fixture()
+	doc := buildConfigWithGeoForOS("windows", req, 19090, "u", "p", false, false, geoCategories{}, "Ethernet")
+	parse(t, doc)
+
+	levels := doc["policy"].(obj)["levels"].(obj)
+	lvl0 := levels["0"].(obj)
+	if lvl0["connIdle"] != 300 || lvl0["uplinkOnly"] != 30 || lvl0["downlinkOnly"] != 30 {
+		t.Fatalf("unexpected policy level 0: %+v", lvl0)
+	}
+	lvl1 := levels["1"].(obj)
+	if lvl1["connIdle"] != 5 || lvl1["uplinkOnly"] != 2 || lvl1["downlinkOnly"] != 2 {
+		t.Fatalf("unexpected policy level 1 for dns-out: %+v", lvl1)
+	}
+
+	var foundDNSOut bool
+	for _, ob := range doc["outbounds"].([]obj) {
+		if ob["tag"] == "dns-out" {
+			foundDNSOut = true
+			settings := ob["settings"].(obj)
+			if settings["userLevel"] != 1 {
+				t.Fatalf("dns-out userLevel = %v, want 1", settings["userLevel"])
+			}
+			if settings["nonIPQuery"] != "reject" {
+				t.Fatalf("dns-out nonIPQuery = %v, want reject", settings["nonIPQuery"])
+			}
+		}
+	}
+	if !foundDNSOut {
+		t.Fatal("dns-out outbound missing from config")
+	}
+}
+
+func TestBlockQuicScopedInOnlySelectedAndAfterExcludedAppsInExceptSelected(t *testing.T) {
+	buildRouter := func(doc obj) *xrouter.Router {
+		t.Helper()
+		stripped := cloneJSONMap(doc)
+		stripped["inbounds"] = []obj{}
+		raw, err := json.Marshal(stripped)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := serial.LoadJSONConfig(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("LoadJSONConfig failed: %v", err)
+		}
+		rCfg, _, err := extractRouterAndDNSConfigs(cfg)
+		if err != nil || rCfg == nil {
+			t.Fatalf("extractRouterAndDNSConfigs failed: %v", err)
+		}
+		rt := new(xrouter.Router)
+		if err := rt.Init(context.Background(), rCfg, nil, nil, nil); err != nil {
+			t.Fatalf("router Init failed: %v", err)
+		}
+		return rt
+	}
+	pick := func(rt *xrouter.Router, ctx frouting.Context) string {
+		t.Helper()
+		route, err := rt.PickRoute(ctx)
+		if err != nil {
+			t.Fatalf("PickRoute failed: %v", err)
+		}
+		return route.GetOutboundTag()
+	}
+
+	// Open a real local UDP socket owned by this test process so Xray's ProcessNameMatcher
+	// resolves a genuine PID/process name through OS socket tables.
+	udpSock, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpSock.Close()
+	localPort := xnet.Port(udpSock.LocalAddr().(*net.UDPAddr).Port)
+	selfExe := filepath.Base(os.Args[0])
+	udp443Ctx := &routeProbeCtx{
+		testRoutingContext: testRoutingContext{port: 443},
+		srcIPs:             []xnet.IP{xnet.LocalHostIP.IP()},
+		srcPort:            localPort,
+		ips:                []xnet.IP{xnet.ParseAddress("198.51.100.10").IP()},
+		network:            xnet.Network_UDP,
+	}
+
+	// 1. OnlySelected + selected apps: BlockQuic rule is scoped to selected apps only;
+	// unselected processes (Deadlock-like) route UDP:443 direct, selected process hits block.
+	reqOnlyOther := fixture()
+	reqOnlyOther.Options.SplitMode = "OnlySelected"
+	reqOnlyOther.Options.Applications = []string{"chrome.exe"}
+	reqOnlyOther.Options.BlockQuic = true
+	docOnlyOther := buildConfigWithGeoForOS("windows", reqOnlyOther, 19090, "u", "p", false, false, geoCategories{}, "Ethernet")
+	parse(t, docOnlyOther)
+	foundScopedQuic := false
+	for _, r := range docOnlyOther["routing"].(obj)["rules"].([]obj) {
+		if r["port"] == "443" && r["network"] == "udp" && outbound(r) == "block" {
+			procs, _ := r["process"].([]string)
+			if !slices.Contains(procs, "chrome") {
+				t.Fatalf("OnlySelected BlockQuic rule must be scoped to selected apps, got %+v", r)
+			}
+			foundScopedQuic = true
+		}
+	}
+	if !foundScopedQuic {
+		t.Fatal("OnlySelected BlockQuic rule missing when Applications is non-empty")
+	}
+	if got := pick(buildRouter(docOnlyOther), udp443Ctx); got != "direct" {
+		t.Fatalf("OnlySelected unselected app UDP:443 routed to %q, want direct", got)
+	}
+
+	reqOnlySelf := fixture()
+	reqOnlySelf.Options.SplitMode = "OnlySelected"
+	reqOnlySelf.Options.Applications = []string{selfExe}
+	reqOnlySelf.Options.BlockQuic = true
+	docOnlySelf := buildConfigWithGeoForOS("windows", reqOnlySelf, 19090, "u", "p", false, false, geoCategories{}, "Ethernet")
+	parse(t, docOnlySelf)
+	if got := pick(buildRouter(docOnlySelf), udp443Ctx); got != "block" {
+		t.Fatalf("OnlySelected selected app UDP:443 routed to %q, want block", got)
+	}
+
+	// 2. OnlySelected without apps (domains-only): BlockQuic must not emit a global UDP:443 blackhole.
+	reqNoApps := fixture()
+	reqNoApps.Options.SplitMode = "OnlySelected"
+	reqNoApps.Options.Domains = []string{"example.com"}
+	reqNoApps.Options.BlockQuic = true
+	docNoApps := buildConfigWithGeoForOS("windows", reqNoApps, 19090, "u", "p", false, false, geoCategories{}, "Ethernet")
+	parse(t, docNoApps)
+	for _, r := range docNoApps["routing"].(obj)["rules"].([]obj) {
+		if r["port"] == "443" && r["network"] == "udp" && outbound(r) == "block" {
+			t.Fatalf("OnlySelected without apps unexpectedly emitted global BlockQuic rule: %+v", r)
+		}
+	}
+	if got := pick(buildRouter(docNoApps), udp443Ctx); got != "direct" {
+		t.Fatalf("OnlySelected domains-only UDP:443 routed to %q, want direct", got)
+	}
+
+	// 3. ExceptSelected: excluded apps bypass BlockQuic while non-excluded traffic still blocks UDP:443.
+	reqExceptSelf := fixture()
+	reqExceptSelf.Options.SplitMode = "ExceptSelected"
+	reqExceptSelf.Options.Applications = []string{selfExe}
+	reqExceptSelf.Options.BlockQuic = true
+	docExceptSelf := buildConfigWithGeoForOS("windows", reqExceptSelf, 19090, "u", "p", false, false, geoCategories{}, "Ethernet")
+	parse(t, docExceptSelf)
+	if got := pick(buildRouter(docExceptSelf), udp443Ctx); got != "direct" {
+		t.Fatalf("ExceptSelected excluded app UDP:443 routed to %q, want direct", got)
+	}
+
+	reqExceptOther := fixture()
+	reqExceptOther.Options.SplitMode = "ExceptSelected"
+	reqExceptOther.Options.Applications = []string{"deadlock.exe"}
+	reqExceptOther.Options.BlockQuic = true
+	docExceptOther := buildConfigWithGeoForOS("windows", reqExceptOther, 19090, "u", "p", false, false, geoCategories{}, "Ethernet")
+	parse(t, docExceptOther)
+	if got := pick(buildRouter(docExceptOther), udp443Ctx); got != "block" {
+		t.Fatalf("ExceptSelected non-excluded app UDP:443 routed to %q, want block", got)
+	}
+}
+
+func TestWindowsTunMTUClamping(t *testing.T) {
+	origLookup := lookupOutboundInterfaceMTU
+	t.Cleanup(func() { lookupOutboundInterfaceMTU = origLookup })
+
+	cases := []struct {
+		name        string
+		goos        string
+		requested   int
+		physicalMTU int
+		want        int
+	}{
+		{"windows jumbo clamped to 1500", "windows", 9000, 1500, 1500},
+		{"windows jumbo clamped to PPPoE 1492", "windows", 9000, 1492, 1492},
+		{"windows jumbo capped at 1500 even on jumbo NIC", "windows", 9000, 9000, 1500},
+		{"windows unknown physical falls back to 1500", "windows", 9000, 0, 1500},
+		{"windows custom lower MTU preserved", "windows", 1400, 1500, 1400},
+		{"windows custom MTU capped by lower physical MTU", "windows", 1450, 1380, 1380},
+		{"windows floor at 1280", "windows", 1280, 1500, 1280},
+		{"linux keeps requested MTU", "linux", 9000, 1500, 9000},
+		{"darwin keeps requested MTU", "darwin", 9000, 1500, 9000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lookupOutboundInterfaceMTU = func(string) int { return tc.physicalMTU }
+			req := fixture()
+			req.Options.MTU = tc.requested
+			doc := buildConfigWithGeoForOS(tc.goos, req, 19090, "u", "p", false, false, geoCategories{}, "Ethernet")
+			parse(t, doc)
+			got := doc["inbounds"].([]obj)[0]["settings"].(obj)["mtu"].(int)
+			if got != tc.want {
+				t.Fatalf("mtu = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMonitorDefaultRouteDebouncesTransientFlaps(t *testing.T) {
+	origState := stateDirOverride
+	stateDirOverride = t.TempDir()
+	t.Cleanup(func() { stateDirOverride = origState })
+
+	// Sequence: 2 transient ticks on "Wi-Fi", back to "Ethernet", 1 tick error, 1 tick "Wi-Fi",
+	// back to "Ethernet", then 3 consecutive ticks on "Wi-Fi" -> must roam exactly once!
+	seq := []struct {
+		iface string
+		err   error
+	}{
+		{"Wi-Fi", nil},
+		{"Wi-Fi", nil},
+		{"Ethernet", nil},
+		{"", errors.New("transient route error")},
+		{"Wi-Fi", nil},
+		{"Ethernet", nil},
+		{"Wi-Fi", nil},
+		{"Wi-Fi", nil},
+		{"Wi-Fi", nil},
+	}
+	var idx atomic.Int32
+	roamCount := atomic.Int32{}
+	roamed := make(chan Request, 4)
+	done := make(chan struct{})
+	defer close(done)
+
+	req := fixture()
+	var s *supervisor
+	s = &supervisor{
+		generation:            7,
+		status:                Status{Version: 1, State: "connected"},
+		options:               req.Options,
+		lastRequest:           &req,
+		outboundName:          "Ethernet",
+		routeMonitorInterval:  8 * time.Millisecond,
+		routeRoamConfirmTicks: 3,
+		resolveDefaultOutbound: func(string) (string, error) {
+			i := int(idx.Add(1)) - 1
+			if i >= len(seq) {
+				return "Wi-Fi", nil
+			}
+			return seq[i].iface, seq[i].err
+		},
+		onRouteRoam: func(r Request) error {
+			roamCount.Add(1)
+			// Update outboundName like a real reconnect so the loop stays on Wi-Fi afterwards.
+			s.mu.Lock()
+			s.outboundName = "Wi-Fi"
+			s.mu.Unlock()
+			roamed <- r
+			return nil
+		},
+	}
+
+	go s.monitorDefaultRoute(7, done, "Ethernet")
+
+	select {
+	case <-roamed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("monitorDefaultRoute never roamed after 3 consecutive ticks on new adapter")
+	}
+	// Verify we consumed at least all 9 ticks before roaming (none of the earlier 1-2 tick blips fired).
+	if gotIdx := idx.Load(); gotIdx < 9 {
+		t.Fatalf("roamed prematurely on tick %d before 3 consecutive confirmed ticks", gotIdx)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if got := roamCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 roam, got %d", got)
+	}
+}
+
+func TestResolveOutboundForConnectRetriesAtBootAndFailsClosed(t *testing.T) {
+	t.Run("retries transient boot gap and recovers physical interface", func(t *testing.T) {
+		var attempts atomic.Int32
+		s := newSupervisor()
+		s.routeRetryTimeout = 500 * time.Millisecond
+		s.routeRetryInterval = 10 * time.Millisecond
+		s.resolveDefaultOutbound = func(selected string) (string, error) {
+			if attempts.Add(1) < 3 {
+				return "", errors.New("no active IPv4 default route")
+			}
+			return "Ethernet", nil
+		}
+		got, err := s.resolveOutboundForConnect("")
+		if err != nil || got != "Ethernet" {
+			t.Fatalf("got (%q, %v), want (Ethernet, nil)", got, err)
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("expected 3 attempts, got %d", attempts.Load())
+		}
+	})
+
+	t.Run("fails closed with adapter_unavailable instead of starting auto loop", func(t *testing.T) {
+		s := newSupervisor()
+		s.routeRetryTimeout = 40 * time.Millisecond
+		s.routeRetryInterval = 10 * time.Millisecond
+		s.resolveDefaultOutbound = func(string) (string, error) {
+			return "", errors.New("no active IPv4 default route")
+		}
+		err := s.connect(fixture())
+		if err == nil || err.Error() != "adapter_unavailable" {
+			t.Fatalf("expected adapter_unavailable error, got %v", err)
+		}
+		if s.child != nil {
+			t.Fatal("connect spawned worker despite missing physical outbound interface")
+		}
+	})
+
+	t.Run("explicit missing adapter fails immediately without retry wait", func(t *testing.T) {
+		var attempts atomic.Int32
+		s := newSupervisor()
+		s.routeRetryTimeout = time.Second
+		s.routeRetryInterval = 50 * time.Millisecond
+		s.resolveDefaultOutbound = func(string) (string, error) {
+			attempts.Add(1)
+			return "", errors.New("adapter is down")
+		}
+		req := fixture()
+		req.Options.OutboundAdapter = "MissingNIC"
+		err := s.connect(req)
+		if err == nil || err.Error() != "adapter_unavailable" {
+			t.Fatalf("expected adapter_unavailable, got %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("explicit adapter should not retry; got %d attempts", attempts.Load())
+		}
+	})
+}
+
+func TestHotSwapOutboundAndDNSConfigSkipsRoutingAndInbounds(t *testing.T) {
+	req := fixture()
+	req.dnsHosts = map[string]string{"node.example.test": "203.0.113.10"}
+	doc := buildHotSwapOutboundAndDNSConfig(req, false, geoCategories{})
+	if _, hasRouting := doc["routing"]; hasRouting {
+		t.Fatal("buildHotSwapOutboundAndDNSConfig must omit routing")
+	}
+	if _, hasInbounds := doc["inbounds"]; hasInbounds {
+		t.Fatal("buildHotSwapOutboundAndDNSConfig must omit inbounds")
+	}
+	dnsObj, ok := doc["dns"].(obj)
+	if !ok {
+		t.Fatalf("missing dns object in %+v", doc)
+	}
+	hosts, _ := dnsObj["hosts"].(map[string]string)
+	if hosts["node.example.test"] != "203.0.113.10" {
+		t.Fatalf("missing bootstrapped dns host: %+v", dnsObj)
+	}
+	parse(t, doc)
 }

@@ -6,23 +6,70 @@ import (
 	"errors"
 	"net"
 	"sort"
+	"strings"
 
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
+const maxAutoOutboundRouteMetric = 5000
+
+var virtualVPNAdapterTokens = []string{
+	"radmin",
+	"tailscale",
+	"zerotier",
+	"tap-windows",
+	"wintun",
+	"wireguard",
+	"openvpn",
+	"nordlynx",
+	"cloudflarewarp",
+	"cloudflare warp",
+	"outline-tap",
+	"amnezia",
+	"hamachi",
+	"mullvad",
+	"protonvpn",
+	"mihomo",
+	"sing-box",
+	"clash",
+	"nekoray",
+	"v2ray",
+	"tun2socks",
+	"softether",
+	"vpn",
+}
+
 type outboundRoute struct {
 	name            string
+	description     string
+	ifType          winipcfg.IfType
 	index           uint32
 	routeMetric     uint32
 	interfaceMetric uint32
+}
+
+func isVirtualVPNAdapter(name, description string, ifType winipcfg.IfType) bool {
+	if ifType == winipcfg.IfTypeTunnel || ifType == winipcfg.IfTypePropVirtual {
+		return true
+	}
+	lowerName := strings.ToLower(name)
+	lowerDesc := strings.ToLower(description)
+	for _, token := range virtualVPNAdapterTokens {
+		if strings.Contains(lowerName, token) || strings.Contains(lowerDesc, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func chooseOutboundRoute(routes []outboundRoute) (string, error) {
 	var best *outboundRoute
 	for i := range routes {
 		route := &routes[i]
-		if route.name == "" || ownAdapter(route.name) {
+		if route.name == "" || ownAdapter(route.name) ||
+			route.routeMetric >= maxAutoOutboundRouteMetric ||
+			isVirtualVPNAdapter(route.name, route.description, route.ifType) {
 			continue
 		}
 		metric := uint64(route.routeMetric) + uint64(route.interfaceMetric)
@@ -73,7 +120,20 @@ func outboundInterface(selected string) (string, error) {
 		if err != nil || !ipif.Connected || ipif.DisableDefaultRoutes {
 			continue
 		}
-		candidates = append(candidates, outboundRoute{iface.Name, route.InterfaceIndex, route.Metric, ipif.Metric})
+		var desc string
+		var ifType winipcfg.IfType
+		if row, rowErr := route.InterfaceLUID.Interface(); rowErr == nil && row != nil {
+			desc = row.Description()
+			ifType = row.Type
+		}
+		candidates = append(candidates, outboundRoute{
+			name:            iface.Name,
+			description:     desc,
+			ifType:          ifType,
+			index:           route.InterfaceIndex,
+			routeMetric:     route.Metric,
+			interfaceMetric: ipif.Metric,
+		})
 	}
 	return chooseOutboundRoute(candidates)
 }

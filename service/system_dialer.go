@@ -375,7 +375,14 @@ func (d *yumiDesktopSystemDialer) Dial(
 ) (net.Conn, error) {
 	ps := probeCallFromContext(ctx)
 	if ps == nil {
-		return d.base.Dial(ctx, src, dest, sockopt)
+		conn, err := d.base.Dial(ctx, src, dest, sockopt)
+		if err != nil {
+			return nil, err
+		}
+		if dest.Network == v2net.Network_UDP {
+			return wrapResilientUDPDialConn(conn), nil
+		}
+		return conn, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

@@ -822,15 +822,111 @@ var proxiedDespiteRussianAddress = []string{
 
 // How long a flow may stay silent, and how long a half-closed one lives, in seconds.
 //
-// The second is the one that bites. The core's default for both directions is one second
-// (features/policy/policy.go), and it is not an idle timeout: it replaces the idle timeout the
-// moment either direction finishes, so a connection whose upload is done has one second to receive
-// something or be shot. The phone's journal showed push connections rebuilt every few minutes for
-// exactly this; a desktop's long-polls and chat sockets have the same shape.
+// Level 0 covers ordinary TCP/UDP traffic: 300s idle (Xray default) avoids 30-minute stale UDP
+// NAT entries while keeping 30s half-close protection for long-polls and RTSP/chat sockets.
+// Level 1 is dedicated to dns-out so short-lived UDP:53 lookups release their TUN mapping within
+// 5s instead of poisoning reused ephemeral ports for non-tunnelled UDP apps.
 const (
-    connIdleSeconds   = 1800
-    halfClosedSeconds = 30
+	connIdleSeconds      = 300
+	halfClosedSeconds    = 30
+	dnsConnIdleSeconds   = 5
+	dnsHalfClosedSeconds = 2
+
+	minTunMTU        = 1280
+	defaultWinTunMTU = 1500
 )
+
+var lookupOutboundInterfaceMTU = outboundInterfaceMTU
+
+func outboundInterfaceMTU(name string) int {
+	if name == "" {
+		return defaultWinTunMTU
+	}
+	iface, err := net.InterfaceByName(name)
+	if err != nil || iface == nil || iface.MTU < minTunMTU {
+		return defaultWinTunMTU
+	}
+	return iface.MTU
+}
+
+func clampWindowsTunMTU(requested, physicalMTU int) int {
+	capMTU := defaultWinTunMTU
+	if physicalMTU >= minTunMTU && physicalMTU < capMTU {
+		capMTU = physicalMTU
+	}
+	mtu := requested
+	if mtu > capMTU {
+		mtu = capMTU
+	}
+	if mtu < minTunMTU {
+		mtu = minTunMTU
+	}
+	return mtu
+}
+
+func effectiveTunMTUForOS(goos string, requested int, outbound string) int {
+	if goos != "windows" {
+		return requested
+	}
+	return clampWindowsTunMTU(requested, lookupOutboundInterfaceMTU(outbound))
+}
+
+func buildDNSConfig(o Options, dnsHosts map[string]string, providerDNS []any, providerQS string) obj {
+	dns := strings.TrimPrefix(o.DNS, "udp://")
+	strategy := "UseIPv4"
+	if o.IPv6 {
+		strategy = "UseIP"
+	}
+	var dnsConfig obj
+	if len(providerDNS) > 0 {
+		servers := append([]any(nil), providerDNS...)
+		if dns != "" {
+			hasRemote := false
+			for _, srv := range servers {
+				var a string
+				switch x := srv.(type) {
+				case string:
+					a = x
+				case obj:
+					a, _ = x["address"].(string)
+				}
+				if strings.EqualFold(a, dns) {
+					hasRemote = true
+					break
+				}
+			}
+			if !hasRemote {
+				servers = append(servers, formatDnsServerEntry(dns))
+			}
+		}
+		pqs := strategy
+		if o.IPv6 && providerQS != "" {
+			pqs = providerQS
+		}
+		dnsConfig = obj{"servers": servers, "enableParallelQuery": true, "queryStrategy": pqs, "tag": "dns-in"}
+	} else if o.DirectDNS != "" {
+		servers := []any{formatDnsServerEntry(dns), formatDnsServerEntry(o.DirectDNS)}
+		dnsConfig = obj{"servers": servers, "queryStrategy": strategy, "tag": "dns-in"}
+	} else {
+		dnsConfig = obj{"servers": []string{dns}, "queryStrategy": strategy, "tag": "dns-in"}
+	}
+	if len(dnsHosts) > 0 {
+		dnsConfig["hosts"] = dnsHosts
+	}
+	return dnsConfig
+}
+
+// buildHotSwapOutboundAndDNSConfig builds a lightweight outbounds+dns Xray JSON document for
+// server hot-swaps that also update bootstrap dnsHosts, avoiding full routing/geo re-parsing.
+func buildHotSwapOutboundAndDNSConfig(r Request, geo bool, cats geoCategories) obj {
+	config := buildHotSwapOutboundConfig(r)
+	if r.Options != nil {
+		o := *r.Options
+		_, providerDNS, providerQS := carryProvider(o.ProviderProfile, geo, cats)
+		config["dns"] = buildDNSConfig(o, r.dnsHosts, providerDNS, providerQS)
+	}
+	return config
+}
 
 func buildConfig(r Request, port int, user, password string, geo bool, outbound ...string) obj {
     var cats geoCategories
@@ -1168,7 +1264,6 @@ func buildConfigWithGeoForOS(goos string, r Request, port int, user, password st
     // Everything else addressed to the tunnel's own subnet is dropped before LAN/user rules.
     rules = append(rules, obj{"type": "field", "ip": []string{tunSubnetV4, tunSubnetV6}, "outboundTag": "block"})
     if !o.IPv6 { rules = append(rules, obj{"type": "field", "ip": []string{"::/0"}, "outboundTag": "block"}) }
-    if o.BlockQuic { rules = append(rules, obj{"type": "field", "port": "443", "network": "udp", "outboundTag": "block"}) }
     if o.BypassLAN { rules = append(rules, obj{"type": "field", "ip": privateRanges, "outboundTag": "direct"}) }
 
     target, fallback := "direct", "proxy-node"
@@ -1224,11 +1319,15 @@ func buildConfigWithGeoForOS(goos string, r Request, port int, user, password st
     appRule := func() { if len(apps) > 0 { rules = append(rules, obj{"type": "field", "process": apps, "outboundTag": target}) } }
     if o.SplitMode == "ExceptSelected" {
         appRule()
+        if o.BlockQuic { rules = append(rules, obj{"type": "field", "port": "443", "network": "udp", "outboundTag": "block"}) }
         if bypassRU { rules = append(rules, obj{"type": "field", "domain": proxiedDespiteRussianAddress, "outboundTag": "proxy-node"}) }
         if len(providerRules) > 0 {
             rules = append(rules, providerRules...)
         }
     } else {
+        if o.BlockQuic && len(apps) > 0 {
+            rules = append(rules, obj{"type": "field", "port": "443", "network": "udp", "process": apps, "outboundTag": "block"})
+        }
         if bypassRU && len(apps) > 0 {
             rules = append(rules, obj{"type": "field", "domain": proxiedDespiteRussianAddress, "process": apps, "outboundTag": "proxy-node"})
         }
@@ -1254,63 +1353,31 @@ func buildConfigWithGeoForOS(goos string, r Request, port int, user, password st
     if o.SplitMode == "OnlySelected" { appRule() }
     rules = append(rules, obj{"type": "field", "network": "tcp,udp", "outboundTag": fallback})
 
-    dns := strings.TrimPrefix(o.DNS, "udp://")
-    strategy := "UseIPv4"
-    if o.IPv6 { strategy = "UseIP" }
     gateway := []string{tunGatewayV4}
     if o.IPv6 {
         gateway = append(gateway, tunGatewayV6)
     }
     routes := tunSystemRoutesForOS(goos, o.IPv6)
-    var dnsConfig obj
-    if len(providerDNS) > 0 {
-        servers := append([]any(nil), providerDNS...)
-        if dns != "" {
-            hasRemote := false
-            for _, srv := range servers {
-                var a string
-                switch x := srv.(type) {
-                case string:
-                    a = x
-                case obj:
-                    a, _ = x["address"].(string)
-                }
-                if strings.EqualFold(a, dns) {
-                    hasRemote = true
-                    break
-                }
-            }
-            if !hasRemote {
-                servers = append(servers, formatDnsServerEntry(dns))
-            }
-        }
-        pqs := strategy
-        if o.IPv6 && providerQS != "" {
-            pqs = providerQS
-        }
-        dnsConfig = obj{"servers": servers, "enableParallelQuery": true, "queryStrategy": pqs, "tag": "dns-in"}
-    } else if o.DirectDNS != "" {
-        servers := []any{formatDnsServerEntry(dns), formatDnsServerEntry(o.DirectDNS)}
-        dnsConfig = obj{"servers": servers, "queryStrategy": strategy, "tag": "dns-in"}
-    } else {
-        dnsConfig = obj{"servers": []string{dns}, "queryStrategy": strategy, "tag": "dns-in"}
-    }
-    if len(r.dnsHosts) > 0 { dnsConfig["hosts"] = r.dnsHosts }
+    tunMTU := effectiveTunMTUForOS(goos, o.MTU, outbound)
+    dnsConfig := buildDNSConfig(o, r.dnsHosts, providerDNS, providerQS)
     outbounds = append(outbounds,
         obj{"tag": "direct", "protocol": "freedom", "settings": obj{"domainStrategy": "UseIP"}},
         obj{"tag": "block", "protocol": "blackhole"},
-        obj{"tag": "dns-out", "protocol": "dns", "settings": obj{"nonIPQuery": "skip"}},
+        obj{"tag": "dns-out", "protocol": "dns", "settings": obj{"nonIPQuery": "reject", "userLevel": 1}},
     )
     return obj{
         "log": obj{"loglevel": "none"},
         "stats": obj{},
         "policy": obj{
-            "levels": obj{"0": obj{"connIdle": connIdleSeconds, "uplinkOnly": halfClosedSeconds, "downlinkOnly": halfClosedSeconds}},
+            "levels": obj{
+                "0": obj{"connIdle": connIdleSeconds, "uplinkOnly": halfClosedSeconds, "downlinkOnly": halfClosedSeconds},
+                "1": obj{"connIdle": dnsConnIdleSeconds, "uplinkOnly": dnsHalfClosedSeconds, "downlinkOnly": dnsHalfClosedSeconds},
+            },
             "system": obj{"statsOutboundUplink": true, "statsOutboundDownlink": true},
         },
         "dns": dnsConfig,
         "inbounds": []obj{
-            {"tag": "tun-in", "protocol": "tun", "settings": obj{"name": tunAdapterName(), "desc": "Yumi VPN", "mtu": o.MTU,
+            {"tag": "tun-in", "protocol": "tun", "settings": obj{"name": tunAdapterName(), "desc": "Yumi VPN", "mtu": tunMTU,
                 "gateway": gateway, "dns": []string{tunDNS},
                 "autoSystemRoutingTable": routes, "autoOutboundsInterface": outboundInterface},
                 "sniffing": obj{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true}},
